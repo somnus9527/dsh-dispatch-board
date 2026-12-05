@@ -485,7 +485,7 @@
       maxHandoffChars: 3000,
       reportFormat: '结论：完成 / 部分完成 / 阻塞\n改动：涉及的文件与要点\n验证：跑过的命令与结果\n遗留：需要我决策的事\n交接：给下一个会话的最小上下文',
     },
-    ui: { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: 'w-deepseek' },
+    ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: 'w-deepseek' },
   }))
 
   // -------------------------------------------------------------------------

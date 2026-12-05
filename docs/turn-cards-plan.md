@@ -52,7 +52,7 @@ interface Turn {
 
 - `STORE_VERSION` 3 → 4（[92](../src/client.tsx#L92)）；[load()](../src/client.tsx#L1367) 给老卡补
   `turns = [{ id, task, attachments, status, createdAt, startedAt, endedAt, report, error }]`，再删掉 Thread 上的旧字段。校验条件改成「有 id/workspaceId，且有合法 turns 或可迁移的 task+status」。
-- `normalizeUi()` 的 `overviewOpen` 门槛现在是 `version >= STORE_VERSION`（[1402-1410](../src/client.tsx#L1402-L1410)），升版本会把所有人的概览开关重置。必须拆成独立常量（`OVERVIEW_SINCE = 3`）。
+- 面板状态只留 `workspaceCollapsed` / `filedCollapsed` / `selectedWorkspaceId`：概览卡片已经删掉，`overviewOpen` 不再读也不再写。
 - 老账本里可能已经有多张卡指向同一个 session（改造前「续接」留下的）。**不自动合并**：历史卡片保持原样，新的一轮只进最新那张；README 说明这一点。
 - 回滚：迁移是同 key 覆写、单向。旧代码读到 v4 账本会因为缺 `task`/`status` 把卡全部过滤掉，下一次保存就写成空账本。回滚前必须在 DevTools 导出 `localStorage['dsh.dispatch-board.v1']`，README 写明。
 
@@ -230,12 +230,12 @@ follow(seq) ─┬─ user/message(rpcId = 我们某轮的 requestId)
 
 落地内容：
 
-- `Turn` 数据模型与 `v3 → v4` 账本迁移（老卡折成第 1 轮，prompt/附件/回复保留；`OVERVIEW_SINCE` 与存储版本解耦，避免升版本重置概览开关）。
+- `Turn` 数据模型与 `v3 → v4` 账本迁移（老卡折成第 1 轮，prompt/附件/回复保留）。
 - 输入框「续接」并入该会话最新的卡（已收纳先还原），新轮把卡移到任务流最上面；卡标题仍取第一轮。
 - 排队复用 Host inbox：prompt 仍走 `session.prompt({mode:'queue'})`；`state.queue` 按 `rpcId` 对账，「取消排队」走 `updateQueue({action:{kind:'remove'}})`；`停止本轮` 同时撤掉本卡还在排队的轮。
 - 轮次归属改用 `session.follow` 事件流：`user/message` 的 `source.rpcId` 定轮，`assistant/message` 收文本，`turn/end` 定量结束与 `reason`（`aborted` → 已停止、`error` → 失败并带原因）。事件流断开时重连，重试用尽把该轮标失败；Host 重启后未开始的排队轮标成「排队未执行」。
 - UI：每轮一张子卡片（上 prompt + 附件、虚线、下回复），默认只显示最新一轮，`展开全部 N 轮` 后按新 → 旧展开、较早轮回复默认收起；卡头状态取「待确认 > 运行中 > 排队中 > 当前轮」。
-- `重试` 在原卡重跑当前轮；`据此新开 / 分叉` 用最新一轮的 prompt。
+- `重试` 按「指令有没有真的进到会话」分两种：已落地就新开一轮续跑（`resumeOf` 指回失败那轮、`promptSeq`/`agentTurn` 作为落地证据），没落地才重发原文；`据此新开 / 分叉` 用最新一轮的 prompt。
 - 测试：`smoke.mjs` 新增轮次展开与归属、排队与撤销、失败归属、`v3 → v4` 迁移、断线后按日志恢复五组断言；`dev-harness` 换成 v4 多轮 fixture。
 
 与方案的差异：无结构性差异。额外补了 §7 表里「事件流断开」「Host 重启后排队丢失」两条的落地处理；`steer / 插话` 按 §9.3 仍未做。

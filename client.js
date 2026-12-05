@@ -114,13 +114,6 @@ const NS = 'dispatch.board';
 const STORE_KEY = 'dsh.dispatch-board.v1';
 /** Bumped when a stored panel choice should not survive the upgrade. */
 const STORE_VERSION = 4;
-/**
- * Stored version from which `overviewOpen` means the compact overview.
- *
- * Kept apart from {@link STORE_VERSION}: a later ledger version must not reset
- * a choice the user already made about the overview that ships today.
- */
-const OVERVIEW_SINCE = 3;
 const MAX_THREADS = 160;
 /**
  * Turns kept per card.
@@ -204,6 +197,8 @@ const ZH = {
     report: '回复',
     openSession: '打开会话',
     retry: '重试',
+    retryAttachmentsLost: '这条派发没进到会话，重发只带文字；附件需要重新贴上',
+    resumeTag: '续跑第 {n} 轮',
     reuseSetup: '据此新开',
     reuseSetupHint: '把这张卡片的配置带进下面的对话框，并把它的会话设为交接来源',
     forkFrom: '分叉',
@@ -225,6 +220,8 @@ const ZH = {
     needsInputHint: '会话在等你处理，点「打开会话」',
     noOutput: '（本轮完成，没有文本输出）',
     turnNo: '第 {n} 轮',
+    quoteAdd: '引用文本',
+    quoteRemove: '移除引用',
     expandTurns: '展开全部 {n} 轮',
     collapseTurns: '收起较早的 {n} 轮',
     turnsTrimmed: '更早的 {n} 轮未保留',
@@ -256,7 +253,6 @@ const ZH = {
     timeDays: '{n} 天前',
     ctxLabel: '上下文',
     workspaceSessions: '{n} 个会话',
-    runningCount: '{n} 个在跑',
     noSessionForReply: '这条记录还没有会话，先重新派发。',
     newSessionFailed: '创建会话失败：{message}',
     dispatchFailed: '派发失败：{message}',
@@ -391,12 +387,6 @@ const ZH = {
     restore: '恢复',
     restoreHint: '把这张卡片放回任务面板',
     restored: '已恢复到任务面板',
-    overview: '概览',
-    overviewRunning: '运行中',
-    overviewWaiting: '等待',
-    overviewDone: '已完成',
-    overviewCollapse: '收起概览',
-    overviewExpand: '展开概览',
     modelPick: '模型',
     modelDefault: '默认模型',
     modelHint: '这条派单用哪个模型；显示的是会话当前模型，选了才改',
@@ -445,6 +435,8 @@ const EN = {
     report: 'Reply',
     openSession: 'Open session',
     retry: 'Retry',
+    retryAttachmentsLost: 'This ask never reached the session, so the retry carries only its text; attach the files again',
+    resumeTag: 'resumes turn {n}',
     reuseSetup: 'New from this',
     reuseSetupHint: 'Load this card\'s setup into the composer and use its session as the handoff source',
     forkFrom: 'Fork',
@@ -466,6 +458,8 @@ const EN = {
     needsInputHint: 'The session is waiting for you; open it to answer',
     noOutput: '(this turn finished with no text output)',
     turnNo: 'Turn {n}',
+    quoteAdd: 'Quote text',
+    quoteRemove: 'Remove quote',
     expandTurns: 'Show all {n} turns',
     collapseTurns: 'Hide the {n} earlier turns',
     turnsTrimmed: '{n} earlier turns were not kept',
@@ -497,7 +491,6 @@ const EN = {
     timeDays: '{n} d ago',
     ctxLabel: 'Context',
     workspaceSessions: '{n} sessions',
-    runningCount: '{n} running',
     noSessionForReply: 'This record has no session yet; dispatch it again.',
     newSessionFailed: 'Could not create a session: {message}',
     dispatchFailed: 'Dispatch failed: {message}',
@@ -632,12 +625,6 @@ const EN = {
     restore: 'Restore',
     restoreHint: 'Put this card back into the task feed',
     restored: 'Restored to the task feed',
-    overview: 'Overview',
-    overviewRunning: 'Running',
-    overviewWaiting: 'Waiting',
-    overviewDone: 'Done',
-    overviewCollapse: 'Collapse overview',
-    overviewExpand: 'Expand overview',
     modelPick: 'Model',
     modelDefault: 'Default model',
     modelHint: 'Model this dispatch runs on; shows the session’s current model, and only a pick changes it',
@@ -833,6 +820,25 @@ function assistantTextOf(event) {
         .map((part) => part.text)
         .join('\n')
         .trim();
+}
+/**
+ * Answer text of one durable `assistant/message`, and nothing else.
+ *
+ * The loop appends one message per step, so a turn that calls tools carries many
+ * messages whose text only introduces the call that follows it ("Now the header
+ * markup:"). The turn's answer is the step that called no tool, which is also the
+ * step the loop ends on. An interrupted message keeps the text it streamed and
+ * carries no tool call, so a turn stopped mid-answer still reports that text.
+ * @param event - wire event of the Session log.
+ * @returns the answer text, or an empty string when this message is not the answer.
+ */
+function assistantAnswerOf(event) {
+    const content = event?.data?.message?.content;
+    if (!Array.isArray(content))
+        return '';
+    if (content.some((part) => part && part.type === 'tool-call'))
+        return '';
+    return assistantTextOf(event);
 }
 /**
  * The `#`, `@`, or `/` token under the caret, when one is being typed.
@@ -1246,6 +1252,36 @@ function closeUnattributedTurn(turn) {
     turn.error = TURN_UNATTRIBUTED;
     turn.endedAt ??= Date.now();
 }
+/**
+ * Whether this turn's prompt actually reached its Session.
+ *
+ * The event stream stamps `promptSeq` when it sees the turn's own `user/message`
+ * and `agentTurn` from its `turn/start`; a turn that ran, waited, finished, or
+ * was stopped can only have done so from inside the Session. A failed turn with
+ * neither stamp usually died in the prompt call itself, so its ask never landed.
+ * @param turn - stored turn to classify.
+ * @returns true when the Session already holds this ask.
+ */
+function turnLanded(turn) {
+    if (turn.promptSeq !== undefined || turn.agentTurn !== undefined)
+        return true;
+    return turn.status === 'running' || turn.status === 'needs-input'
+        || turn.status === 'done' || turn.status === 'stopped';
+}
+/**
+ * Prompt of a retry's continuation turn.
+ *
+ * The original ask is already in the transcript, so this names only the
+ * remaining work; the recorded error, when the Host gave one, tells the model
+ * why the previous attempt stopped instead of leaving it to guess.
+ * @param turn - failed or stopped turn being continued.
+ * @returns text for the retry turn.
+ */
+function resumePrompt(turn) {
+    const head = '继续上一轮没做完的部分，从停下的地方接着做；已经完成的步骤不要重做。';
+    const reason = (turn.error ?? '').replace(/\s+/gu, ' ').trim();
+    return reason.length === 0 ? head : `${head}上一轮中断的原因：${reason.slice(0, 160)}`;
+}
 /** Drop the oldest finished turns beyond {@link MAX_TURNS}. */
 function trimTurns(thread) {
     while (thread.turns.length > MAX_TURNS) {
@@ -1304,6 +1340,7 @@ function normalizeTurn(raw, index) {
         }
     }
     const steers = normalizeSteers(raw.steers);
+    const answered = status !== 'queued' && status !== 'running' && status !== 'needs-input';
     return {
         id: typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : `turn-${index + 1}`,
         task: raw.task,
@@ -1312,7 +1349,10 @@ function normalizeTurn(raw, index) {
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(typeof raw.startedAt === 'number' ? { startedAt: raw.startedAt } : {}),
         ...(typeof raw.endedAt === 'number' ? { endedAt: raw.endedAt } : {}),
-        ...(typeof raw.report === 'string' ? { report: raw.report } : {}),
+        // A turn that has not answered yet cannot hold an answer: a stored report on
+        // it could only be a mid-step narration, so loading drops it and the event
+        // stream refills the answer the turn actually produces.
+        ...(typeof raw.report === 'string' && answered ? { report: raw.report } : {}),
         ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
         ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
         ...(typeof raw.agentTurn === 'number' ? { agentTurn: raw.agentTurn } : {}),
@@ -1444,7 +1484,7 @@ class Board {
     snapshot = { threads: [], unread: 0, error: null, ready: false, toast: null };
     threads = [];
     settings = { ...DEFAULT_SETTINGS };
-    ui = { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null };
+    ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null };
     /** Unsent input per composer; in-memory, so a panel switch keeps it. */
     drafts = new Map();
     unread = 0;
@@ -1509,14 +1549,6 @@ class Board {
         this.emit();
         this.save();
     }
-    /** Collapse or expand the overview card at the bottom-right. */
-    setOverviewOpen(open) {
-        if (this.ui.overviewOpen === open)
-            return;
-        this.ui = { ...this.ui, overviewOpen: open };
-        this.emit();
-        this.save();
-    }
     /** Target one workspace from its card; null clears the composer target. */
     selectWorkspace(workspaceId) {
         if (this.ui.selectedWorkspaceId === workspaceId)
@@ -1544,32 +1576,28 @@ class Board {
                     this.threads = threads.slice(0, MAX_THREADS);
                 }
                 this.settings = this.normalizeSettings(parsed?.settings);
-                this.ui = this.normalizeUi(parsed?.ui, parsed?.v);
+                this.ui = this.normalizeUi(parsed?.ui);
             }
         }
         catch {
             this.threads = [];
             this.settings = { ...DEFAULT_SETTINGS };
-            this.ui = { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null };
+            this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null };
         }
         this.snapshot = { threads: this.threads.slice(), unread: 0, error: null, ready: true, toast: null };
     }
     /**
      * Panel choices from storage.
      *
-     * Only a record from the current version may carry `overviewOpen`: earlier
-     * versions shipped a different overview (a tall machine panel, briefly
-     * collapsed by default), so a stored flag there is not a choice the user made
-     * about the compact one.
+     * Unknown stored fields, including the removed overview toggle, are dropped
+     * rather than carried forward into every later write.
      * @param patch - stored `ui` object.
-     * @param version - stored record version.
      * @returns normalized panel state.
      */
-    normalizeUi(patch, version) {
+    normalizeUi(patch) {
         return {
             workspaceCollapsed: patch?.workspaceCollapsed === true,
             filedCollapsed: patch?.filedCollapsed === true,
-            overviewOpen: (typeof version === 'number' && version >= OVERVIEW_SINCE) ? patch?.overviewOpen !== false : true,
             selectedWorkspaceId: typeof patch?.selectedWorkspaceId === 'string' && patch.selectedWorkspaceId.length > 0
                 ? patch.selectedWorkspaceId
                 : null,
@@ -1629,7 +1657,7 @@ class Board {
         // A board publication is only worth re-rendering when something a surface
         // reads changed; identical state must not churn the feed. Settings are part
         // of that state: the settings popover reads them through the same snapshot.
-        const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.overviewOpen ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+        const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
             const turn = currentTurn(thread);
             return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}`;
         }).join(';')}`;
@@ -3045,10 +3073,14 @@ class Board {
         }
     }
     /**
-     * Run the current turn again in place.
+     * Run the shown turn again.
      *
-     * A failed attempt that never created a Session still needs a fresh card;
-     * otherwise the turn keeps its slot and the card keeps the turns before it.
+     * Three cases, split by what the Session actually holds. No Session at all: the
+     * card never ran, so it is replaced by a fresh dispatch. A landed turn: the ask
+     * is already in the transcript, so a short continuation turn follows it and the
+     * failed turn keeps its report and error. An ask that never landed: the Session
+     * has nothing to continue, so the same prompt travels again.
+     * @param thread - card whose shown turn failed or was stopped.
      */
     retry(thread) {
         const turn = shownTurn(thread);
@@ -3070,6 +3102,27 @@ class Board {
             void this.dispatch(options).catch(() => undefined);
             return;
         }
+        if (turnLanded(turn)) {
+            // The ask is already in the Session's transcript. Re-sending it would put
+            // the same instruction in twice and leave the model to work out which
+            // steps are done; a continuation turn states only the remaining work.
+            const resume = this.createTurn(resumePrompt(turn), {});
+            resume.resumeOf = turn.id;
+            thread.turns.push(resume);
+            trimTurns(thread);
+            thread.updatedAt = Date.now();
+            this.moveToTop(thread);
+            this.emit();
+            this.save();
+            void this.startTurn(thread, resume, { task: resume.task })
+                .catch((error) => this.failTurn(thread, resume, error));
+            return;
+        }
+        // Nothing reached the Session, so the same ask has to travel again. Its
+        // attachments do not: the ledger kept their names and sizes only, and those
+        // bytes lived in the composer that already sent them.
+        if ((turn.attachments?.length ?? 0) > 0)
+            this.notify(this.ctx.locale.bind(NS)('retryAttachmentsLost'));
         turn.status = 'queued';
         turn.report = undefined;
         turn.error = undefined;
@@ -3293,7 +3346,7 @@ class Board {
             return;
         }
         if (event.type === 'assistant/message') {
-            const text = assistantTextOf(event);
+            const text = assistantAnswerOf(event);
             if (text.length === 0)
                 return;
             const turn = this.turnOfEvent(thread, event);
@@ -3831,9 +3884,6 @@ const CSS = `
   flex-direction: column;
   gap: 12px;
 }
-/* The overview floats over the feed's bottom-right corner, so the list keeps a
-   tail of empty scroll space: the last card can always be scrolled clear of it. */
-
 .db-error {
   margin-bottom: 4px;
   padding: 8px 12px;
@@ -3995,6 +4045,7 @@ const CSS = `
   font-size: 11px;
 }
 .db-turn-no { font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.db-turn-tag { flex: none; padding: 0 5px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 15px; }
 .db-turn-time { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); }
 .db-turn-status { display: inline-flex; align-items: center; gap: 5px; color: var(--dsw-alias-label-secondary); }
 /* The ask above this line, the answer below it. */
@@ -4938,6 +4989,60 @@ const CSS = `
 }
 .db-q-custom:focus { border-color: var(--dsw-alias-state-business-primary); }
 .db-q-pager { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
+/* Quoted excerpts travel above the box they belong to: the chip is the shell's
+   own, so a quote made on a card is removed the same way it is inside a Session. */
+.db-quote-rail { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; margin: 0 0 6px; }
+.db-quote-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 4px 2px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-overlay);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+.db-quote-fallback-text { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-quote-fallback-x {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-quote-fallback-x:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+/* The pill is fixed to the viewport and portaled to <body>: a card clips its own
+   box, so an in-flow button would be cut at the card edge. */
+.db-quote-pill-wrap { position: fixed; z-index: 60; display: inline-flex; pointer-events: auto; }
+.db-quote-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, .18));
+}
+.db-quote-pill:hover { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.db-quote-pill:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .db-attach-rail { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
 .db-attach {
   display: inline-flex;
@@ -5030,76 +5135,11 @@ const CSS = `
 }
 .db-empty strong { color: var(--dsw-alias-label-secondary); font-size: 14px; font-weight: 600; }
 .db-empty.is-inline { padding: 22px 0; gap: 2px; font-size: 12px; }
-/* Bottom-right overview: counts on top, live machine readings below. */
-/* Docked under the feed, right-aligned: a floating panel here would sit on top
-   of the card's own bottom-right actions, which is exactly where 停止本轮 lives. */
-/* The dock shares the composer's own card width axis, so the overview's right
-   edge lands on the task composer's right edge instead of on the feed's. The
-   extra side clearance keeps the dock's padding from re-insetting the card
-   inside that axis. */
-.db-overview-dock {
-  display: flex;
-  justify-content: center;
-  flex: none;
-  padding: 0 10px 10px;
-  box-sizing: border-box;
-}
-.db-overview-dock > * {
-  width: min(calc(var(--dsh-composer-card-max-width, 952px) + 2 * var(--dsh-composer-side-clearance, 16px)), 100%);
-  max-width: 100%;
-  display: flex;
-  justify-content: flex-end;
-}
-.db-overview {
-  display: flex;
-  flex-direction: column;
-  width: 340px;
-  max-width: 100%;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-lg);
-  background: var(--dsw-alias-bg-layer-1);
-  box-shadow: var(--dsw-elevation-prominent, 0 10px 30px rgba(0, 0, 0, .18));
-  overflow: hidden;
-  animation: db-overview-in .18s cubic-bezier(.2,.7,.3,1) both;
-}
-@keyframes db-overview-in { from { opacity: 0; transform: translateY(6px) } to { opacity: 1; transform: none } }
-.db-overview.is-collapsed { width: auto; max-width: 100%; }
-.db-overview-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  padding: 8px 12px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.db-overview-head:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.db-overview-head:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
-.db-overview-head strong { font-size: 12px; font-weight: 500; white-space: nowrap; }
-.db-overview-head .db-zone-count { line-height: 15px; }
-.db-overview-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-height: 0;
-  padding: 6px 12px 10px;
-  border-top: 1px solid var(--dsw-alias-border-l1);
-}
-.db-chart { display: flex; align-items: flex-end; gap: 10px; height: 62px; flex: none; }
-.db-chart-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 3px; height: 100%; min-width: 0; }
-.db-chart-value { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); line-height: 1; }
-.db-chart-bar {
-  width: 100%;
-  max-width: 40px;
-  min-height: 4px;
-  border-radius: 4px 4px 2px 2px;
-  transition: height .3s cubic-bezier(.2,.7,.3,1);
-}
-.db-chart-label { max-width: 100%; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Live counts in the task header: a status dot and its number per bucket, so the
+   header answers "is anything running" without a second panel. */
+.db-tally { display: inline-flex; align-items: center; gap: 9px; flex: none; }
+.db-tally-item { display: inline-flex; align-items: center; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.db-tally-value { line-height: 1; }
 .db-settings {
   position: absolute;
   top: 58px;
@@ -5374,9 +5414,8 @@ const CSS = `
   .db-zone, .db-folders { padding-left: 16px; padding-right: 16px; }
   .db-head, .db-feed, .db-composer, .db-feedzone > .db-zone-head { padding-left: 16px; padding-right: 16px; }
   .db-search { width: 132px; }
+  .db-tally { display: none; }
   .db-settings { right: 16px; width: calc(100% - 32px); }
-  .db-overview-dock { padding: 0 10px 8px; }
-  .db-overview { width: 100%; max-width: 320px; }
   .db-modal-mask { padding: 12px; }
   .db-modal { max-height: 86vh; }
   .db-modal-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
@@ -5427,18 +5466,53 @@ function statusClass(status) {
     }
 }
 /**
- * The shell's Markdown renderer, when this deployment exposes the platform
- * module. Without it the card keeps the plain-text fallback below.
+ * The shell's platform primitives, when this deployment exposes the module.
+ *
+ * Cards reuse the shell's Markdown renderer and quote chip so a board card looks
+ * like the conversation it reports on; both have local fallbacks below, because
+ * a deployment without the platform module must still render and quote text.
  */
-const MarkdownText = (() => {
+const primitives = (() => {
     try {
-        const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
-        return primitives.MarkdownText ?? null;
+        return require('@deepseek-ai/dsh-client-ui-primitives');
     }
     catch {
-        return null; // No primitives entry in the module table; the reply still renders as text.
+        return null; // No primitives entry in the module table.
     }
 })();
+const MarkdownText = primitives?.MarkdownText ?? null;
+/**
+ * Project selected text as one Markdown blockquote, per line.
+ *
+ * This is the shell's own encoder, so a quote made here is byte-identical to one
+ * made in the conversation composer; the local copy keeps the feature working
+ * without the platform module.
+ * @param text - selected visible text.
+ * @returns one `> `-prefixed line per input line.
+ */
+function formatQuote(text) {
+    const shared = primitives?.formatQuoteText;
+    if (typeof shared === 'function')
+        return shared(text);
+    return text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n');
+}
+/**
+ * Serialize a draft's quotes and text into one prompt.
+ *
+ * Quotes lead and each one stands as its own blockquote block; the typed text
+ * follows after one blank line, matching how the conversation composer orders a
+ * quote inserted before the ask.
+ * @param quotes - quoted excerpts in insertion order.
+ * @param text - what the user typed.
+ * @returns the prompt text, or the typed text alone when nothing is quoted.
+ */
+function composeQuoted(quotes, text) {
+    const body = text.trim();
+    if (quotes.length === 0)
+        return body;
+    const quoted = quotes.map(quote => formatQuote(quote.text)).join('\n\n');
+    return body.length === 0 ? quoted : `${quoted}\n\n${body}`;
+}
 /**
  * Address an authored local image through the Host's authenticated file route,
  * matching how the native chat resolves absolute Markdown image paths.
@@ -5488,11 +5562,11 @@ function markdownLabels(t) {
 function ReportBody({ text, t }) {
     const labels = useMemo(() => markdownLabels(t), [t]);
     if (MarkdownText !== null) {
-        return (React.createElement("div", { className: "db-report-body db-report-md" },
+        return (React.createElement("div", { className: "db-report-body db-report-md", "data-db-quote-source": true },
             React.createElement(MarkdownText, { text: text, labels: labels, pathImages: PATH_IMAGES })));
     }
     const parts = String(text).split('```');
-    return (React.createElement("div", { className: "db-report-body" }, parts.map((part, index) => index % 2 === 1
+    return (React.createElement("div", { className: "db-report-body", "data-db-quote-source": true }, parts.map((part, index) => index % 2 === 1
         ? React.createElement("pre", { key: index, className: "db-code" }, part.replace(/^[A-Za-z0-9_+-]*\n/, ''))
         : (part.trim().length > 0 ? React.createElement("div", { key: index, className: "db-prose" }, part) : null))));
 }
@@ -5547,22 +5621,45 @@ function QuestionOption(props) {
  * mirrors that card and submits the whole batch only from the last question.
  */
 function QuestionSteps(props) {
-    const { thread, pending, board, t } = props;
+    const { thread, pending, board, t, quoteSink } = props;
     const questions = Array.isArray(pending?.questions) ? pending.questions : [];
     const [index, setIndex] = useState(0);
     const [selected, setSelected] = useState({});
     const [custom, setCustom] = useState({});
+    // Quotes belong to the question they were taken for: a batch asks several
+    // things and one excerpt usually answers only one of them.
+    const [quotes, setQuotes] = useState({});
     const [openDetail, setOpenDetail] = useState(false);
     const [busy, setBusy] = useState(false);
     const total = questions.length;
     const current = questions[Math.min(index, Math.max(0, total - 1))];
+    // The card owns the selection gesture but not this box, so the question being
+    // answered lends it a sink: a quote taken anywhere on the card lands here while
+    // the batch is open.
+    useEffect(() => {
+        if (current === undefined)
+            return;
+        const id = String(current.id);
+        const take = (text) => {
+            setQuotes(previous => ({ ...previous, [id]: [...previous[id] ?? [], { id: newId(), text }] }));
+            return true;
+        };
+        quoteSink.current = take;
+        return () => {
+            if (quoteSink.current === take)
+                quoteSink.current = null;
+        };
+    }, [quoteSink, current?.id]);
     if (current === undefined)
         return null;
     const active = selected[current.id] ?? [];
+    const activeQuotes = quotes[current.id] ?? [];
     const multi = current?.multiSelect === true;
     const options = Array.isArray(current?.options) ? current.options : [];
     const detail = typeof current?.detail === 'string' ? current.detail : '';
-    const answered = (question) => (selected[question?.id]?.length ?? 0) > 0 || (custom[question?.id] ?? '').trim().length > 0;
+    const answered = (question) => (selected[question?.id]?.length ?? 0) > 0
+        || (custom[question?.id] ?? '').trim().length > 0
+        || (quotes[question?.id]?.length ?? 0) > 0;
     const allAnswered = total > 0 && questions.every(answered);
     const pick = (label) => {
         setSelected((previous) => {
@@ -5577,7 +5674,9 @@ function QuestionSteps(props) {
         if (!allAnswered || busy)
             return;
         const batch = questions.map((question) => {
-            const text = (custom[question.id] ?? '').trim();
+            // A quoted answer travels as Markdown ahead of what was typed, exactly
+            // like a quoted prompt in the composer.
+            const text = composeQuoted(quotes[question.id] ?? [], custom[question.id] ?? '');
             const picks = selected[question.id] ?? [];
             return { id: String(question.id), selected: picks, ...(text.length > 0 ? { custom: text } : {}) };
         });
@@ -5594,6 +5693,7 @@ function QuestionSteps(props) {
             React.createElement("div", { className: `db-q-detail${openDetail ? '' : ' is-clamped'}` }, detail),
             detail.length > 260 ? (React.createElement("button", { className: "db-task-toggle", onClick: () => setOpenDetail(value => !value) }, openDetail ? t('collapse') : t('expand'))) : null)) : null,
         options.length > 0 ? (React.createElement("div", { className: "db-q-options" }, options.map((option, optionIndex) => (React.createElement(QuestionOption, { key: String(option?.label), index: optionIndex, label: String(option?.label ?? ''), ...typeof option?.description === 'string' ? { description: option.description } : {}, active: active.includes(option?.label), multi: multi, onClick: () => pick(String(option?.label)) }))))) : null,
+        React.createElement(QuoteTray, { quotes: activeQuotes, t: t, onRemove: id => setQuotes(previous => ({ ...previous, [current.id]: activeQuotes.filter(quote => quote.id !== id) })) }),
         React.createElement("input", { className: "db-q-custom", value: custom[current.id] ?? '', placeholder: t('answerCustom'), onChange: event => setCustom(previous => ({ ...previous, [current.id]: event.target.value })), onKeyDown: (event) => { if (event.key === 'Enter' && last)
                 submit(); } }),
         React.createElement("div", { className: "db-q-pager" },
@@ -5611,7 +5711,7 @@ function QuestionSteps(props) {
  * clears both.
  */
 function PendingBlock(props) {
-    const { thread, pending, board, t } = props;
+    const { thread, pending, board, t, quoteSink } = props;
     const snapshot = usePendingState(pending);
     const kind = typeof pending?.kind === 'string' ? pending.kind : '';
     const remaining = snapshot?.countdown?.remainingMs;
@@ -5642,7 +5742,7 @@ function PendingBlock(props) {
                 React.createElement("span", null, t('needsAnswer')),
                 React.createElement("span", { className: "db-spacer" }),
                 countdown ? React.createElement("span", { className: "db-pending-count" }, countdown) : null),
-            React.createElement(QuestionSteps, { key: String(pending?.key ?? 'question'), thread: thread, pending: pending, board: board, t: t })));
+            React.createElement(QuestionSteps, { key: String(pending?.key ?? 'question'), thread: thread, pending: pending, board: board, t: t, quoteSink: quoteSink })));
     }
     return (React.createElement("div", { className: "db-pending" },
         React.createElement("div", { className: "db-pending-head" },
@@ -6199,6 +6299,189 @@ function AttachmentTray(props) {
         React.createElement("span", { className: "db-attach-size" }, bytesText(attachment.bytes)),
         React.createElement("button", { className: "db-attach-remove", "aria-label": t('attachRemove'), onClick: () => onRemove(attachment.id) }, "\u00D7"))))));
 }
+/**
+ * One quote chip: the shell's own preview when the platform module exposes it.
+ *
+ * The chip is a tag with the quoted text and a close icon, which is exactly what
+ * the conversation composer renders, so a quote made on a card is removable the
+ * same way it would be inside a Session.
+ */
+function QuoteChip(props) {
+    const { text, label, onRemove } = props;
+    const Shared = primitives?.QuotePreview;
+    if (Shared !== undefined)
+        return React.createElement(Shared, { text: text, removal: { label, onRemove } });
+    return (React.createElement("span", { className: "db-quote-fallback" },
+        React.createElement("span", { className: "db-quote-fallback-text", title: text }, text),
+        React.createElement("button", { type: "button", className: "db-quote-fallback-x", "aria-label": label, title: label, onClick: onRemove }, "\u00D7")));
+}
+/** The quotes a draft carries, above the box they will travel with. */
+function QuoteTray(props) {
+    const { quotes, t, onRemove } = props;
+    if (quotes.length === 0)
+        return null;
+    return (React.createElement("div", { className: "db-quote-rail" }, quotes.map(quote => (React.createElement(QuoteChip, { key: quote.id, text: quote.text, label: t('quoteRemove'), onRemove: () => onRemove(quote.id) })))));
+}
+/**
+ * Viewport rect of a selection's last line.
+ *
+ * The last line keeps the pill beside the caret the user just released instead
+ * of over the paragraph's first line. A layout-less environment (jsdom in the
+ * smoke run) has no range rects, so the source element's own box stands in.
+ * @param range - browser selection range.
+ * @param source - element the selection is contained by.
+ * @returns the rect to anchor the action on.
+ */
+function selectionRect(range, source) {
+    const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : null;
+    const last = rects !== null && rects.length > 0 ? rects.item(rects.length - 1) : null;
+    if (last !== null)
+        return last;
+    return typeof range.getBoundingClientRect === 'function'
+        ? range.getBoundingClientRect()
+        : source.getBoundingClientRect();
+}
+/**
+ * Render the "quote text" action for a selection inside one card.
+ *
+ * The conversation view gets this from its text-interaction registry, but that
+ * dispatch is scoped to a chat transcript and a card is outside it, so the card
+ * runs the gesture itself. Only text marked `data-db-quote-source` qualifies (the
+ * prompt, the answer, an error line), and a selection that spans two of them or
+ * starts in a control is refused, matching the native rules.
+ *
+ * The pill lives in a body portal: a card clips its own box, and pressing the
+ * pill must not collapse the selection it acts on, hence the `pointerdown`
+ * cancel.
+ */
+function QuoteSelection(props) {
+    const { rootRef, t, onQuote } = props;
+    const [target, setTarget] = useState(null);
+    /** Mirror of `target`, so a selectionchange outside this card costs no render. */
+    const shown = useRef(null);
+    const pillRef = useRef(null);
+    const show = (next) => {
+        if (shown.current === null && next === null)
+            return;
+        shown.current = next;
+        setTarget(next);
+    };
+    useEffect(() => {
+        const root = rootRef.current;
+        if (root === null)
+            return;
+        const doc = root.ownerDocument;
+        const view = doc.defaultView;
+        if (view === null)
+            return;
+        let pointerSelecting = false;
+        let frame;
+        /** The selection inside one source, with the rect of its last line. */
+        const read = () => {
+            const selection = doc.getSelection();
+            if (selection === null || selection.rangeCount !== 1 || selection.isCollapsed)
+                return null;
+            const range = selection.getRangeAt(0);
+            const sourceOf = (node) => (node instanceof Element ? node : node.parentElement)?.closest('[data-db-quote-source]') ?? null;
+            const source = sourceOf(range.startContainer);
+            if (source === null || source !== sourceOf(range.endContainer))
+                return null;
+            if (!root.contains(source))
+                return null;
+            if (source.closest('button, input, textarea, [contenteditable="true"]') !== null)
+                return null;
+            const text = selection.toString().replace(/\r\n?/gu, '\n').trim();
+            if (text.length === 0)
+                return null;
+            return { text, rect: selectionRect(range, source) };
+        };
+        /** Whether the selection starts inside this card, before any layout work. */
+        const owns = () => {
+            const anchor = doc.getSelection()?.anchorNode;
+            return anchor !== null && anchor !== undefined && root.contains(anchor);
+        };
+        const place = () => {
+            if (pointerSelecting || frame !== undefined)
+                return;
+            if (!owns()) {
+                show(null);
+                return;
+            }
+            frame = view.requestAnimationFrame(() => {
+                frame = undefined;
+                const found = read();
+                if (found === null) {
+                    show(null);
+                    return;
+                }
+                const width = view.innerWidth || 0;
+                const above = found.rect.top > 44;
+                show({
+                    text: found.text,
+                    left: Math.min(Math.max(found.rect.left + found.rect.width / 2, 64), Math.max(64, width - 64)),
+                    top: above ? found.rect.top - 6 : found.rect.bottom + 6,
+                    above,
+                });
+            });
+        };
+        const down = (event) => {
+            if (pillRef.current !== null && event.composedPath().includes(pillRef.current))
+                return;
+            show(null);
+            pointerSelecting = event.button === 0 && event.target instanceof Node && root.contains(event.target);
+        };
+        const up = () => {
+            if (!pointerSelecting)
+                return;
+            pointerSelecting = false;
+            place();
+        };
+        const cancel = () => {
+            pointerSelecting = false;
+            show(null);
+        };
+        const key = (event) => {
+            if (event.key === 'Escape')
+                cancel();
+            else if (event.shiftKey || event.key === 'Shift' || event.key.startsWith('Arrow'))
+                place();
+        };
+        doc.addEventListener('selectionchange', place);
+        doc.addEventListener('pointerdown', down, true);
+        doc.addEventListener('pointerup', up);
+        doc.addEventListener('pointercancel', cancel);
+        doc.addEventListener('keyup', key);
+        doc.addEventListener('scroll', cancel, true);
+        view.addEventListener('resize', cancel);
+        view.addEventListener('blur', cancel);
+        return () => {
+            doc.removeEventListener('selectionchange', place);
+            doc.removeEventListener('pointerdown', down, true);
+            doc.removeEventListener('pointerup', up);
+            doc.removeEventListener('pointercancel', cancel);
+            doc.removeEventListener('keyup', key);
+            doc.removeEventListener('scroll', cancel, true);
+            view.removeEventListener('resize', cancel);
+            view.removeEventListener('blur', cancel);
+            if (frame !== undefined)
+                view.cancelAnimationFrame(frame);
+        };
+    }, [rootRef]);
+    if (target === null || runtimeCreatePortal === null)
+        return null;
+    return runtimeCreatePortal(React.createElement("span", { className: "db-quote-pill-wrap", ref: pillRef, style: {
+            left: `${target.left}px`,
+            top: `${target.top}px`,
+            transform: target.above ? 'translate(-50%, -100%)' : 'translateX(-50%)',
+        } },
+        React.createElement("button", { type: "button", className: "db-quote-pill", title: t('quoteAdd'), onPointerDown: event => event.preventDefault(), onClick: () => {
+                onQuote(target.text);
+                show(null);
+            } },
+            React.createElement("svg", { width: "11", height: "11", viewBox: "0 0 16 16", fill: "currentColor", "aria-hidden": true },
+                React.createElement("path", { d: "M2.8.6 3.2 1.2c-.8.5-1.3 1.2-1.6 2.1h1.4v3.4H0V4.5C0 2.7.9 1 2.4 0l.4.6Zm4.7 0 .4.6c-.8.5-1.3 1.2-1.6 2.1h1.4v3.4H4.7V4.5C4.7 2.7 5.6 1 7.1 0l.4.6Z" })),
+            t('quoteAdd'))), document.body);
+}
 /** Round attach control: the Session composer's own + circle and its hidden file picker. */
 function AttachButton(props) {
     const { t, onPick, inputRef, onFiles } = props;
@@ -6585,7 +6868,7 @@ function ForkConfirm(props) {
                 React.createElement("button", { type: "button", className: "db-confirm-btn is-go", onClick: onNew }, t('forkConfirmNew')))) : (React.createElement("button", { type: "button", className: "db-confirm-btn is-primary", onClick: onFork }, t('forkConfirmFork'))))), document.body);
 }
 function ThreadCard(props) {
-    const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, onSelectWorkspace, onReuse } = props;
+    const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, onSelectWorkspace, onReuse, onQuote } = props;
     const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined;
     const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault);
     const replyPermissionCurrent = permissionOf(sessions, thread.sessionId);
@@ -6602,6 +6885,7 @@ function ThreadCard(props) {
     const draft = useAttachmentDraft(board, t, savedReply?.attachments);
     const [replying, setReplying] = useState(savedReply?.open === true);
     const [replyText, setReplyText] = useState(savedReply?.text ?? '');
+    const [replyQuotes, setReplyQuotes] = useState(savedReply?.quotes ?? []);
     const [replyModel, setReplyModel] = useState(savedReply?.model ?? '');
     const [replyEffort, setReplyEffort] = useState(savedReply?.effort ?? '');
     const [replyPermission, setReplyPermission] = useState(savedReply?.permission ?? '');
@@ -6610,20 +6894,26 @@ function ThreadCard(props) {
     const [filing, setFiling] = useState(false);
     const [forkAsk, setForkAsk] = useState(false);
     const forkTrigger = useRef(null);
+    /** The card owns the quote gesture: its text is outside the conversation transcript. */
+    const cardRef = useRef(null);
+    const replyRef = useRef(null);
+    /** Sink the open question box lends the card; see `quoteFromCard`. */
+    const answerQuote = useRef(null);
     useEffect(() => {
-        if (replyText.trim().length === 0 && draft.attachments.length === 0 && !replying) {
+        if (replyText.trim().length === 0 && draft.attachments.length === 0 && replyQuotes.length === 0 && !replying) {
             board.clearDraft(replyDraftKey);
             return;
         }
         board.saveDraft(replyDraftKey, {
             text: replyText,
             attachments: draft.attachments,
+            quotes: replyQuotes,
             open: replying,
             model: replyModel,
             effort: replyEffort,
             permission: replyPermission,
         });
-    }, [board, replyDraftKey, replyText, draft.attachments, replying, replyModel, replyEffort, replyPermission]);
+    }, [board, replyDraftKey, replyText, draft.attachments, replyQuotes, replying, replyModel, replyEffort, replyPermission]);
     const context = contextOf(session);
     // Queued turns wait in their own strip; only turns that left the queue are
     // cards. A card whose every turn is still queued (the first dispatch before
@@ -6666,14 +6956,17 @@ function ThreadCard(props) {
         if (replying)
             board.ensureProjections(thread.sessionId);
     }, [board, replying, thread.sessionId]);
+    const replyBody = composeQuoted(replyQuotes, replyText);
     const sendReply = async () => {
-        const text = replyText.trim();
-        if (replySending || (text.length === 0 && draft.attachments.length === 0))
+        if (replySending || (replyBody.length === 0 && draft.attachments.length === 0))
             return;
+        const text = replyBody;
+        const quotes = replyQuotes;
         const attachments = draft.attachments;
         const controls = { model: replyModel, effort: replyEffort, permission: replyPermission };
         setReplySending(true);
         setReplyText('');
+        setReplyQuotes([]);
         setReplyModel('');
         setReplyEffort('');
         setReplyPermission('');
@@ -6686,7 +6979,8 @@ function ThreadCard(props) {
         catch (error) {
             // A rejected model or permission happens before the turn exists, so the
             // draft and the picked controls come back for another try.
-            setReplyText(text);
+            setReplyText(replyText);
+            setReplyQuotes(quotes);
             setReplyModel(controls.model);
             setReplyEffort(controls.effort);
             setReplyPermission(controls.permission);
@@ -6709,7 +7003,28 @@ function ThreadCard(props) {
         // Let the card play its hide animation before the feed drops it.
         window.setTimeout(() => board.file(thread), 200);
     };
-    return (React.createElement("article", { className: `db-card${filing ? ' is-filing' : ''}`, "data-status": status },
+    /**
+     * Route one selection to the box that is open.
+     *
+     * A card with its reply box open keeps the quote there, beside the draft it
+     * belongs to; every other card hands it to the panel composer, which is where
+     * a dispatch from this text would start.
+     * @param text - selected card text.
+     */
+    const quoteFromCard = (text) => {
+        // The box that is open owns the quote: a pending question first (it is
+        // modal in practice), then this card's reply box, then the composer.
+        if (answerQuote.current !== null && answerQuote.current(text))
+            return;
+        if (replying) {
+            setReplyQuotes(list => [...list, { id: newId(), text }]);
+            replyRef.current?.focus();
+            return;
+        }
+        onQuote(text);
+    };
+    return (React.createElement("article", { className: `db-card${filing ? ' is-filing' : ''}`, "data-status": status, ref: cardRef },
+        React.createElement(QuoteSelection, { rootRef: cardRef, t: t, onQuote: quoteFromCard }),
         React.createElement("div", { className: "db-card-head" },
             React.createElement("button", { className: "db-badge is-workspace", title: thread.workspaceTitle, onClick: () => onSelectWorkspace(thread.workspaceId) }, thread.workspaceTitle),
             React.createElement("span", { className: "db-card-title", title: title }, title),
@@ -6727,7 +7042,7 @@ function ThreadCard(props) {
                     React.createElement("path", { d: "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" }),
                     React.createElement("path", { d: "M10 13h4" })),
                 t('fileAway'))) : null),
-        React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: turns.indexOf(candidate) + 1, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t })))),
+        React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: turns.indexOf(candidate) + 1, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t, quoteSink: answerQuote })))),
         queued.length > 0 ? (React.createElement("div", { className: "db-queue" },
             React.createElement("div", { className: "db-queue-head" },
                 React.createElement("span", { className: "db-queue-title" }, t('queueTitle', { n: queued.length })),
@@ -6773,7 +7088,8 @@ function ThreadCard(props) {
                         React.createElement("rect", { x: "6", y: "6", width: "12", height: "12", rx: "2" })),
                     t('stopTurn')))) : null),
         replying ? (React.createElement("div", { className: "db-reply", onDragOver: event => event.preventDefault(), onDrop: draft.onDrop },
-            React.createElement("textarea", { className: "db-ta", rows: 3, value: replyText, placeholder: t('replyPlaceholder'), onChange: event => setReplyText(event.target.value), onPaste: draft.onPaste, onKeyDown: event => {
+            React.createElement(QuoteTray, { quotes: replyQuotes, t: t, onRemove: id => setReplyQuotes(list => list.filter(quote => quote.id !== id)) }),
+            React.createElement("textarea", { ref: replyRef, className: "db-ta", rows: 3, value: replyText, placeholder: t('replyPlaceholder'), onChange: event => setReplyText(event.target.value), onPaste: draft.onPaste, onKeyDown: event => {
                     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                         event.preventDefault();
                         sendReply();
@@ -6783,8 +7099,8 @@ function ThreadCard(props) {
             React.createElement("div", { className: "db-actions", style: { marginTop: 0 } },
                 React.createElement(AttachButton, { t: t, onPick: draft.pick, inputRef: draft.inputRef, onFiles: draft.addFiles }),
                 React.createElement(DispatchPickers, { t: t, models: models, permissions: permissions, model: replyModel, effort: replyEffort, permission: replyPermission, current: replyCurrent, currentPermission: replyPermissionCurrent, permissionDefault: permissionDefault, onModel: value => { setReplyModel(value); setReplyEffort(''); }, onEffort: setReplyEffort, onPermission: setReplyPermission }),
-                React.createElement("button", { className: "db-btn is-primary", disabled: replySending || (replyText.trim().length === 0 && draft.attachments.length === 0), onClick: sendReply }, t('reply')),
-                React.createElement("button", { className: "db-btn", onClick: () => { setReplying(false); setReplyText(''); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear(); } }, t('close'))))) : null));
+                React.createElement("button", { className: "db-btn is-primary", disabled: replySending || (replyBody.length === 0 && draft.attachments.length === 0), onClick: sendReply }, t('reply')),
+                React.createElement("button", { className: "db-btn", onClick: () => { setReplying(false); setReplyText(''); setReplyQuotes([]); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear(); } }, t('close'))))) : null));
 }
 /**
  * One turn of a card: the user's ask above a dashed divider and the answer
@@ -6792,21 +7108,27 @@ function ThreadCard(props) {
  * is expanded, newest first.
  */
 function TurnBlock(props) {
-    const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t } = props;
+    const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, quoteSink } = props;
     const [open, setOpen] = useState(false);
     // Older turns open with their answer folded: the card stays scannable while
     // the whole history is in reach.
     const [reportOpen, setReportOpen] = useState(latest);
     const long = turn.task.length > 260 || turn.task.split('\n').length > 4;
+    // A retry turn names the turn it continues, so the card shows which one it
+    // resumes instead of reading like a user-written follow-up.
+    const resumed = turn.resumeOf === undefined
+        ? 0
+        : thread.turns.findIndex(candidate => candidate.id === turn.resumeOf) + 1;
     return (React.createElement("section", { className: "db-turn", "data-status": turn.status },
         React.createElement("div", { className: "db-turn-meta" },
             React.createElement("span", { className: "db-turn-no" }, t('turnNo', { n: index })),
+            resumed > 0 ? React.createElement("span", { className: "db-turn-tag" }, t('resumeTag', { n: resumed })) : null,
             React.createElement("span", { className: "db-turn-time" }, relativeTime(turn.createdAt, t)),
             React.createElement("span", { className: "db-spacer" }),
             React.createElement("span", { className: "db-turn-status" },
                 React.createElement("span", { className: `db-dot ${statusClass(turn.status)}` }),
                 statusLabel(turn.status, t))),
-        React.createElement("div", { className: `db-task${long && !open ? ' is-clamped' : ''}` }, turn.task),
+        React.createElement("div", { className: `db-task${long && !open ? ' is-clamped' : ''}`, "data-db-quote-source": true }, turn.task),
         long ? (React.createElement("button", { className: "db-task-toggle", onClick: () => setOpen(value => !value) }, open ? t('collapse') : t('expand'))) : null,
         turn.attachments && turn.attachments.length > 0 ? (React.createElement("div", { className: "db-attach-summary" },
             React.createElement("span", { className: "db-attach-label" }, t('attachmentsLabel', { n: turn.attachments.length })),
@@ -6815,7 +7137,7 @@ function TurnBlock(props) {
             React.createElement("span", { className: "db-steer-tag" }, t('steerTag')),
             React.createElement("span", { className: "db-steer-text" }, steer.text)))))) : null,
         React.createElement("div", { className: "db-turn-answer" },
-            pending !== undefined ? (React.createElement(PendingBlock, { thread: thread, pending: pending, board: board, t: t })) : elsewhere ? (React.createElement("div", { className: "db-pending is-quiet" },
+            pending !== undefined ? (React.createElement(PendingBlock, { thread: thread, pending: pending, board: board, t: t, quoteSink: quoteSink })) : elsewhere ? (React.createElement("div", { className: "db-pending is-quiet" },
                 React.createElement("div", { className: "db-pending-head" },
                     React.createElement("span", { className: "db-dot is-warn" }),
                     React.createElement("span", null, t('needsInput'))),
@@ -6843,7 +7165,7 @@ function TurnBlock(props) {
                 React.createElement("div", { className: "db-report-wrap" },
                     React.createElement("div", { className: "db-report-inner" },
                         React.createElement(ReportBody, { text: turn.report, t: t }))))) : null,
-            turn.error ? React.createElement("div", { className: "db-error-text" }, turn.error) : null,
+            turn.error ? React.createElement("div", { className: "db-error-text", "data-db-quote-source": true }, turn.error) : null,
             turn.status === 'stopped' && !turn.report && !turn.error ? (React.createElement("div", { className: "db-turn-note" }, t('turnStopped'))) : null)));
 }
 /**
@@ -7154,7 +7476,7 @@ function HandoffPicker(props) {
         React.createElement("div", { className: "db-mention-foot" }, t('handoffMenuHint'))));
 }
 function Composer(props) {
-    const { t, board, workspaces, sessions, settings, models, modelDefault, permissions, permissionDefault, agents, workspaceId, onWorkspace, prefill } = props;
+    const { t, board, workspaces, sessions, settings, models, modelDefault, permissions, permissionDefault, agents, workspaceId, onWorkspace, prefill, quote } = props;
     // Opening a Session unmounts the panel, so an unsent dispatch is restored
     // from the board: text, attachments, and the target the user picked.
     const savedComposer = board.draftOf('composer');
@@ -7188,6 +7510,7 @@ function Composer(props) {
     const [pickerOpen, setPickerOpen] = useState(false);
     const [handoffOpen, setHandoffOpen] = useState(false);
     const draft = useAttachmentDraft(board, t, savedComposer?.attachments);
+    const [quotes, setQuotes] = useState(savedComposer?.quotes ?? []);
     const textareaRef = useRef(null);
     const lastWorkspace = useRef(workspaceId);
     const workspace = workspaces.find(item => item.workspaceId === workspaceId);
@@ -7204,6 +7527,15 @@ function Composer(props) {
         document.addEventListener('mousedown', close);
         return () => document.removeEventListener('mousedown', close);
     }, [pickerOpen, handoffOpen]);
+    // A card hands over quoted text when its own reply box is closed. The nonce
+    // makes the same excerpt quotable twice, and focus stays here so the user can
+    // keep typing the ask it belongs to.
+    useEffect(() => {
+        if (quote === null)
+            return;
+        setQuotes(list => [...list, { id: newId(), text: quote.text }]);
+        textareaRef.current?.focus();
+    }, [quote]);
     // A file reference is relative to the workspace it was picked in; after a
     // workspace change the old `@…` token would address a different tree (or no
     // workspace at all), so the composer drops the token and keeps the prose.
@@ -7222,7 +7554,7 @@ function Composer(props) {
     // Keep the draft current on every edit. The idle check keeps a composer that
     // was never used from leaving an empty draft behind.
     useEffect(() => {
-        const idle = text.trim().length === 0 && draft.attachments.length === 0
+        const idle = text.trim().length === 0 && draft.attachments.length === 0 && quotes.length === 0
             && targetSessionId.length === 0 && mode === settings.defaultMode
             && agentChoice.length === 0 && handoff.status === 'idle';
         if (idle) {
@@ -7232,6 +7564,7 @@ function Composer(props) {
         board.saveDraft('composer', {
             text,
             attachments: draft.attachments,
+            quotes,
             mode,
             targetSessionId,
             model: modelChoice,
@@ -7240,7 +7573,7 @@ function Composer(props) {
             agent: agentChoice,
             ...(handoff.status === 'ready' ? { handoff: { source: handoff.source, text: handoff.text } } : {}),
         });
-    }, [board, text, draft.attachments, mode, targetSessionId, modelChoice, modelEffort, permissionChoice, agentChoice, handoff, settings.defaultMode]);
+    }, [board, text, draft.attachments, quotes, mode, targetSessionId, modelChoice, modelEffort, permissionChoice, agentChoice, handoff, settings.defaultMode]);
     // A restored target can name a Session that no longer exists; drop it once
     // the list is loaded instead of dispatching into nothing.
     useEffect(() => {
@@ -7736,15 +8069,19 @@ function Composer(props) {
         clearHandoff();
     };
     const send = async () => {
-        const task = text.trim();
+        const typed = text.trim();
+        // Quotes lead the prompt; a command line stays command-only, because the
+        // Host parses the first token and a blockquote in front would hide it.
+        const task = composeQuoted(quotes, typed);
         if (sending || !workspace)
             return;
         if (task.length === 0 && draft.attachments.length === 0)
             return;
         const attachments = draft.attachments;
+        const quoted = quotes;
         setSending(true);
         try {
-            if (task.startsWith('/')) {
+            if (quoted.length === 0 && typed.startsWith('/')) {
                 // A typed command line (not only a menu pick) resolves against the
                 // same catalogs. Unknown names and skills fall through as prompts.
                 let commands = commandItems;
@@ -7819,6 +8156,7 @@ function Composer(props) {
             // draft so the text, pasted images, and the brief cannot be sent twice:
             // the next dispatch starts from no handoff unless the user picks one.
             setText('');
+            setQuotes([]);
             setTrigger(null);
             draft.clear();
             board.clearDraft('composer');
@@ -7852,7 +8190,7 @@ function Composer(props) {
     const canSend = Boolean(workspace)
         && !sending
         && !handoffBlocked
-        && (text.trim().length > 0 || draft.attachments.length > 0)
+        && (text.trim().length > 0 || draft.attachments.length > 0 || quotes.length > 0)
         && (mode === 'new' || Boolean(targetSessionId || autoTarget));
     let hint = '';
     let warn = false;
@@ -7917,6 +8255,7 @@ function Composer(props) {
                         handoffOn ? (React.createElement("button", { type: "button", className: "db-handoff-x", "aria-label": t('handoffClear'), title: t('handoffClear'), onClick: event => { event.stopPropagation(); clearHandoff(); } }, "\u00D7")) : null),
                     handoffOpen ? (React.createElement("span", { onMouseDown: event => event.stopPropagation() },
                         React.createElement(HandoffPicker, { t: t, choice: handoffOn ? handoff.source.sessionId : 'none', sources: handoffSources, onPick: pickHandoff, onClose: () => setHandoffOpen(false) }))) : null)) : null)) : null,
+            React.createElement(QuoteTray, { quotes: quotes, t: t, onRemove: id => setQuotes(list => list.filter(item => item.id !== id)) }),
             React.createElement(AttachmentTray, { items: draft.attachments, t: t, onRemove: draft.remove }),
             React.createElement("textarea", { ref: textareaRef, className: "db-composer-ta", rows: 2, value: text, placeholder: t('composerPlaceholder'), onPaste: draft.onPaste, onChange: event => {
                     const value = event.target.value;
@@ -8021,39 +8360,28 @@ const selectWhole = (state) => state;
 const EMPTY_SESSION_STATUS = new Map();
 const emptySessionStatus = (selector) => selector(EMPTY_SESSION_STATUS);
 /**
- * Bottom-right overview: what the feed is doing right now.
+ * Live task counts beside the task header's search box.
  *
- * Only the task counts are charted. Machine readings were dropped on purpose:
- * a browser cannot read CPU or GPU utilization, so the panel would have shown
- * three honest-but-uninteresting numbers next to the one the user asked for.
- * Filed cards never count — a task that is filed away is done with.
+ * One colored dot and a number per bucket replaces the sentence the header used
+ * to carry: same information in less width, and the dot is the color the cards
+ * already use for that state. Zero buckets stay out — a dot with `0` next to it
+ * is noise. Filed cards never count; a filed task is done with.
  */
-function OverviewPanel(props) {
-    const { t, open, running, waiting, done, onToggle } = props;
-    const peak = Math.max(running, waiting, done, 1);
-    const total = running + waiting + done;
-    const bars = [
-        { key: 'running', label: t('overviewRunning'), value: running, color: 'var(--dsw-alias-state-business-primary)' },
-        { key: 'waiting', label: t('overviewWaiting'), value: waiting, color: 'var(--dsw-alias-state-warn-primary)' },
-        { key: 'done', label: t('overviewDone'), value: done, color: 'var(--dsw-alias-state-success-primary)' },
+function StatusTally(props) {
+    const { t, running, waiting } = props;
+    const buckets = [
+        { status: 'running', value: running },
+        { status: 'needs-input', value: waiting },
     ];
-    return (React.createElement("aside", { className: `db-overview${open ? '' : ' is-collapsed'}`, "aria-label": t('overview') },
-        React.createElement("button", { type: "button", className: "db-overview-head", "aria-expanded": open, title: open ? t('overviewCollapse') : t('overviewExpand'), onClick: onToggle },
-            React.createElement("svg", { width: "13", height: "13", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-                React.createElement("path", { d: "M4 20V9M10 20V4M16 20v-7M22 20H2" })),
-            React.createElement("strong", null, t('overview')),
-            React.createElement("span", { className: "db-zone-count" }, total),
-            React.createElement("span", { className: "db-spacer" }),
-            React.createElement("svg", { className: `db-chevron${open ? '' : ' is-collapsed'}`, width: "10", height: "10", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2.4", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-                React.createElement("path", { d: "m6 9 6 6 6-6" }))),
-        open ? (React.createElement("div", { className: "db-overview-body" },
-            React.createElement("div", { className: "db-chart", role: "img", "aria-label": `${t('overviewRunning')} ${running} · ${t('overviewWaiting')} ${waiting} · ${t('overviewDone')} ${done}` }, bars.map(bar => (React.createElement("div", { className: "db-chart-col", key: bar.key },
-                React.createElement("span", { className: "db-chart-value" }, bar.value),
-                React.createElement("span", { className: "db-chart-bar", style: {
-                        height: `${Math.max(3, Math.round((bar.value / peak) * 44))}px`,
-                        background: bar.value > 0 ? bar.color : 'var(--dsw-alias-bg-overlay)',
-                    } }),
-                React.createElement("span", { className: "db-chart-label" }, bar.label))))))) : null));
+    const shown = buckets.filter(bucket => bucket.value > 0);
+    if (shown.length === 0)
+        return null;
+    return (React.createElement("span", { className: "db-tally" }, shown.map(bucket => {
+        const label = statusLabel(bucket.status, t);
+        return (React.createElement("span", { className: "db-tally-item", key: bucket.status, role: "img", "aria-label": `${label} ${bucket.value}`, title: `${label} ${bucket.value}` },
+            React.createElement("span", { className: `db-dot ${statusClass(bucket.status)}`, "aria-hidden": true }),
+            React.createElement("span", { className: "db-tally-value", "aria-hidden": true }, bucket.value)));
+    })));
 }
 /** Status-filter glyph: a funnel, the shell's filter affordance. */
 function FilterGlyph({ size = 11 }) {
@@ -8113,6 +8441,9 @@ function Panel(props) {
     // A monotonic counter, not the clock: the same card can be picked twice within
     // one millisecond, and an unchanged nonce would leave the composer untouched.
     const prefillNonce = useRef(0);
+    /** A quote a card sent to the composer; its nonce makes repeats distinct. */
+    const [composerQuote, setComposerQuote] = useState(null);
+    const quoteNonce = useRef(0);
     const [workspaceQuery, setWorkspaceQuery] = useState('');
     const [filedQuery, setFiledQuery] = useState('');
     const [taskQuery, setTaskQuery] = useState('');
@@ -8161,7 +8492,6 @@ function Panel(props) {
         return status === 'running' || status === 'queued';
     }).length;
     const waitingCount = threads.filter(thread => threadStatus(thread) === 'needs-input').length;
-    const doneCount = threads.filter(thread => threadStatus(thread) === 'done' && !thread.filed).length;
     const settings = board.getSettings();
     /** Cards the task header's search box and status filter leave visible. */
     const visibleThreads = (() => {
@@ -8277,8 +8607,7 @@ function Panel(props) {
         folders.length > 0 ? (React.createElement(FolderStrip, { t: t, folders: folders, collapsed: ui.filedCollapsed, query: filedQuery, onQuery: setFiledQuery, onToggle: () => board.setFiledCollapsed(!ui.filedCollapsed), onOpen: openFolder })) : null,
         React.createElement("section", { className: "db-feedzone" },
             React.createElement(ZoneHead, { title: t('tasksZone'), count: visibleThreads.length, glyph: React.createElement(TasksGlyph, null) },
-                runningCount > 0 ? (React.createElement("span", { className: "db-zone-note" }, t('runningCount', { n: runningCount }))) : null,
-                waitingCount > 0 ? React.createElement("span", { className: "db-zone-note db-ws-wait" }, t('headerPending', { n: waitingCount })) : null,
+                React.createElement(StatusTally, { t: t, running: runningCount, waiting: waitingCount }),
                 React.createElement(SearchBox, { value: taskQuery, placeholder: t('taskSearch'), clearLabel: t('searchClear'), onChange: setTaskQuery }),
                 React.createElement(StatusFilterPicker, { t: t, value: statusFilter, onChange: setStatusFilter })),
             React.createElement("main", { className: "db-feed" },
@@ -8287,12 +8616,10 @@ function Panel(props) {
                     React.createElement("strong", null, workspaces.length === 0 ? t('emptyWorkspaces') : threads.length === 0 ? t('emptyTitle') : t('emptyFiledTitle')),
                     workspaces.length === 0 ? null : React.createElement("span", null, threads.length === 0 ? t('emptyBody') : t('emptyFiledBody')))) : visibleThreads.length === 0 ? (React.createElement("div", { className: "db-empty is-inline" },
                     React.createElement("strong", null, t('searchEmptyTasks')),
-                    React.createElement("span", null, `「${taskQuery.trim()}」`))) : visibleThreads.map(thread => (React.createElement(ThreadCard, { key: thread.id, thread: thread, sessions: sessions, board: board, t: t, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', suggestNewAbove: settings.suggestNewAbove, onSelectWorkspace: workspaceId => board.selectWorkspace(workspaceId), onReuse: reuseSetup })))),
-            React.createElement("div", { className: "db-overview-dock" },
-                React.createElement(OverviewPanel, { t: t, open: ui.overviewOpen, running: runningCount, waiting: waitingCount, done: doneCount, onToggle: () => board.setOverviewOpen(!ui.overviewOpen) }))),
+                    React.createElement("span", null, `「${taskQuery.trim()}」`))) : visibleThreads.map(thread => (React.createElement(ThreadCard, { key: thread.id, thread: thread, sessions: sessions, board: board, t: t, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', suggestNewAbove: settings.suggestNewAbove, onSelectWorkspace: workspaceId => board.selectWorkspace(workspaceId), onReuse: reuseSetup, onQuote: text => setComposerQuote({ text, nonce: quoteNonce.current += 1 }) }))))),
         React.createElement("div", { className: "db-composer-wrap" },
             snapshot.toast ? (React.createElement("div", { className: "db-toast", key: snapshot.toast.id, role: "status" }, snapshot.toast.text)) : null,
-            React.createElement(Composer, { t: t, board: board, workspaces: workspaces, sessions: sessions, settings: settings, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', agents: snapshot.agents ?? null, workspaceId: ui.selectedWorkspaceId, onWorkspace: workspaceId => board.selectWorkspace(workspaceId), prefill: prefill })),
+            React.createElement(Composer, { t: t, board: board, workspaces: workspaces, sessions: sessions, settings: settings, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', agents: snapshot.agents ?? null, workspaceId: ui.selectedWorkspaceId, onWorkspace: workspaceId => board.selectWorkspace(workspaceId), prefill: prefill, quote: composerQuote })),
         shownFolder ? (React.createElement(FolderDialog, { key: shownFolder.workspaceId, t: t, folder: shownFolder, closing: folderClosing, onClose: closeFolder, onPick: pickFiled, onRestore: restoreFiled })) : null));
 }
 /**

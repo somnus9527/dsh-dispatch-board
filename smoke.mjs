@@ -352,6 +352,12 @@ const ctx = {
         const sessionId = request.sessionId
         const turn = nextAgentTurn(sessionId)
         const text = promptTextOf(request)
+        if (waitScript[0] === 'reject') {
+          // A prompt the Host refuses: no turn/start, no user message, so the
+          // ask never reaches the transcript.
+          waitScript.shift()
+          return { ok: false, error: { code: 'session/agent-busy', message: 'prompt rejected' } }
+        }
         if (holdPrompts > 0) {
           holdPrompts -= 1
           heldPrompts.push({ sessionId, turn, requestId: request.requestId, content: request.content, text })
@@ -553,6 +559,8 @@ function interpolate(key, params) {
     noWorkspace: '先选一个工作区', modeNew: '新开', modeContinue: '续接', modeFork: '分叉', handoffOn: '附带交接',
     handoffNone: '新会话，不带交接', send: '派发', settings: '设置', report: '回复', openSession: '打开会话',
     continueFrom: '继续', remove: '删除', stop: '停止', retry: '重试', reuseSetup: '据此新开',
+    resumeTag: '续跑第 {n} 轮', quoteAdd: '引用文本', quoteRemove: '移除引用',
+    retryAttachmentsLost: '这条派发没进到会话，重发只带文字；附件需要重新贴上',
     reuseSetupHint: '把这张卡片的配置带进下面的对话框，并把它的会话设为交接来源',
     forkFrom: '分叉', confirmCancel: '取消', forkConfirmFork: '确认分叉', forkConfirmNew: '交接并新开',
     forkConfirmAsk: '从「{title}」分叉出新会话？', forkConfirmContext: '该会话上下文已 {percent}%',
@@ -748,6 +756,18 @@ const typeInto = async (element, value) => {
     Simulate.change(element, { target: { value, selectionStart: value.length, selectionEnd: value.length } })
   })
 }
+/** Select one element's text and let the panel's selectionchange handler run. */
+const selectIn = async (element) => {
+  const range = document.createRange()
+  range.selectNodeContents(element)
+  const selection = window.getSelection()
+  selection.removeAllRanges()
+  selection.addRange(range)
+  await act(async () => { document.dispatchEvent(new window.Event('selectionchange')) })
+  await flush()
+}
+const quotePill = () => document.querySelector('.db-quote-pill')
+
 /** Pick one session through `@`, then dispatch `task` into it. */
 const dispatchInto = async (sessionTitle, task) => {
   const textarea = composerTextarea()
@@ -1011,14 +1031,24 @@ expect([...questionCard.querySelectorAll('.db-q-option.is-active')].some(node =>
   'the earlier answer should survive the pager')
 await click(button('下一题'))
 await pickOption('测试')
+// A quote taken while the batch is open answers the question being asked: the
+// answer box itself has no selection gesture, the card hands it one.
+await selectIn(questionCard.querySelector('.db-task'))
+await waitFor(() => Boolean(quotePill()), 'the quote action over the question card')
+await click(quotePill())
+await waitFor(() => Boolean(questionCard.querySelector('.db-q .db-quote-rail')), 'the quote to land in the answer box')
+// A quote alone already answers the question.
+expect(button('提交回答').disabled === false, 'a quote should count as an answer')
+await typeInto(questionCard.querySelector('.db-q-custom'), '也请看一下引用')
 await click(button('提交回答'))
 expect(question.submitted !== null, 'the batch should be submitted')
-expect(JSON.stringify(question.submitted) === JSON.stringify({
-  answers: [
-    { id: 'q1', selected: ['预发'] },
-    { id: 'q2', selected: ['产品', '测试'] },
-  ],
-}), `unexpected answer batch: ${JSON.stringify(question.submitted)}`)
+const submittedAnswers = question.submitted?.answers ?? []
+expect(JSON.stringify(submittedAnswers.find(answer => answer.id === 'q1')) === JSON.stringify({ id: 'q1', selected: ['预发'] }),
+  `unexpected first answer: ${JSON.stringify(submittedAnswers)}`)
+const submittedQ2 = submittedAnswers.find(answer => answer.id === 'q2')
+expect(JSON.stringify(submittedQ2?.selected) === JSON.stringify(['产品', '测试']), 'the picks of the second answer should survive')
+expect(submittedQ2?.custom?.startsWith('> 再确认两个问题'), `the answer should lead with the quote, saw ${submittedQ2?.custom}`)
+expect(submittedQ2?.custom?.endsWith('也请看一下引用'), 'the typed answer should follow the quote')
 await waitFor(() => cardFor('再确认两个问题')?.getAttribute('data-status') === 'done', 'the question turn to finish')
 
 
@@ -1693,6 +1723,67 @@ await dispatchInto('支付重构', '这轮会失败')
 await waitFor(() => cardFor('这轮会失败')?.getAttribute('data-status') === 'failed', 'the failing turn to fail')
 expect(text().includes('本轮失败'), 'the error text should be shown')
 
+// 6d1. Retry on a landed failure continues the turn: the ask is already in the
+//      transcript, so the new prompt must not repeat it.
+const cardButton = (card, label) => [...card.querySelectorAll('button')].find(node => node.textContent === label)
+const lastPrompt = () => promptTextOf(calls.filter(call => call[0] === 'prompt').at(-1)[1])
+const promptCount = () => calls.filter(call => call[0] === 'prompt').length
+const failedCard = cardFor('这轮会失败')
+await click(cardButton(failedCard, '重试'))
+await waitFor(() => failedCard.textContent.includes('续跑第'), 'the retry to add a continuation turn')
+expect(lastPrompt().includes('继续上一轮没做完的部分'), `a landed retry should continue, saw ${lastPrompt()}`)
+expect(!lastPrompt().includes('这轮会失败'), 'a landed retry must not repeat the original ask')
+expect(failedCard.textContent.includes('本轮失败'), 'the failed turn should keep its error for comparison')
+
+// 6d2. Retry for an ask that never reached the Session re-sends it verbatim.
+waitScript.push('reject')
+await dispatchInto('支付重构', '这条没落地')
+await waitFor(() => cardFor('这条没落地')?.getAttribute('data-status') === 'failed', 'the refused prompt to fail its card')
+const unlandedCard = cardFor('这条没落地')
+const promptsBefore = promptCount()
+await click(cardButton(unlandedCard, '重试'))
+await waitFor(() => promptCount() > promptsBefore, 'the retry to reach the Host')
+expect(lastPrompt() === '这条没落地', `an ask that never landed should be sent again, saw ${lastPrompt()}`)
+expect(!unlandedCard.textContent.includes('续跑第'), 'an unlanded retry keeps its own turn')
+
+// 6d3. Selecting card text offers 引用文本; the quote becomes a removable chip in
+//      the composer and travels as a Markdown blockquote ahead of the ask.
+const composerRail = () => document.querySelector('.db-composer .db-quote-rail')
+const quoteWorkspace = wsCards().find(card => card.textContent.includes('前端骨架'))
+// A workspace card toggles: clicking the selected one clears the target.
+if (!quoteWorkspace.classList.contains('is-selected')) await click(quoteWorkspace)
+await selectIn(unlandedCard.querySelector('.db-task'))
+await waitFor(() => Boolean(quotePill()), 'the quote action to appear over the selection')
+await click(quotePill())
+await waitFor(() => Boolean(composerRail()), 'the quote chip to land in the composer')
+expect(composerRail().textContent.includes('这条没落地'), 'the chip should carry the selected text')
+expect(!quotePill(), 'quoting should dismiss the action')
+await click([...composerRail().querySelectorAll('button')].find(node => node.getAttribute('aria-label') === '移除引用'))
+expect(!composerRail(), 'the chip close control should remove the quote')
+await selectIn(unlandedCard.querySelector('.db-task'))
+await waitFor(() => Boolean(quotePill()), 'the quote action to come back')
+await click(quotePill())
+await waitFor(() => Boolean(composerRail()), 'the quote chip to come back')
+// A quote alone is enough to send: it is content, not a decoration on text.
+await typeInto(composerTextarea(), '引用测试')
+await click(modeButton('新开'))
+expect(button('派发').disabled === false, 'a quoted composer with a workspace should be sendable')
+const promptsBeforeQuote = promptCount()
+await click(button('派发'))
+await waitFor(() => promptCount() > promptsBeforeQuote, 'the quoted dispatch to reach the Host')
+expect(lastPrompt().startsWith('> 这条没落地'), `the prompt should lead with the quote, saw ${lastPrompt()}`)
+expect(lastPrompt().endsWith('引用测试'), 'the ask should follow the quote')
+expect(!composerRail(), 'a sent quote leaves the composer')
+
+// 6d4. A card with its reply box open keeps the quote beside its own draft.
+const quotingReplyCard = cards().find(card => cardButton(card, '继续'))
+await click(cardButton(quotingReplyCard, '继续'))
+await selectIn(quotingReplyCard.querySelector('.db-task'))
+await waitFor(() => Boolean(quotePill()), 'the quote action to appear inside the reply card')
+await click(quotePill())
+await waitFor(() => Boolean(quotingReplyCard.querySelector('.db-reply .db-quote-rail')), 'the quote to land in the reply box')
+expect(!composerRail(), 'an open reply box keeps the quote out of the composer')
+
 // 6e. A ledger written before turns existed still loads: its prompt, reply,
 //     attachments, and title become turn 1 of the card.
 await act(async () => { root.render(null) })
@@ -1706,7 +1797,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
     attachments: [{ kind: 'file', name: 'old.txt', bytes: 3 }],
   }],
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null },
 }))
 exported.apply(ctx)
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
@@ -1765,7 +1856,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
     }],
   }],
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null },
 }))
 exported.apply(ctx)
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
@@ -1816,7 +1907,7 @@ const reseed = async (payload) => {
 }
 const LEDGER_SHELL = {
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null },
 }
 
 // A v3 card left `running` by the old watcher carries no prompt identity, so no
@@ -1957,6 +2048,64 @@ const restoredCard = draftCase.host.querySelector('.db-card')
 expect(Boolean(restoredCard.querySelector('.db-reply')), 'the reply box should reopen with its draft')
 expect(restoredCard.querySelector('.db-reply textarea')?.value === '回复草稿', 'the reply text should come back')
 expect(restoredCard.querySelectorAll('.db-reply .db-attach').length === 1, 'the reply attachment should come back')
+
+// 6l. A running turn's mid-step narration never stands in for its reply: a step
+//     that called a tool is not the answer, so the card shows its progress line
+//     alone until the turn's own answer lands.
+waitScript.push('hold-turn')
+await dispatchInto('支付重构', '旁白不该当回复')
+await waitFor(() => cardFor('旁白不该当回复')?.getAttribute('data-status') === 'running',
+  'the narrated turn to run')
+const narrationCard = cardFor('旁白不该当回复')
+const narrationTurn = openTurns.at(-1)?.turn
+expect(typeof narrationTurn === 'number', 'the held turn should be known to the fake Host')
+pushEvent('s1', 'assistant/message', {
+  turn: narrationTurn,
+  step: 1,
+  message: {
+    role: 'assistant',
+    content: [
+      { type: 'text', text: '现在改卡头结构，再删掉停靠栏：' },
+      { type: 'tool-call', id: 'c-narration', name: 'bash', arguments: '{}' },
+    ],
+  },
+})
+await flush()
+expect(!narrationCard.textContent.includes('现在改卡头结构'),
+  `a mid-turn narration must not become the reply: ${narrationCard.textContent.slice(0, 160)}`)
+expect(narrationCard.textContent.includes('已派发，等待结果'), 'a running turn should keep its progress line')
+releaseOpenTurns()
+await waitFor(() => narrationCard.textContent.includes('本轮回声：旁白不该当回复'), 'the turn answer to land')
+expect(!narrationCard.textContent.includes('现在改卡头结构'), 'the narration must stay out of the reply once the turn ends')
+expect(!narrationCard.textContent.includes('已派发，等待结果'), 'a finished turn should drop its progress line')
+
+// 6m. A card reloaded mid-turn must not resurrect the narration an earlier build
+//     stored as its reply: a turn that has not answered carries no answer, and the
+//     stream that would refill one has nothing to replay here.
+const staleAt = Date.now() - 30_000
+pushEvent('s-stale', 'turn/start', { turn: 1 })
+pushEvent('s-stale', 'user/message', {
+  role: 'user',
+  source: { kind: 'user', rpcId: 'rq-stale' },
+  content: [{ type: 'text', text: '还在跑的一轮' }],
+})
+const stale = await reseed({
+  v: 4,
+  threads: [{
+    id: 'stale-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '还在跑的一轮',
+    mode: 'continue', createdAt: staleAt, updatedAt: staleAt, sessionId: 's-stale',
+    turns: [{
+      id: 'stale-1:1', task: '还在跑的一轮', status: 'running',
+      createdAt: staleAt, startedAt: staleAt, requestId: 'rq-stale', report: '断线前的中途旁白',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+await waitFor(() => stale.host.querySelector('.db-card')?.getAttribute('data-status') === 'running',
+  'the reloaded running card to stay running')
+expect(!stale.host.textContent.includes('断线前的中途旁白'),
+  'a card reloaded mid-turn must not show a stored mid-step narration')
+expect(stale.host.textContent.includes('已派发，等待结果'), 'a reloaded running turn should keep its progress line')
 
 console.log(JSON.stringify({
   ok: true,
