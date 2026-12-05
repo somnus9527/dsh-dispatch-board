@@ -113,9 +113,28 @@ const PANEL_ID = 'dispatch-board';
 const NS = 'dispatch.board';
 const STORE_KEY = 'dsh.dispatch-board.v1';
 /** Bumped when a stored panel choice should not survive the upgrade. */
-const STORE_VERSION = 3;
+const STORE_VERSION = 4;
+/**
+ * Stored version from which `overviewOpen` means the compact overview.
+ *
+ * Kept apart from {@link STORE_VERSION}: a later ledger version must not reset
+ * a choice the user already made about the overview that ships today.
+ */
+const OVERVIEW_SINCE = 3;
 const MAX_THREADS = 160;
-const WAIT_TIMEOUT_MS = 15_000;
+/**
+ * Turns kept per card.
+ *
+ * A card keeps the turns its own dispatches produced; older finished turns are
+ * dropped first, and the card says how many are no longer in the ledger.
+ */
+const MAX_TURNS = 40;
+/** How many messages one follow opening may pull back to re-derive turns. */
+const FOLLOW_TAIL_MESSAGES = 240;
+/** How often a card with still-queued turns compares them with the Host inbox. */
+const QUEUE_POLL_MS = 2_500;
+/** Reconnect attempts for the event stream of one active card. */
+const FOLLOW_RETRIES = 3;
 /** Filed tasks shown per page of a workspace folder. */
 const FOLDER_PAGE_SIZE = 20;
 /** Sessions revealed per scroll batch in the continuation picker. */
@@ -197,6 +216,15 @@ const ZH = {
     runningHint: '已派发，等待结果',
     needsInputHint: '会话在等你处理，点「打开会话」',
     noOutput: '（本轮完成，没有文本输出）',
+    turnNo: '第 {n} 轮',
+    expandTurns: '展开全部 {n} 轮',
+    collapseTurns: '收起较早的 {n} 轮',
+    turnsTrimmed: '更早的 {n} 轮未保留',
+    turnQueuedHint: '已排队，等当前回合结束',
+    cancelQueued: '取消排队',
+    turnStopped: '（本轮已停止）',
+    queueLost: '排队未执行（会话已不在运行）',
+    turnFailed: '本轮出错',
     settings: '设置',
     settingsHint: '设置只保存在本机浏览器',
     settingsDefaultMode: '新任务默认',
@@ -421,6 +449,15 @@ const EN = {
     runningHint: 'Dispatched, waiting for the result',
     needsInputHint: 'The session is waiting for you; open it to answer',
     noOutput: '(this turn finished with no text output)',
+    turnNo: 'Turn {n}',
+    expandTurns: 'Show all {n} turns',
+    collapseTurns: 'Hide the {n} earlier turns',
+    turnsTrimmed: '{n} earlier turns were not kept',
+    turnQueuedHint: 'Queued behind the current turn',
+    cancelQueued: 'Remove from queue',
+    turnStopped: '(this turn was stopped)',
+    queueLost: 'Never ran: the session is no longer running',
+    turnFailed: 'The turn failed',
     settings: 'Settings',
     settingsHint: 'Settings are stored in this browser only',
     settingsDefaultMode: 'Default for new tasks',
@@ -758,26 +795,20 @@ function pendingReasonOf(pending, ctx) {
     const reason = pending?.reason;
     return typeof reason === 'string' && reason.trim().length > 0 ? reason : undefined;
 }
-/** Newest assistant message text from a `session.wait` output window (records are newest first). */
-function extractReport(records) {
-    if (!Array.isArray(records))
+/**
+ * Text of one durable `assistant/message` event.
+ * @param event - wire event of the Session log.
+ * @returns its text blocks joined, or an empty string when it carries none.
+ */
+function assistantTextOf(event) {
+    const content = event?.data?.message?.content;
+    if (!Array.isArray(content))
         return '';
-    for (const record of records) {
-        const event = record?.event;
-        if (!event || event.type !== 'assistant/message')
-            continue;
-        const content = event.data?.message?.content;
-        if (!Array.isArray(content))
-            continue;
-        const text = content
-            .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
-            .map((part) => part.text)
-            .join('\n')
-            .trim();
-        if (text.length > 0)
-            return text;
-    }
-    return '';
+    return content
+        .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('\n')
+        .trim();
 }
 /**
  * The `#`, `@`, or `/` token under the caret, when one is being typed.
@@ -1084,10 +1115,10 @@ function workspaceInitial(label) {
 }
 /**
  * Whether a task card matches the task search: its short fields are matched
- * as a subsequence, its prompt as a plain substring.
+ * as a subsequence, every turn's prompt as a plain substring.
  *
  * Subsequence matching over a whole prompt would make every card match every
- * two-letter query just by having enough text, so the prompt stays literal.
+ * two-letter query just by having enough text, so prompts stay literal.
  * @param thread - ledger entry to test.
  * @param query - trimmed search box text.
  * @returns true when the card should stay visible.
@@ -1096,16 +1127,176 @@ function threadMatches(thread, query) {
     if (query.length === 0)
         return true;
     const short = `${thread.title} ${thread.workspaceTitle} ${thread.sessionTitle ?? ''}`;
-    return fuzzyScore(short, query) >= 0 || thread.task.toLowerCase().includes(query.toLowerCase());
+    if (fuzzyScore(short, query) >= 0)
+        return true;
+    const needle = query.toLowerCase();
+    return thread.turns.some(turn => turn.task.toLowerCase().includes(needle));
+}
+/** The turn a card is showing and acting on: its last one. */
+function currentTurn(thread) {
+    return thread.turns[thread.turns.length - 1];
+}
+/**
+ * Status a card presents.
+ *
+ * A card can hold a running turn and a queued one at the same time, so the
+ * state that needs attention wins: a pending question, then a running turn,
+ * then the queue, and only then the turn the card is showing.
+ */
+function threadStatus(thread) {
+    const turns = thread.turns;
+    if (turns.some(turn => turn.status === 'needs-input'))
+        return 'needs-input';
+    if (turns.some(turn => turn.status === 'running'))
+        return 'running';
+    if (turns.some(turn => turn.status === 'queued'))
+        return 'queued';
+    return currentTurn(thread)?.status ?? 'done';
+}
+/** The turn that is running or waiting on the user, when the card has one. */
+function liveTurn(thread) {
+    return thread.turns.find(turn => turn.status === 'running' || turn.status === 'needs-input');
+}
+/** Whether a turn has not reached a terminal state yet. */
+function turnActive(turn) {
+    return turn.status === 'queued' || turn.status === 'running' || turn.status === 'needs-input';
+}
+/** Whether any turn of a card is still queued, running, or waiting on the user. */
+function hasActiveTurn(thread) {
+    return thread.turns.some(turnActive);
+}
+/** Whether any turn of a card still waits in the Host inbox. */
+function hasQueuedTurn(thread) {
+    return thread.turns.some(turn => turn.status === 'queued');
+}
+/** Drop the oldest finished turns beyond {@link MAX_TURNS}. */
+function trimTurns(thread) {
+    while (thread.turns.length > MAX_TURNS) {
+        const index = thread.turns.findIndex(turn => !turnActive(turn));
+        if (index < 0)
+            return;
+        thread.turns.splice(index, 1);
+        thread.turnsTrimmed = (thread.turnsTrimmed ?? 0) + 1;
+    }
 }
 /** A ledger record without attachment previews. */
 function trimPreviews(thread) {
-    const attachments = thread.attachments;
-    if (!attachments || !attachments.some(attachment => attachment.thumb !== undefined))
+    if (!thread.turns.some(turn => turn.attachments?.some(attachment => attachment.thumb !== undefined)))
         return thread;
     return {
         ...thread,
-        attachments: attachments.map(({ thumb: _thumb, ...rest }) => rest),
+        turns: thread.turns.map(turn => {
+            const attachments = turn.attachments;
+            if (!attachments || !attachments.some(attachment => attachment.thumb !== undefined))
+                return turn;
+            return { ...turn, attachments: attachments.map(({ thumb: _thumb, ...rest }) => rest) };
+        }),
+    };
+}
+/** Attachment summary from a stored record, or undefined when it is unusable. */
+function normalizeAttachment(raw) {
+    if (!raw || typeof raw !== 'object')
+        return null;
+    if (raw.kind !== 'image' && raw.kind !== 'file')
+        return null;
+    if (typeof raw.name !== 'string' || typeof raw.bytes !== 'number')
+        return null;
+    return {
+        kind: raw.kind,
+        name: raw.name,
+        bytes: raw.bytes,
+        ...(typeof raw.thumb === 'string' ? { thumb: raw.thumb } : {}),
+    };
+}
+/** One stored turn, or undefined when the record is not a turn. */
+function normalizeTurn(raw, index) {
+    if (!raw || typeof raw !== 'object')
+        return undefined;
+    if (typeof raw.task !== 'string' || typeof raw.status !== 'string')
+        return undefined;
+    const status = raw.status === 'queued' || raw.status === 'running' || raw.status === 'needs-input'
+        || raw.status === 'done' || raw.status === 'failed' || raw.status === 'stopped'
+        ? raw.status
+        : 'done';
+    const attachments = [];
+    if (Array.isArray(raw.attachments)) {
+        for (const item of raw.attachments) {
+            const attachment = normalizeAttachment(item);
+            if (attachment)
+                attachments.push(attachment);
+        }
+    }
+    return {
+        id: typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : `turn-${index + 1}`,
+        task: raw.task,
+        status,
+        createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Date.now(),
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(typeof raw.startedAt === 'number' ? { startedAt: raw.startedAt } : {}),
+        ...(typeof raw.endedAt === 'number' ? { endedAt: raw.endedAt } : {}),
+        ...(typeof raw.report === 'string' ? { report: raw.report } : {}),
+        ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
+        ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
+        ...(typeof raw.agentTurn === 'number' ? { agentTurn: raw.agentTurn } : {}),
+        ...(typeof raw.endReason === 'string' ? { endReason: raw.endReason } : {}),
+    };
+}
+/**
+ * One stored card, migrated to the turn model.
+ *
+ * A pre-v4 record kept one prompt and one reply on the card itself; that
+ * becomes turn 1, so upgrading never drops what the user already dispatched.
+ * @param raw - stored card.
+ * @returns the normalized card, or undefined when it cannot be read.
+ */
+function normalizeThread(raw) {
+    if (!raw || typeof raw.id !== 'string' || typeof raw.workspaceId !== 'string')
+        return undefined;
+    const turns = [];
+    if (Array.isArray(raw.turns)) {
+        for (const [index, item] of raw.turns.entries()) {
+            const turn = normalizeTurn(item, index);
+            if (turn)
+                turns.push(turn);
+        }
+    }
+    if (turns.length === 0 && typeof raw.task === 'string' && typeof raw.status === 'string') {
+        const legacy = normalizeTurn({
+            id: `${raw.id}:1`,
+            task: raw.task,
+            status: raw.status,
+            createdAt: raw.createdAt,
+            startedAt: raw.startedAt,
+            endedAt: raw.endedAt,
+            report: raw.report,
+            error: raw.error,
+            attachments: raw.attachments,
+        }, 0);
+        if (legacy)
+            turns.push(legacy);
+    }
+    if (turns.length === 0)
+        return undefined;
+    const last = turns[turns.length - 1];
+    const first = turns[0];
+    const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.length > 0 ? raw.sessionId : undefined;
+    const sessionTitle = typeof raw.sessionTitle === 'string' && raw.sessionTitle.length > 0 ? raw.sessionTitle : undefined;
+    return {
+        id: raw.id,
+        workspaceId: raw.workspaceId,
+        workspaceTitle: typeof raw.workspaceTitle === 'string' ? raw.workspaceTitle : '',
+        title: typeof raw.title === 'string' && raw.title.length > 0 ? raw.title : firstLine(first.task, 72),
+        mode: raw.mode === 'continue' || raw.mode === 'fork' ? raw.mode : 'new',
+        createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : first.createdAt,
+        updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : last.createdAt,
+        turns,
+        ...(sessionId === undefined ? {} : { sessionId }),
+        ...(sessionTitle === undefined ? {} : { sessionTitle }),
+        ...(raw.filed === true ? { filed: true } : {}),
+        ...(typeof raw.filedAt === 'number' ? { filedAt: raw.filedAt } : {}),
+        ...(typeof raw.agentPreset === 'string' && raw.agentPreset.length > 0 ? { agentPreset: raw.agentPreset } : {}),
+        ...(typeof raw.turnsTrimmed === 'number' && raw.turnsTrimmed > 0 ? { turnsTrimmed: raw.turnsTrimmed } : {}),
+        ...(typeof raw.pendingKey === 'string' && raw.pendingKey.length > 0 ? { pendingKey: raw.pendingKey } : {}),
     };
 }
 /**
@@ -1140,8 +1331,15 @@ async function makeThumbnail(file) {
 class Board {
     ctx;
     listeners = new Set();
+    /** Open event stream of each card that has work in flight. */
     watches = new Map();
+    /** Queue probes of cards whose prompts still wait in the Host inbox. */
+    queuePolls = new Map();
     inputPolls = new Map();
+    /** Card turn the latest owned `user/message` opened, per card; null when a foreign prompt did. */
+    activeTurn = new Map();
+    /** Latest `turn/start` number seen per card, used to label its turns. */
+    agentTurns = new Map();
     snapshot = { threads: [], unread: 0, error: null, ready: false, toast: null };
     threads = [];
     settings = { ...DEFAULT_SETTINGS };
@@ -1234,11 +1432,13 @@ class Board {
             if (raw) {
                 const parsed = JSON.parse(raw);
                 if (parsed && Array.isArray(parsed.threads)) {
-                    this.threads = parsed.threads.filter((thread) => thread
-                        && typeof thread.id === 'string'
-                        && typeof thread.workspaceId === 'string'
-                        && typeof thread.task === 'string'
-                        && typeof thread.status === 'string').slice(0, MAX_THREADS);
+                    const threads = [];
+                    for (const item of parsed.threads) {
+                        const thread = normalizeThread(item);
+                        if (thread)
+                            threads.push(thread);
+                    }
+                    this.threads = threads.slice(0, MAX_THREADS);
                 }
                 this.settings = this.normalizeSettings(parsed?.settings);
                 this.ui = this.normalizeUi(parsed?.ui, parsed?.v);
@@ -1266,7 +1466,7 @@ class Board {
         return {
             workspaceCollapsed: patch?.workspaceCollapsed === true,
             filedCollapsed: patch?.filedCollapsed === true,
-            overviewOpen: (typeof version === 'number' && version >= STORE_VERSION) ? patch?.overviewOpen !== false : true,
+            overviewOpen: (typeof version === 'number' && version >= OVERVIEW_SINCE) ? patch?.overviewOpen !== false : true,
             selectedWorkspaceId: typeof patch?.selectedWorkspaceId === 'string' && patch.selectedWorkspaceId.length > 0
                 ? patch.selectedWorkspaceId
                 : null,
@@ -1326,7 +1526,10 @@ class Board {
         // A board publication is only worth re-rendering when something a surface
         // reads changed; identical state must not churn the feed. Settings are part
         // of that state: the settings popover reads them through the same snapshot.
-        const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.overviewOpen ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => `${thread.id}:${thread.status}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${thread.report?.length ?? 0}:${thread.error?.length ?? 0}`).join(';')}`;
+        const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.overviewOpen ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+            const turn = currentTurn(thread);
+            return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}`;
+        }).join(';')}`;
         if (signature === this.lastSignature)
             return;
         this.lastSignature = signature;
@@ -1822,7 +2025,7 @@ class Board {
         const bound = this.threads.filter(thread => thread.sessionId === sessionId);
         if (bound.length === 0)
             return undefined;
-        const live = bound.filter(thread => thread.status === 'running' || thread.status === 'queued' || thread.status === 'needs-input');
+        const live = bound.filter(thread => hasActiveTurn(thread));
         const pool = live.length > 0 ? live : bound;
         return pool.reduce((best, thread) => (thread.createdAt > best.createdAt ? thread : best), pool[0]);
     }
@@ -1877,12 +2080,14 @@ class Board {
                 continue;
             const pending = this.pendingOf(thread.sessionId);
             const key = typeof pending?.key === 'string' ? pending.key : undefined;
-            const finished = thread.status === 'done' || thread.status === 'failed' || thread.status === 'stopped';
-            const owns = key !== undefined && !finished && this.ownerOf(thread.sessionId)?.id === thread.id;
+            const turn = liveTurn(thread) ?? currentTurn(thread);
+            if (turn === undefined)
+                continue;
+            const owns = key !== undefined && turnActive(turn) && this.ownerOf(thread.sessionId)?.id === thread.id;
             if (owns && thread.pendingKey !== key) {
                 thread.pendingKey = key;
-                if (thread.status !== 'needs-input') {
-                    thread.status = 'needs-input';
+                if (turn.status !== 'needs-input') {
+                    turn.status = 'needs-input';
                     thread.updatedAt = Date.now();
                 }
                 if (!this.panelOpen)
@@ -1893,11 +2098,11 @@ class Board {
             if (!owns && thread.pendingKey !== undefined) {
                 thread.pendingKey = undefined;
                 changed = true;
-                if (thread.status === 'needs-input') {
-                    thread.status = 'running';
-                    thread.startedAt = Date.now();
+                if (turn.status === 'needs-input') {
+                    turn.status = 'running';
+                    turn.startedAt ??= Date.now();
                     thread.updatedAt = Date.now();
-                    void this.watch(thread);
+                    this.ensureTracking(thread);
                 }
             }
         }
@@ -1917,9 +2122,14 @@ class Board {
             }
             this.pendingUnsubscribe = undefined;
         }
-        for (const token of this.watches.values())
+        for (const token of this.watches.values()) {
             token.cancelled = true;
+            token.abort.abort();
+        }
         this.watches.clear();
+        for (const timer of this.queuePolls.values())
+            window.clearTimeout(timer);
+        this.queuePolls.clear();
         for (const timer of this.inputPolls.values())
             window.clearTimeout(timer);
         this.inputPolls.clear();
@@ -1931,20 +2141,38 @@ class Board {
             window.clearTimeout(this.toastTimer);
         this.save();
     }
+    /**
+     * Reattach every card that was mid-flight when the page went away.
+     *
+     * A turn whose prompt never reached the Host cannot be resumed; one that did
+     * is resolved from the Session's own log (or its queue row), so a reload
+     * neither loses the turn nor leaves it spinning.
+     */
     resumeAll() {
         for (const thread of this.threads) {
-            if (thread.status === 'running' || thread.status === 'queued') {
-                if (!thread.sessionId || thread.afterSeq === undefined) {
-                    this.fail(thread, '上一轮没有完成派发；请重试');
-                }
-                else {
-                    void this.watch(thread);
-                }
+            const undelivered = thread.turns.find(turn => turn.status === 'queued' && turn.requestId === undefined);
+            if (undelivered) {
+                undelivered.status = 'failed';
+                undelivered.error = '上一轮没有完成派发；请重试';
+                undelivered.endedAt = Date.now();
             }
-            else if (thread.status === 'needs-input') {
+            if (thread.sessionId === undefined) {
+                for (const turn of thread.turns) {
+                    if (!turnActive(turn))
+                        continue;
+                    turn.status = 'failed';
+                    turn.error = '上一轮没有完成派发；请重试';
+                    turn.endedAt = Date.now();
+                }
+                continue;
+            }
+            if (hasActiveTurn(thread))
+                this.ensureTracking(thread);
+            if (thread.pendingKey !== undefined)
                 this.pollInput(thread);
-            }
         }
+        this.emit();
+        this.save();
     }
     // -- workspace/session helpers -----------------------------------------
     workspace(workspaceId) {
@@ -2195,11 +2423,14 @@ class Board {
     }
     /**
      * Whether a card reached a terminal state and may be filed.
+     *
+     * A card with turns still queued or running has not reached one, even when
+     * the visible turn already finished.
      * @param thread - ledger entry to check.
-     * @returns true for done, failed, and stopped cards.
+     * @returns true for a card whose every turn is done, failed, or stopped.
      */
     canFile(thread) {
-        return thread.status === 'done' || thread.status === 'failed' || thread.status === 'stopped';
+        return !hasActiveTurn(thread);
     }
     /**
      * File a finished card away into its workspace folder.
@@ -2249,25 +2480,24 @@ class Board {
      */
     async dispatch(options) {
         const now = Date.now();
-        const attachmentSummary = (options.attachments ?? []).map(attachment => ({
-            kind: attachment.kind,
-            name: attachment.name,
-            bytes: attachment.bytes,
-            ...(attachment.thumb === undefined ? {} : { thumb: attachment.thumb }),
-        }));
+        // Continuing a Session is the same act as the card's own 继续, so it lands
+        // on the card that already owns that Session instead of opening another.
+        if (options.mode === 'continue' && options.sessionId !== undefined) {
+            const existing = this.cardForSession(options.sessionId);
+            if (existing)
+                return this.appendTurn(existing, options);
+        }
         const thread = {
             id: newId(),
             workspaceId: options.workspaceId,
             workspaceTitle: options.workspaceTitle,
             title: firstLine(options.task, 72),
-            task: options.task,
             mode: options.mode,
-            status: 'queued',
             sessionId: options.mode === 'new' ? undefined : options.sessionId,
             ...(options.agentPreset === undefined || options.agentPreset.length === 0 ? {} : { agentPreset: options.agentPreset }),
             createdAt: now,
             updatedAt: now,
-            ...(attachmentSummary.length > 0 ? { attachments: attachmentSummary } : {}),
+            turns: [this.createTurn(options.task, options)],
         };
         this.threads = [thread, ...this.threads].slice(0, MAX_THREADS);
         this.emit();
@@ -2277,7 +2507,72 @@ class Board {
         await this.run(thread, options);
         return thread;
     }
+    /** One queued turn carrying a dispatch's text and attachments. */
+    createTurn(task, options) {
+        const attachments = [];
+        for (const attachment of options.attachments ?? []) {
+            attachments.push({
+                kind: attachment.kind,
+                name: attachment.name,
+                bytes: attachment.bytes,
+                ...(attachment.thumb === undefined ? {} : { thumb: attachment.thumb }),
+            });
+        }
+        return {
+            id: newId(),
+            task,
+            status: 'queued',
+            createdAt: Date.now(),
+            ...(attachments.length > 0 ? { attachments } : {}),
+        };
+    }
+    /**
+     * The card a continuation belongs to: the newest one still in the feed, else
+     * the newest filed one, which comes back to the feed carrying the new turn.
+     * @param sessionId - Session the continuation targets.
+     * @returns the card to extend, or undefined when no card owns that Session.
+     */
+    cardForSession(sessionId) {
+        const bound = this.threads.filter(thread => thread.sessionId === sessionId);
+        if (bound.length === 0)
+            return undefined;
+        const open = bound.filter(thread => !thread.filed);
+        const pool = open.length > 0 ? open : bound;
+        const target = pool.reduce((best, thread) => (thread.updatedAt > best.updatedAt ? thread : best), pool[0]);
+        if (target.filed) {
+            target.filed = false;
+            target.filedAt = undefined;
+        }
+        return target;
+    }
+    /** Move a card to the head of the feed, where the user just acted. */
+    moveToTop(thread) {
+        this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)];
+    }
+    /** Record one more turn on an existing card and admit it. */
+    async appendTurn(thread, options) {
+        const turn = this.createTurn(options.task, options);
+        thread.turns.push(turn);
+        trimTurns(thread);
+        thread.updatedAt = Date.now();
+        this.moveToTop(thread);
+        this.emit();
+        this.save();
+        try {
+            if (!thread.sessionId)
+                throw new Error('没有可用的会话');
+            await this.startTurn(thread, turn, options);
+        }
+        catch (error) {
+            this.failTurn(thread, turn, error);
+            throw error;
+        }
+        return thread;
+    }
     async run(thread, options) {
+        const turn = currentTurn(thread);
+        if (!turn)
+            return;
         try {
             let sessionId = thread.sessionId;
             if (options.mode === 'new') {
@@ -2335,32 +2630,48 @@ class Board {
             thread.updatedAt = Date.now();
             this.emit();
             this.save();
-            const state = await this.call(() => this.ctx.remote.session.state({ sessionId }));
-            thread.afterSeq = typeof state?.cursor === 'number' ? state.cursor : -1;
-            thread.updatedAt = Date.now();
-            this.save();
-            await this.applyControls(sessionId, options.controls);
-            const text = this.composeDispatch({ task: options.task, handoff: options.handoff });
-            const content = await this.promptContent(sessionId, text, options.attachments);
-            await this.call(() => this.ctx.remote.session.prompt({
-                sessionId,
-                requestId: newId(),
-                mode: 'queue',
-                content,
-            }));
-            thread.status = 'running';
-            thread.startedAt = Date.now();
-            thread.updatedAt = Date.now();
-            this.emit();
-            this.save();
-            // The card owns the rest of the turn: `dispatch` settles here so the
-            // composer can clear its draft while the Session keeps running.
-            void this.watch(thread).catch(() => undefined);
+            await this.startTurn(thread, turn, options);
         }
         catch (error) {
-            this.fail(thread, error);
+            this.failTurn(thread, turn, error);
             throw error;
         }
+    }
+    /**
+     * Admit one already-recorded turn: install the picked settings, build the
+     * prompt, and hand it to the Host queue.
+     *
+     * The turn is `queued` until the Session's event stream reports its start;
+     * admission and execution are the Host's own (native) queue, so a queued turn
+     * survives the panel closing and shows up in the native queue strip.
+     */
+    async startTurn(thread, turn, options) {
+        const sessionId = thread.sessionId;
+        if (!sessionId)
+            throw new Error('没有可用的会话');
+        await this.applyControls(sessionId, options.controls);
+        const text = this.composeDispatch({ task: options.task, handoff: options.handoff });
+        const content = await this.promptContent(sessionId, text, options.attachments);
+        const requestId = newId();
+        turn.requestId = requestId;
+        turn.status = 'queued';
+        turn.report = undefined;
+        turn.error = undefined;
+        turn.startedAt = undefined;
+        turn.endedAt = undefined;
+        thread.updatedAt = Date.now();
+        this.emit();
+        this.save();
+        await this.call(() => this.ctx.remote.session.prompt({
+            sessionId,
+            requestId,
+            mode: 'queue',
+            content,
+        }));
+        thread.updatedAt = Date.now();
+        this.emit();
+        this.save();
+        this.ensureTracking(thread);
     }
     /**
      * Compose the turn text: the handoff brief, then what the human typed.
@@ -2424,43 +2735,22 @@ class Board {
         }
         if (content.length === 0 && (attachments ?? []).length === 0)
             return;
-        // Settings land before the turn starts, so a rejection here belongs to the
+        // Settings land before the turn exists, so a rejection here belongs to the
         // reply box the user is still holding open, not to the card's status.
         if (controls !== undefined)
             await this.applyControls(thread.sessionId, controls);
+        const turn = this.createTurn(content.length === 0 ? '请看附件。' : content, { attachments });
+        thread.turns.push(turn);
+        trimTurns(thread);
+        thread.updatedAt = Date.now();
+        this.moveToTop(thread);
+        this.emit();
+        this.save();
         try {
-            const state = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId }));
-            thread.afterSeq = typeof state?.cursor === 'number' ? state.cursor : -1;
-            thread.status = 'running';
-            thread.startedAt = Date.now();
-            thread.updatedAt = Date.now();
-            thread.report = undefined;
-            thread.error = undefined;
-            thread.cancelRequested = false;
-            this.emit();
-            this.save();
-            const parts = await this.promptContent(thread.sessionId, content.length === 0 ? '请看附件。' : content, attachments);
-            if ((attachments ?? []).length > 0) {
-                thread.attachments = [
-                    ...(thread.attachments ?? []),
-                    ...(attachments ?? []).map(attachment => ({
-                        kind: attachment.kind,
-                        name: attachment.name,
-                        bytes: attachment.bytes,
-                        ...(attachment.thumb === undefined ? {} : { thumb: attachment.thumb }),
-                    })),
-                ];
-            }
-            await this.call(() => this.ctx.remote.session.prompt({
-                sessionId: thread.sessionId,
-                requestId: newId(),
-                mode: 'queue',
-                content: parts,
-            }));
-            void this.watch(thread).catch(() => undefined);
+            await this.startTurn(thread, turn, { task: turn.task, attachments });
         }
         catch (error) {
-            this.fail(thread, error);
+            this.failTurn(thread, turn, error);
         }
     }
     /**
@@ -2486,58 +2776,139 @@ class Board {
             return;
         }
         thread.pendingKey = undefined;
-        thread.status = 'running';
-        thread.startedAt = Date.now();
+        const turn = liveTurn(thread) ?? currentTurn(thread);
+        if (turn) {
+            turn.status = 'running';
+            turn.startedAt ??= Date.now();
+        }
         thread.updatedAt = Date.now();
         this.emit();
         this.save();
-        try {
-            const state = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId }));
-            if (typeof state?.cursor === 'number')
-                thread.afterSeq = state.cursor;
-        }
-        catch {
-            // A failed cursor read only widens the next output window.
-        }
-        void this.watch(thread);
+        this.ensureTracking(thread);
     }
+    /**
+     * Stop what this card is doing: interrupt the running turn and withdraw the
+     * prompts of this card that are still queued.
+     *
+     * The Host's cancel keeps its inbox, so without withdrawing them the next
+     * queued turn would start the moment the current one is interrupted. Only
+     * rows whose `rpcId` is one of this card's requests are touched.
+     */
     stop(thread) {
-        thread.cancelRequested = true;
-        const token = this.watches.get(thread.id);
-        if (token)
-            token.cancelled = true;
-        this.watches.delete(thread.id);
-        thread.status = 'stopped';
-        thread.endedAt = Date.now();
+        const turn = liveTurn(thread);
+        const running = turn !== undefined;
+        if (turn) {
+            turn.status = 'stopped';
+            turn.endedAt = Date.now();
+        }
+        thread.pendingKey = undefined;
         thread.updatedAt = Date.now();
         this.emit();
         this.save();
-        if (thread.sessionId) {
+        void this.dropQueuedTurns(thread);
+        if (running && thread.sessionId) {
             void this.ctx.remote.session.cancel({ sessionId: thread.sessionId }).catch(() => undefined);
         }
     }
+    /** Withdraw one still-queued turn, from its own row in the card. */
+    cancelQueuedTurn(thread, turn) {
+        if (turn.status !== 'queued')
+            return;
+        void this.dropTurns(thread, [turn]);
+    }
+    /** Cancel this card's still-queued prompts in the Host inbox. */
+    async dropQueuedTurns(thread) {
+        await this.dropTurns(thread, thread.turns.filter(turn => turn.status === 'queued'));
+    }
+    /**
+     * Withdraw the given turns from the Host inbox and close them.
+     *
+     * A row that already started or disappeared is still closed here; only rows
+     * this card admitted are addressed.
+     */
+    async dropTurns(thread, turns) {
+        if (turns.length === 0) {
+            if (!hasActiveTurn(thread))
+                this.releaseTracking(thread);
+            return;
+        }
+        const rows = thread.sessionId === undefined ? null : await this.readQueue(thread.sessionId);
+        for (const turn of turns) {
+            const row = rows?.find((item) => turn.requestId !== undefined && item.rpcId === turn.requestId);
+            if (row !== undefined && thread.sessionId !== undefined) {
+                try {
+                    await this.call(() => this.ctx.remote.session.updateQueue({
+                        sessionId: thread.sessionId,
+                        itemId: row.id,
+                        action: { kind: 'remove' },
+                    }));
+                }
+                catch (error) {
+                    // The row may have started or gone already; the card still closes it.
+                    turn.error = errorMessage(error);
+                }
+            }
+            turn.status = 'stopped';
+            turn.endedAt = Date.now();
+        }
+        thread.updatedAt = Date.now();
+        this.emit();
+        this.save();
+        if (!hasActiveTurn(thread))
+            this.releaseTracking(thread);
+    }
+    /** Pending inbox rows of one Session, or null when it has no live Agent. */
+    async readQueue(sessionId) {
+        try {
+            const state = await this.call(() => this.ctx.remote.session.state({ sessionId }));
+            return Array.isArray(state?.queue) ? state.queue : null;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
+     * Run the current turn again in place.
+     *
+     * A failed attempt that never created a Session still needs a fresh card;
+     * otherwise the turn keeps its slot and the card keeps the turns before it.
+     */
     retry(thread) {
-        const mode = thread.sessionId ? 'continue' : thread.mode;
-        const options = {
-            workspaceId: thread.workspaceId,
-            workspaceTitle: thread.workspaceTitle,
-            task: thread.task,
-            // Reuse a session the failed attempt already created instead of leaving
-            // it empty and minting another.
-            mode,
-            sessionId: thread.sessionId,
-            ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
-        };
-        this.remove(thread);
-        // Retrying is the user's own action on a card they already have: a failure
-        // belongs to the card, which `run` reports, not to a returned rejection.
-        void this.dispatch(options).catch(() => undefined);
+        const turn = currentTurn(thread);
+        if (!turn)
+            return;
+        if (!thread.sessionId) {
+            const mode = thread.mode;
+            const options = {
+                workspaceId: thread.workspaceId,
+                workspaceTitle: thread.workspaceTitle,
+                task: turn.task,
+                mode,
+                sessionId: thread.sessionId,
+                ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
+            };
+            this.remove(thread);
+            // Retrying is the user's own action on a card they already have: a
+            // failure belongs to the card, which `run` reports.
+            void this.dispatch(options).catch(() => undefined);
+            return;
+        }
+        turn.status = 'queued';
+        turn.report = undefined;
+        turn.error = undefined;
+        turn.requestId = undefined;
+        turn.agentTurn = undefined;
+        turn.startedAt = undefined;
+        turn.endedAt = undefined;
+        thread.pendingKey = undefined;
+        thread.updatedAt = Date.now();
+        this.emit();
+        this.save();
+        void this.startTurn(thread, turn, { task: turn.task })
+            .catch((error) => this.failTurn(thread, turn, error));
     }
     remove(thread) {
-        const token = this.watches.get(thread.id);
-        if (token)
-            token.cancelled = true;
-        this.watches.delete(thread.id);
+        this.releaseTracking(thread);
         const poll = this.inputPolls.get(thread.id);
         if (poll !== undefined)
             window.clearTimeout(poll);
@@ -2556,103 +2927,285 @@ class Board {
             return result.value;
         return result;
     }
-    // -- watching -----------------------------------------------------------
-    async watch(thread) {
+    // -- tracking -----------------------------------------------------------
+    /**
+     * Keep one card's turns in step with its Session.
+     *
+     * Turns are attributed from the Session's event stream, not from `wait`
+     * windows: the Host drains queued follow-ups without ever reporting idle
+     * between them, so one window can hold several turns.
+     */
+    ensureTracking(thread) {
+        if (this.disposed || thread.sessionId === undefined)
+            return;
+        if (!hasActiveTurn(thread)) {
+            this.releaseTracking(thread);
+            return;
+        }
+        if (!this.watches.has(thread.id))
+            void this.followEvents(thread).catch(() => undefined);
+        this.ensureQueuePoll(thread);
+    }
+    /** Stop the event stream and queue probe of one card. */
+    releaseTracking(thread) {
+        const token = this.watches.get(thread.id);
+        if (token) {
+            token.cancelled = true;
+            token.abort.abort();
+        }
+        this.watches.delete(thread.id);
+        const poll = this.queuePolls.get(thread.id);
+        if (poll !== undefined)
+            window.clearTimeout(poll);
+        this.queuePolls.delete(thread.id);
+        this.activeTurn.delete(thread.id);
+        this.agentTurns.delete(thread.id);
+    }
+    /**
+     * Follow one Session's durable events and fold them into the card's turns.
+     *
+     * A dropped stream is reopened from its tail while the card still has live
+     * turns; after the retry budget the running turn reports the failure instead
+     * of leaving the card spinning.
+     */
+    async followEvents(thread) {
         const sessionId = thread.sessionId;
         if (!sessionId)
             return;
-        if (this.watches.has(thread.id))
-            return;
-        const token = { cancelled: false };
+        const token = { cancelled: false, abort: new AbortController() };
         this.watches.set(thread.id, token);
-        let emptyIdle = 0;
+        let attempts = 0;
         try {
-            for (;;) {
-                if (this.disposed || token.cancelled)
-                    return;
-                if (thread.cancelRequested)
-                    return;
-                if (thread.status !== 'running' && thread.status !== 'queued')
-                    return;
-                const value = await this.call(() => this.ctx.remote.session.wait({
-                    sessionId,
-                    afterSeq: thread.afterSeq ?? -1,
-                    timeoutMs: WAIT_TIMEOUT_MS,
-                    maxMessages: 4,
-                }));
-                if (this.disposed || token.cancelled)
-                    return;
-                if (thread.cancelRequested)
-                    return;
-                thread.lastCursor = value?.state?.cursor ?? thread.lastCursor;
-                const reason = value?.reason;
-                if (reason === 'input-required') {
-                    // The loop above only enters with the thread working, so this parks it
-                    // once; the reconcile pass owns the state from here on.
-                    thread.status = 'needs-input';
-                    thread.updatedAt = Date.now();
-                    this.emit();
-                    this.save();
-                    // A published pending interaction is the authority on this state; the
-                    // probe below exists only for a shell that publishes none.
-                    if (this.pendingOf(sessionId) === undefined)
-                        this.pollInput(thread);
-                    return;
+            while (!this.disposed && !token.cancelled) {
+                let ended = false;
+                try {
+                    const stream = this.ctx.remote.session.follow({
+                        address: { kind: 'session', sessionId },
+                        activate: true,
+                        maxMessages: FOLLOW_TAIL_MESSAGES,
+                        turnWindow: { minMessages: 1, minTurns: 4 },
+                    }, token.abort.signal);
+                    for await (const frame of stream) {
+                        if (this.disposed || token.cancelled)
+                            return;
+                        if (frame?.type === 'snapshot') {
+                            const records = Array.isArray(frame.records) ? frame.records : [];
+                            for (const record of records)
+                                this.consumeTurnEvent(thread, record?.event);
+                            continue;
+                        }
+                        if (frame?.type === 'event')
+                            this.consumeTurnEvent(thread, frame.event);
+                    }
+                    ended = true;
                 }
-                if (reason === 'idle') {
-                    const report = extractReport(value?.output?.records);
-                    if (report.length > 0) {
-                        this.finish(thread, report);
+                catch (error) {
+                    if (this.disposed || token.cancelled)
                         return;
-                    }
-                    const cursor = typeof value?.state?.cursor === 'number' ? value.state.cursor : -1;
-                    if (cursor <= (thread.afterSeq ?? -1)) {
-                        await sleep(700);
-                        continue;
-                    }
-                    emptyIdle += 1;
-                    if (emptyIdle >= 5) {
-                        this.finish(thread, '');
-                        return;
-                    }
-                    await sleep(1000);
-                    continue;
+                    attempts += 1;
+                    if (attempts > FOLLOW_RETRIES)
+                        throw error;
                 }
-                // timeout: the session is still running.
-                thread.updatedAt = Date.now();
-                this.emit();
-                await sleep(300);
+                if (!ended)
+                    await sleep(500 * attempts);
+                if (!hasActiveTurn(thread))
+                    return;
+                attempts += 1;
+                if (attempts > FOLLOW_RETRIES)
+                    throw new Error('会话事件流已断开');
+                await sleep(500 * attempts);
             }
         }
         catch (error) {
             if (!token.cancelled && !this.disposed)
-                this.fail(thread, error);
+                this.markStreamFailed(thread, error);
         }
         finally {
             if (this.watches.get(thread.id) === token)
                 this.watches.delete(thread.id);
         }
     }
-    finish(thread, report) {
-        thread.status = 'done';
-        thread.report = report.length > 0 ? report : '（本轮完成，没有文本输出）';
-        thread.endedAt = Date.now();
-        thread.updatedAt = Date.now();
-        thread.error = undefined;
-        if (!this.panelOpen)
+    /** Fold one durable Session event into the card's turns. */
+    consumeTurnEvent(thread, event) {
+        if (!event || typeof event.type !== 'string')
+            return;
+        if (event.type === 'turn/start') {
+            const agentTurn = event.data?.turn;
+            if (typeof agentTurn === 'number')
+                this.agentTurns.set(thread.id, agentTurn);
+            return;
+        }
+        if (event.type === 'user/message') {
+            const rpcId = event.data?.source?.rpcId;
+            const turn = typeof rpcId === 'string'
+                ? thread.turns.find(candidate => candidate.requestId === rpcId)
+                : undefined;
+            if (!turn) {
+                // A prompt this card did not send opens its own turn; its output must
+                // not land in one of this card's turns.
+                this.activeTurn.set(thread.id, null);
+                return;
+            }
+            // A reopened stream replays the tail: a turn the card already closed
+            // must not come back to life, nor count as unread again.
+            if (!turnActive(turn))
+                return;
+            this.activeTurn.set(thread.id, turn.id);
+            turn.status = 'running';
+            turn.startedAt = typeof event.time === 'number' ? event.time : Date.now();
+            const agentTurn = this.agentTurns.get(thread.id);
+            if (typeof agentTurn === 'number')
+                turn.agentTurn = agentTurn;
+            thread.updatedAt = Date.now();
+            this.emit();
+            this.save();
+            return;
+        }
+        if (event.type === 'assistant/message') {
+            const text = assistantTextOf(event);
+            if (text.length === 0)
+                return;
+            const turn = this.turnOfEvent(thread, event);
+            if (!turn || !turnActive(turn))
+                return;
+            turn.report = text;
+            thread.updatedAt = Date.now();
+            this.emit();
+            this.save();
+            return;
+        }
+        if (event.type === 'turn/end') {
+            const turn = this.turnOfEvent(thread, event);
+            if (!turn || !turnActive(turn))
+                return;
+            this.finishTurn(thread, turn, event);
+        }
+    }
+    /** The card turn an assistant/end event belongs to. */
+    turnOfEvent(thread, event) {
+        const activeId = this.activeTurn.get(thread.id);
+        if (activeId) {
+            const active = thread.turns.find(candidate => candidate.id === activeId);
+            if (active)
+                return active;
+        }
+        const agentTurn = event.data?.turn;
+        if (typeof agentTurn !== 'number')
+            return undefined;
+        return thread.turns.find(candidate => candidate.agentTurn === agentTurn && turnActive(candidate));
+    }
+    /** Close one turn from its `turn/end` boundary. */
+    finishTurn(thread, turn, event) {
+        const reason = event.data?.reason;
+        const kind = typeof reason?.kind === 'string' ? reason.kind : 'completed';
+        turn.endReason = kind;
+        turn.endedAt = typeof event.time === 'number' ? event.time : Date.now();
+        if (kind === 'aborted') {
+            turn.status = 'stopped';
+        }
+        else if (kind === 'error') {
+            turn.status = 'failed';
+            const message = reason?.error?.message;
+            turn.error = typeof message === 'string' && message.length > 0 ? message : this.ctx.locale.bind(NS)('turnFailed');
+        }
+        else {
+            turn.status = 'done';
+            if (turn.report === undefined || turn.report.length === 0)
+                turn.report = this.ctx.locale.bind(NS)('noOutput');
+        }
+        if (turn.status !== 'stopped' && !this.panelOpen)
             this.unread += 1;
+        this.activeTurn.delete(thread.id);
+        thread.updatedAt = Date.now();
+        this.emit();
+        this.save();
+        if (!hasActiveTurn(thread))
+            this.releaseTracking(thread);
+        else
+            this.ensureQueuePoll(thread);
+    }
+    /** Mark the turn a dropped event stream left behind as failed. */
+    markStreamFailed(thread, error) {
+        const turn = thread.turns.find(candidate => candidate.status === 'running' || candidate.status === 'needs-input')
+            ?? currentTurn(thread);
+        if (!turn || !turnActive(turn))
+            return;
+        turn.status = 'failed';
+        turn.error = errorMessage(error);
+        turn.endedAt = Date.now();
+        thread.updatedAt = Date.now();
         this.emit();
         this.save();
     }
-    fail(thread, error) {
-        thread.status = 'failed';
-        thread.error = errorMessage(error);
-        thread.endedAt = Date.now();
+    failTurn(thread, turn, error) {
+        if (!turn)
+            return;
+        turn.status = 'failed';
+        turn.error = errorMessage(error);
+        turn.endedAt = Date.now();
         thread.updatedAt = Date.now();
         if (!this.panelOpen)
             this.unread += 1;
         this.emit();
         this.save();
+        if (!hasActiveTurn(thread))
+            this.releaseTracking(thread);
+    }
+    /**
+     * Compare a card's queued turns with the Host inbox.
+     *
+     * A prompt that lost its Agent before starting (a Host restart) would
+     * otherwise sit in the ledger as queued forever; a prompt withdrawn in the
+     * native queue strip needs no probe, because its turn starts or stays gone
+     * without an event of its own.
+     */
+    ensureQueuePoll(thread) {
+        if (this.disposed || this.queuePolls.has(thread.id))
+            return;
+        const sessionId = thread.sessionId;
+        if (!sessionId || !hasQueuedTurn(thread))
+            return;
+        const tick = async () => {
+            this.queuePolls.delete(thread.id);
+            if (this.disposed)
+                return;
+            if (!hasQueuedTurn(thread)) {
+                if (!hasActiveTurn(thread))
+                    this.releaseTracking(thread);
+                return;
+            }
+            let state;
+            try {
+                state = await this.call(() => this.ctx.remote.session.state({ sessionId }));
+            }
+            catch {
+                // A failed probe retries on the next tick.
+            }
+            if (state !== undefined) {
+                const rows = Array.isArray(state.queue) ? state.queue : null;
+                if (rows === null) {
+                    // No live Agent holds an inbox, so a prompt still marked queued
+                    // never started.
+                    for (const turn of thread.turns) {
+                        if (turn.status !== 'queued')
+                            continue;
+                        turn.status = 'stopped';
+                        turn.error = this.ctx.locale.bind(NS)('queueLost');
+                        turn.endedAt = Date.now();
+                    }
+                    thread.updatedAt = Date.now();
+                }
+                this.emit();
+                this.save();
+            }
+            if (hasQueuedTurn(thread)) {
+                this.queuePolls.set(thread.id, window.setTimeout(tick, QUEUE_POLL_MS));
+            }
+            else if (!hasActiveTurn(thread)) {
+                this.releaseTracking(thread);
+            }
+        };
+        this.queuePolls.set(thread.id, window.setTimeout(tick, QUEUE_POLL_MS));
     }
     pollInput(thread) {
         if (this.disposed)
@@ -2662,7 +3215,10 @@ class Board {
         const started = Date.now();
         const tick = async () => {
             this.inputPolls.delete(thread.id);
-            if (this.disposed || thread.status !== 'needs-input')
+            if (this.disposed)
+                return;
+            const turn = thread.turns.find(candidate => candidate.status === 'needs-input');
+            if (!turn)
                 return;
             if (Date.now() - started > 30 * 60 * 1000)
                 return;
@@ -2677,12 +3233,12 @@ class Board {
             try {
                 const state = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId }));
                 if (state?.running) {
-                    thread.status = 'running';
-                    thread.startedAt = Date.now();
+                    turn.status = 'running';
+                    turn.startedAt ??= Date.now();
                     thread.updatedAt = Date.now();
                     this.emit();
                     this.save();
-                    void this.watch(thread);
+                    this.ensureTracking(thread);
                     return;
                 }
             }
@@ -2701,10 +3257,12 @@ class Board {
      * user composed, and this action did not pick a source.
      */
     redispatch(thread, mode) {
+        // 新开 / 分叉 carry the ask the user is looking at, not the card's first one.
+        const task = currentTurn(thread)?.task ?? thread.title;
         void this.dispatch({
             workspaceId: thread.workspaceId,
             workspaceTitle: thread.workspaceTitle,
-            task: thread.task,
+            task,
             mode,
             sessionId: thread.sessionId,
             ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
@@ -2753,7 +3311,7 @@ class Board {
         void this.dispatch({
             workspaceId: thread.workspaceId,
             workspaceTitle: thread.workspaceTitle,
-            task: thread.task,
+            task: currentTurn(thread)?.task ?? thread.title,
             mode: 'new',
             handoff: { text },
             ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
@@ -3148,6 +3706,47 @@ const CSS = `
   font-size: 11.5px;
   cursor: pointer;
 }
+/* One card holds its turns; only the latest shows until the card is expanded. */
+.db-turns { display: flex; flex-direction: column; min-width: 0; }
+.db-turn { display: flex; flex-direction: column; min-width: 0; }
+/* Dashed between turns is lighter than the dashed split inside one turn. */
+.db-turn + .db-turn { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--dsw-alias-border-l3); }
+.db-turn-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+.db-turn-no { font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.db-turn-time { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); }
+.db-turn-status { display: inline-flex; align-items: center; gap: 5px; color: var(--dsw-alias-label-secondary); }
+/* The ask above this line, the answer below it. */
+.db-turn-answer {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--dsw-alias-border-l2);
+}
+.db-turn-answer > .db-progress { margin-top: 0; }
+.db-turn-answer > .db-report { margin-top: 0; padding-top: 0; border-top: 0; }
+.db-turn-note { margin-top: 6px; font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+.db-turns-toggle {
+  align-self: flex-start;
+  margin-top: 9px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-turns-toggle:hover { color: var(--dsw-alias-label-primary); }
+.db-turns-note { margin-top: 6px; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
 .db-progress {
   margin-top: 8px;
   display: flex;
@@ -5437,7 +6036,10 @@ function FolderDialog(props) {
         if (trimmed.length === 0)
             return folder.threads;
         return folder.threads
-            .map(thread => ({ thread, score: fuzzyScore(thread.task, trimmed) }))
+            .map(thread => ({
+            thread,
+            score: thread.turns.reduce((best, turn) => Math.max(best, fuzzyScore(turn.task, trimmed)), -1),
+        }))
             .filter(entry => entry.score >= 0)
             .sort((left, right) => right.score - left.score || (right.thread.filedAt ?? 0) - (left.thread.filedAt ?? 0))
             .map(entry => entry.thread);
@@ -5464,14 +6066,14 @@ function FolderDialog(props) {
                 React.createElement("input", { autoFocus: true, value: query, placeholder: t('folderSearch'), "aria-label": t('folderSearch'), onChange: event => setQuery(event.target.value) }),
                 query.length > 0 ? React.createElement("button", { type: "button", "aria-label": t('searchClear'), onClick: () => setQuery('') }, "\u00D7") : null),
             React.createElement("div", { className: "db-modal-grid" }, items.length === 0 ? (React.createElement("div", { className: "db-modal-empty" }, t('folderSearchEmpty'))) : items.map(thread => (React.createElement("div", { className: "db-thumb", key: thread.id },
-                React.createElement("button", { type: "button", className: "db-thumb-open", title: thread.task, onClick: () => onPick(thread) },
+                React.createElement("button", { type: "button", className: "db-thumb-open", title: currentTurn(thread)?.task ?? thread.title, onClick: () => onPick(thread) },
                     React.createElement("span", { className: "db-thumb-top" },
-                        React.createElement("span", { className: `db-dot ${statusClass(thread.status)}`, "aria-hidden": true }),
-                        React.createElement("span", null, statusLabel(thread.status, t)),
+                        React.createElement("span", { className: `db-dot ${statusClass(threadStatus(thread))}`, "aria-hidden": true }),
+                        React.createElement("span", null, statusLabel(threadStatus(thread), t)),
                         React.createElement("span", { className: "db-spacer" }),
                         React.createElement("span", null, relativeTime(thread.filedAt ?? thread.updatedAt, t))),
                     React.createElement("span", { className: "db-thumb-title" }, thread.title),
-                    React.createElement("span", { className: "db-thumb-snippet" }, firstLine(thread.report ? reportSnippet(thread.report) : thread.task, 140))),
+                    React.createElement("span", { className: "db-thumb-snippet" }, firstLine(currentTurn(thread)?.report ? reportSnippet(currentTurn(thread)?.report ?? '') : (currentTurn(thread)?.task ?? thread.title), 140))),
                 React.createElement("button", { type: "button", className: "db-thumb-restore", title: t('restoreHint'), onClick: () => onRestore(thread) }, t('restore')))))),
             React.createElement("footer", { className: "db-modal-foot" },
                 React.createElement("span", null, t('pageOf', { page: current, total: pages })),
@@ -5658,20 +6260,38 @@ function ThreadCard(props) {
     const [replyEffort, setReplyEffort] = useState('');
     const [replyPermission, setReplyPermission] = useState('');
     const [replySending, setReplySending] = useState(false);
-    const [expanded, setExpanded] = useState(false);
-    const [reportOpen, setReportOpen] = useState(true);
+    const [allTurns, setAllTurns] = useState(false);
     const [filing, setFiling] = useState(false);
     const [forkAsk, setForkAsk] = useState(false);
     const forkTrigger = useRef(null);
     const context = contextOf(session);
-    const longTask = thread.task.length > 260 || thread.task.split('\n').length > 4;
-    const running = thread.status === 'running' || thread.status === 'queued';
-    const canReply = Boolean(thread.sessionId) && !running && pending === undefined;
+    const turn = currentTurn(thread);
+    const status = threadStatus(thread);
+    const active = hasActiveTurn(thread);
+    const waiting = liveTurn(thread) ?? turn;
+    // A reply sent while the card is working becomes the next queued turn of the
+    // same Session, so the box no longer has to wait for the current one.
+    const canReply = Boolean(thread.sessionId) && pending === undefined;
     /** A fork copies the history the card's Session already holds. */
     const forkOverBudget = context !== null && context.percent >= suggestNewAbove;
     const sessionTitle = realSessionTitle(session) ?? thread.sessionTitle;
     const continued = thread.mode !== 'new';
     const title = thread.title;
+    const earlier = Math.max(0, thread.turns.length - 1);
+    // The latest turn is what the card shows. When it is already closed but an
+    // earlier turn is still live (the newest queued ask was withdrawn), that
+    // live turn joins it so the card never hides what is actually running.
+    const shownTurns = new Set();
+    if (turn)
+        shownTurns.add(turn);
+    if (turn && !turnActive(turn)) {
+        for (const candidate of thread.turns)
+            if (turnActive(candidate))
+                shownTurns.add(candidate);
+    }
+    const visible = allTurns
+        ? thread.turns.slice().reverse()
+        : thread.turns.filter(candidate => shownTurns.has(candidate));
     // The reply box names the Session's own model; load its fold when the list
     // summary has not carried it yet, so the control does not fall back to the
     // deployment default for a Session that chose another route.
@@ -5713,7 +6333,7 @@ function ThreadCard(props) {
         // Let the card play its hide animation before the feed drops it.
         window.setTimeout(() => board.file(thread), 200);
     };
-    return (React.createElement("article", { className: `db-card${filing ? ' is-filing' : ''}`, "data-status": thread.status },
+    return (React.createElement("article", { className: `db-card${filing ? ' is-filing' : ''}`, "data-status": status },
         React.createElement("div", { className: "db-card-head" },
             React.createElement("button", { className: "db-badge is-workspace", title: thread.workspaceTitle, onClick: () => onSelectWorkspace(thread.workspaceId) }, thread.workspaceTitle),
             React.createElement("span", { className: "db-card-title", title: title }, title),
@@ -5722,8 +6342,8 @@ function ThreadCard(props) {
             React.createElement("span", { className: "db-spacer" }),
             context ? React.createElement(ContextMeter, { session: session, t: t }) : null,
             React.createElement("span", { className: "db-status" },
-                React.createElement("span", { className: `db-dot ${statusClass(thread.status)}` }),
-                statusLabel(thread.status, t)),
+                React.createElement("span", { className: `db-dot ${statusClass(status)}` }),
+                statusLabel(status, t)),
             React.createElement("span", { className: "db-time" }, relativeTime(thread.updatedAt, t)),
             !thread.filed ? (React.createElement("button", { className: `db-file-btn${fileable ? '' : ' is-locked'}`, title: fileable ? t('fileAwayHint', { title: thread.workspaceTitle }) : t('fileBlocked'), "aria-label": t('fileAway'), disabled: filing, onClick: fileAway },
                 React.createElement("svg", { width: "11", height: "11", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.9", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -5731,39 +6351,14 @@ function ThreadCard(props) {
                     React.createElement("path", { d: "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" }),
                     React.createElement("path", { d: "M10 13h4" })),
                 t('fileAway'))) : null),
-        React.createElement("div", { className: `db-task${longTask && !expanded ? ' is-clamped' : ''}` }, thread.task),
-        longTask ? (React.createElement("button", { className: "db-task-toggle", onClick: () => setExpanded(value => !value) }, expanded ? t('collapse') : t('expand'))) : null,
-        running ? (React.createElement("div", { className: "db-progress" },
-            React.createElement("span", { className: "db-spinner" }),
-            React.createElement("span", null, thread.status === 'queued' ? t('queuedHint') : `${t('runningHint')} · ${elapsedText(thread.startedAt)}`))) : null,
-        thread.attachments && thread.attachments.length > 0 ? (React.createElement("div", { className: "db-attach-summary" },
-            React.createElement("span", { className: "db-attach-label" }, t('attachmentsLabel', { n: thread.attachments.length })),
-            thread.attachments.map((attachment, itemIndex) => (React.createElement(AttachmentChip, { key: `${attachment.name}-${itemIndex}`, attachment: attachment, t: t }))))) : null,
-        pending !== undefined ? (React.createElement(PendingBlock, { thread: thread, pending: pending, board: board, t: t })) : elsewhere ? (React.createElement("div", { className: "db-pending is-quiet" },
-            React.createElement("div", { className: "db-pending-head" },
-                React.createElement("span", { className: "db-dot is-warn" }),
-                React.createElement("span", null, t('needsInput'))),
-            React.createElement("div", { className: "db-pending-note" }, elsewhereOwner ? t('pendingElsewhere', { title: elsewhereOwner.title }) : t('pendingWaiting')),
-            React.createElement("div", { className: "db-pending-actions" },
-                React.createElement("button", { className: "db-btn", onClick: () => { if (thread.sessionId)
-                        board.openSessionFromBoard(thread.sessionId); } }, t('answerOpen'))))) : thread.status === 'needs-input' ? (React.createElement("div", { className: "db-progress" },
-            React.createElement("span", { className: "db-dot is-warn" }),
-            React.createElement("span", null, t('needsInputHint')))) : null,
-        thread.report ? (React.createElement("div", { className: `db-report${reportOpen ? '' : ' is-collapsed'}` },
-            React.createElement("button", { type: "button", className: "db-report-head", "aria-expanded": reportOpen, title: reportOpen ? t('collapse') : t('expand'), onClick: () => setReportOpen(value => !value) },
-                React.createElement("strong", null, "@\u4F60"),
-                React.createElement("span", null, t('report')),
-                React.createElement("svg", { className: `db-chevron${reportOpen ? '' : ' is-collapsed'}`, width: "10", height: "10", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2.4", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-                    React.createElement("path", { d: "m6 9 6 6 6-6" }))),
-            React.createElement("div", { className: "db-report-wrap" },
-                React.createElement("div", { className: "db-report-inner" },
-                    React.createElement(ReportBody, { text: thread.report, t: t }))))) : null,
-        thread.error ? React.createElement("div", { className: "db-error-text" }, thread.error) : null,
+        React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: thread.turns.indexOf(candidate) + 1, total: thread.turns.length, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t })))),
+        earlier > 0 ? (React.createElement("button", { type: "button", className: "db-turns-toggle", onClick: () => setAllTurns(value => !value) }, allTurns ? t('collapseTurns', { n: earlier }) : t('expandTurns', { n: thread.turns.length }))) : null,
+        thread.turnsTrimmed !== undefined ? (React.createElement("div", { className: "db-turns-note" }, t('turnsTrimmed', { n: thread.turnsTrimmed }))) : null,
         React.createElement("div", { className: "db-actions" },
             thread.sessionId ? (React.createElement("button", { className: "db-btn", onClick: () => { if (thread.sessionId)
                     board.openSessionFromBoard(thread.sessionId); } }, t('openSession'))) : null,
             canReply ? React.createElement("button", { className: "db-btn", onClick: () => setReplying(value => !value) }, t('continueFrom')) : null,
-            thread.status === 'failed' || thread.status === 'stopped' ? (React.createElement("button", { className: "db-btn", onClick: () => board.retry(thread) }, t('retry'))) : null,
+            status === 'failed' || status === 'stopped' ? (React.createElement("button", { className: "db-btn", onClick: () => board.retry(thread) }, t('retry'))) : null,
             thread.sessionId ? (React.createElement("button", { className: "db-btn", title: t('reuseSetupHint'), onClick: () => onReuse(thread) }, t('reuseSetup'))) : null,
             thread.sessionId ? (React.createElement("span", { className: "db-fork-wrap" },
                 React.createElement("button", { ref: forkTrigger, className: `db-btn${forkAsk ? ' is-open' : ''}`, "aria-haspopup": "dialog", "aria-expanded": forkAsk, onClick: () => {
@@ -5785,7 +6380,7 @@ function ThreadCard(props) {
                         setForkAsk(false);
                         void board.handoffNew(thread);
                     } })) : null)) : null,
-            running || thread.status === 'needs-input' ? (React.createElement(React.Fragment, null,
+            active ? (React.createElement(React.Fragment, null,
                 React.createElement("span", { className: "db-spacer" }),
                 React.createElement("button", { className: "db-stop-btn", title: t('stopTurnHint'), onClick: () => board.stop(thread) },
                     React.createElement("svg", { width: "9", height: "9", viewBox: "0 0 24 24", fill: "currentColor", "aria-hidden": true },
@@ -5804,6 +6399,63 @@ function ThreadCard(props) {
                 React.createElement(DispatchPickers, { t: t, models: models, permissions: permissions, model: replyModel, effort: replyEffort, permission: replyPermission, current: replyCurrent, currentPermission: replyPermissionCurrent, permissionDefault: permissionDefault, onModel: value => { setReplyModel(value); setReplyEffort(''); }, onEffort: setReplyEffort, onPermission: setReplyPermission }),
                 React.createElement("button", { className: "db-btn is-primary", disabled: replySending || (replyText.trim().length === 0 && draft.attachments.length === 0), onClick: sendReply }, t('reply')),
                 React.createElement("button", { className: "db-btn", onClick: () => { setReplying(false); setReplyText(''); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear(); } }, t('close'))))) : null));
+}
+/**
+ * One turn of a card: the user's ask above a dashed divider and the answer
+ * below it. The latest turn is always shown; earlier ones appear when the card
+ * is expanded, newest first.
+ */
+function TurnBlock(props) {
+    const { thread, turn, index, total, latest, pending, elsewhere, elsewhereOwner, board, t } = props;
+    const [open, setOpen] = useState(false);
+    // Older turns open with their answer folded: the card stays scannable while
+    // the whole history is in reach.
+    const [reportOpen, setReportOpen] = useState(latest);
+    const long = turn.task.length > 260 || turn.task.split('\n').length > 4;
+    return (React.createElement("section", { className: "db-turn", "data-status": turn.status },
+        total > 1 ? (React.createElement("div", { className: "db-turn-meta" },
+            React.createElement("span", { className: "db-turn-no" }, t('turnNo', { n: index })),
+            React.createElement("span", { className: "db-turn-time" }, relativeTime(turn.createdAt, t)),
+            React.createElement("span", { className: "db-spacer" }),
+            latest ? null : (React.createElement("span", { className: "db-turn-status" },
+                React.createElement("span", { className: `db-dot ${statusClass(turn.status)}` }),
+                statusLabel(turn.status, t))))) : null,
+        React.createElement("div", { className: `db-task${long && !open ? ' is-clamped' : ''}` }, turn.task),
+        long ? (React.createElement("button", { className: "db-task-toggle", onClick: () => setOpen(value => !value) }, open ? t('collapse') : t('expand'))) : null,
+        turn.attachments && turn.attachments.length > 0 ? (React.createElement("div", { className: "db-attach-summary" },
+            React.createElement("span", { className: "db-attach-label" }, t('attachmentsLabel', { n: turn.attachments.length })),
+            turn.attachments.map((attachment, itemIndex) => (React.createElement(AttachmentChip, { key: `${attachment.name}-${itemIndex}`, attachment: attachment, t: t }))))) : null,
+        React.createElement("div", { className: "db-turn-answer" },
+            pending !== undefined ? (React.createElement(PendingBlock, { thread: thread, pending: pending, board: board, t: t })) : elsewhere ? (React.createElement("div", { className: "db-pending is-quiet" },
+                React.createElement("div", { className: "db-pending-head" },
+                    React.createElement("span", { className: "db-dot is-warn" }),
+                    React.createElement("span", null, t('needsInput'))),
+                React.createElement("div", { className: "db-pending-note" }, elsewhereOwner ? t('pendingElsewhere', { title: elsewhereOwner.title }) : t('pendingWaiting')),
+                React.createElement("div", { className: "db-pending-actions" },
+                    React.createElement("button", { className: "db-btn", onClick: () => { if (thread.sessionId)
+                            board.openSessionFromBoard(thread.sessionId); } }, t('answerOpen'))))) : turn.status === 'queued' ? (React.createElement("div", { className: "db-progress" },
+                React.createElement("span", { className: "db-spinner" }),
+                React.createElement("span", null, t('turnQueuedHint')),
+                React.createElement("span", { className: "db-spacer" }),
+                React.createElement("button", { className: "db-btn", onClick: () => board.cancelQueuedTurn(thread, turn) }, t('cancelQueued')))) : turn.status === 'running' ? (React.createElement("div", { className: "db-progress" },
+                React.createElement("span", { className: "db-spinner" }),
+                React.createElement("span", null,
+                    t('runningHint'),
+                    " \u00B7 ",
+                    elapsedText(turn.startedAt)))) : turn.status === 'needs-input' ? (React.createElement("div", { className: "db-progress" },
+                React.createElement("span", { className: "db-dot is-warn" }),
+                React.createElement("span", null, t('needsInputHint')))) : null,
+            turn.report ? (React.createElement("div", { className: `db-report${reportOpen ? '' : ' is-collapsed'}` },
+                React.createElement("button", { type: "button", className: "db-report-head", "aria-expanded": reportOpen, title: reportOpen ? t('collapse') : t('expand'), onClick: () => setReportOpen(value => !value) },
+                    React.createElement("strong", null, "@\u4F60"),
+                    React.createElement("span", null, t('report')),
+                    React.createElement("svg", { className: `db-chevron${reportOpen ? '' : ' is-collapsed'}`, width: "10", height: "10", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2.4", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+                        React.createElement("path", { d: "m6 9 6 6 6-6" }))),
+                React.createElement("div", { className: "db-report-wrap" },
+                    React.createElement("div", { className: "db-report-inner" },
+                        React.createElement(ReportBody, { text: turn.report, t: t }))))) : null,
+            turn.error ? React.createElement("div", { className: "db-error-text" }, turn.error) : null,
+            turn.status === 'stopped' && !turn.report && !turn.error ? (React.createElement("div", { className: "db-turn-note" }, t('turnStopped'))) : null)));
 }
 /**
  * Board settings, opened from the panel header.
@@ -7071,18 +7723,22 @@ function Panel(props) {
     const threads = snapshot.threads;
     // Filing moves a card out of the feed; the folder strip above keeps it.
     const feedThreads = threads.filter(thread => !thread.filed);
-    const runningCount = threads.filter(thread => thread.status === 'running' || thread.status === 'queued').length;
-    const waitingCount = threads.filter(thread => thread.status === 'needs-input').length;
-    const doneCount = threads.filter(thread => thread.status === 'done' && !thread.filed).length;
+    const runningCount = threads.filter(thread => {
+        const status = threadStatus(thread);
+        return status === 'running' || status === 'queued';
+    }).length;
+    const waitingCount = threads.filter(thread => threadStatus(thread) === 'needs-input').length;
+    const doneCount = threads.filter(thread => threadStatus(thread) === 'done' && !thread.filed).length;
     const settings = board.getSettings();
     /** Cards the task header's search box and status filter leave visible. */
     const visibleThreads = (() => {
         const query = taskQuery.trim();
         return feedThreads.filter(thread => {
             if (statusFilter !== 'all') {
+                const status = threadStatus(thread);
                 const matchesStatus = statusFilter === 'running'
-                    ? thread.status === 'running' || thread.status === 'queued'
-                    : thread.status === statusFilter;
+                    ? status === 'running' || status === 'queued'
+                    : status === statusFilter;
                 if (!matchesStatus)
                     return false;
             }

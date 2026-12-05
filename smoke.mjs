@@ -126,8 +126,10 @@ function makeApproval(sessionId, toolName) {
     answered: null,
     answer(outcome) {
       pending.answered = outcome
-      // Settling the request removes it from the Session UI registry.
+      // Settling the request removes it from the Session UI registry, and the
+      // parked Host turn then runs to its end.
       publishStatus(sessionId, undefined)
+      finishBlocked(sessionId)
       return Promise.resolve()
     },
   }
@@ -146,6 +148,7 @@ function makeQuestion(sessionId, batch) {
     answer(answer) {
       pending.submitted = answer
       publishStatus(sessionId, undefined)
+      finishBlocked(sessionId)
       return Promise.resolve()
     },
   }
@@ -157,11 +160,96 @@ function makeQuestion(sessionId, batch) {
 const calls = []
 const uploads = []
 const report = '结论：完成\n改动：支付回调\n交接：已完成支付回调'
-/** Reason the next `session.wait` reports; the panel scripts a blocked turn. */
+/**
+ * What the next admitted prompt does: default finishes its turn, a scripted
+ * `input-required` leaves it blocked until the panel answers the request.
+ */
 const waitScript = []
-const waitReason = () => (waitScript.length > 0 ? waitScript.shift() : 'idle')
 /** What `session.state` reports; a blocked agent still reports `running: true`. */
 let stateRunning = false
+
+// -- Session log and event stream -------------------------------------------
+// The board attributes turns from the Session's durable events, so the double
+// keeps a per-session log and pushes each new event to open followers.
+const sessionLogs = new Map()
+const sessionFollowers = new Map()
+let eventSeq = 100
+const agentTurnOf = new Map()
+/** Sessions whose admitted turn is parked on a request. */
+const blockedSessions = new Set()
+/** Admitted prompts held in the Host inbox instead of starting at once. */
+const heldPrompts = []
+let holdPrompts = 0
+
+function sessionLog(sessionId) {
+  let log = sessionLogs.get(sessionId)
+  if (!log) {
+    log = []
+    sessionLogs.set(sessionId, log)
+  }
+  return log
+}
+
+function pushEvent(sessionId, type, data) {
+  const event = { type, seq: eventSeq++, time: Date.now(), data }
+  sessionLog(sessionId).push(event)
+  for (const follower of sessionFollowers.get(sessionId) ?? []) follower(event)
+  return event
+}
+
+function nextAgentTurn(sessionId) {
+  const turn = (agentTurnOf.get(sessionId) ?? 0) + 1
+  agentTurnOf.set(sessionId, turn)
+  return turn
+}
+
+function promptTextOf(request) {
+  return (request.content ?? [])
+    .filter(part => part?.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text)
+    .join('\n')
+}
+
+/** Close one turn with the answer text the fake reports. */
+function endTurn(sessionId, turn, text, kind = 'completed') {
+  pushEvent(sessionId, 'assistant/message', {
+    turn,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: `${report}\n\n本轮回声：${text}` }] },
+  })
+  if (kind !== 'completed') pushEvent(sessionId, 'turn/end', { turn, reason: { kind, error: { message: '本轮失败' } } })
+  else pushEvent(sessionId, 'turn/end', { turn, reason: { kind: 'completed' } })
+  blockedSessions.delete(sessionId)
+  stateRunning = false
+}
+
+/** Finish the turn the panel was parked on, once its request is answered. */
+function finishBlocked(sessionId) {
+  if (!blockedSessions.has(sessionId)) return
+  blockedSessions.delete(sessionId)
+  const log = sessionLog(sessionId)
+  const start = [...log].reverse().find(event => event.type === 'turn/start')
+  const turn = start?.data?.turn ?? nextAgentTurn(sessionId)
+  const prompt = [...log].reverse().find(event => event.type === 'user/message')
+  endTurn(sessionId, turn, promptTextOf({ content: prompt?.data?.content ?? [] }))
+}
+
+/** Start every held prompt, oldest first. */
+function releaseHeld() {
+  holdPrompts = 0
+  while (heldPrompts.length > 0) startHeld(heldPrompts.shift())
+}
+
+function startHeld(held) {
+  pushEvent(held.sessionId, 'turn/start', { turn: held.turn })
+  pushEvent(held.sessionId, 'user/message', {
+    role: 'user',
+    source: { kind: 'user', rpcId: held.requestId },
+    content: held.content,
+  })
+  stateRunning = true
+  queueMicrotask(() => endTurn(held.sessionId, held.turn, held.text))
+}
 
 // The Agent-preset roster the new-session picker reads. The broken entry must
 // never reach the picker: it could not compose a Session.
@@ -234,16 +322,93 @@ const ctx = {
       }),
       state: async (request) => {
         calls.push(['state', request])
-        return { ok: true, value: { cursor: 2, running: stateRunning } }
-      },
-      prompt: async (request) => { calls.push(['prompt', request]); return { ok: true, value: { accepted: true } } },
-      wait: async (request) => {
-        calls.push(['wait', request])
-        const reason = waitReason()
-        if (reason === 'input-required') {
-          return { ok: true, value: { reason, state: { cursor: 3, running: true }, output: { records: [] } } }
+        return {
+          ok: true,
+          value: {
+            cursor: eventSeq,
+            running: stateRunning,
+            // Held prompts are the rows a card's queued turn must find again.
+            queue: heldPrompts.map((held, index) => ({
+              id: `m-${index}`,
+              placement: 'queued',
+              rpcId: held.requestId,
+              content: held.content,
+            })),
+          },
         }
-        return { ok: true, value: { reason: 'idle', state: { cursor: 4, running: false }, output: { records: [{ event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: report }] } } } }] } } }
+      },
+      prompt: async (request) => {
+        calls.push(['prompt', request])
+        const sessionId = request.sessionId
+        const turn = nextAgentTurn(sessionId)
+        const text = promptTextOf(request)
+        if (holdPrompts > 0) {
+          holdPrompts -= 1
+          heldPrompts.push({ sessionId, turn, requestId: request.requestId, content: request.content, text })
+          return { ok: true, value: { accepted: true } }
+        }
+        pushEvent(sessionId, 'turn/start', { turn })
+        pushEvent(sessionId, 'user/message', {
+          role: 'user',
+          source: { kind: 'user', rpcId: request.requestId },
+          content: request.content,
+        })
+        stateRunning = true
+        const scripted = waitScript.shift()
+        if (scripted === 'input-required') {
+          // The Host parks the turn on a request; only answering it ends the turn.
+          blockedSessions.add(sessionId)
+          return { ok: true, value: { accepted: true } }
+        }
+        if (scripted === 'error') {
+          queueMicrotask(() => endTurn(sessionId, turn, text, 'error'))
+          return { ok: true, value: { accepted: true } }
+        }
+        queueMicrotask(() => endTurn(sessionId, turn, text))
+        return { ok: true, value: { accepted: true } }
+      },
+      updateQueue: async (request) => {
+        calls.push(['updateQueue', request])
+        const index = heldPrompts.findIndex((_held, position) => `m-${position}` === request.itemId)
+        if (request.action?.kind === 'remove' && index >= 0) {
+          heldPrompts.splice(index, 1)
+          return { ok: true, value: { accepted: true } }
+        }
+        return { ok: false, error: { code: 'session/queue-item-not-found', message: 'queued item is no longer pending' } }
+      },
+      // Durable event stream: the opening tail, then every new event of that
+      // session until the card stops following it.
+      follow: async function* follow(request, signal) {
+        const sessionId = request?.address?.sessionId
+        calls.push(['follow', sessionId])
+        yield {
+          type: 'snapshot',
+          header: { id: sessionId },
+          cursor: eventSeq - 1,
+          records: sessionLog(sessionId).map(event => ({ type: 'event', event })),
+          hasMore: false,
+          projections: {},
+        }
+        const backlog = []
+        const follower = event => backlog.push(event)
+        let followers = sessionFollowers.get(sessionId)
+        if (!followers) {
+          followers = new Set()
+          sessionFollowers.set(sessionId, followers)
+        }
+        followers.add(follower)
+        try {
+          for (;;) {
+            if (signal?.aborted) return
+            if (backlog.length > 0) {
+              yield { type: 'event', event: backlog.shift() }
+              continue
+            }
+            await new Promise(resolve => setTimeout(resolve, 5))
+          }
+        } finally {
+          followers.delete(follower)
+        }
       },
       // The handoff brief is built from these events: two asks, a reply, and
       // the files a tool call touched.
@@ -380,6 +545,10 @@ function interpolate(key, params) {
     noTarget: '没有可续接的会话', runningCount: '{n} 个在跑', timeMinutes: '{n} 分钟前', timeHours: '{n} 小时前', timeDays: '{n} 天前',
     stepPrev: '上一题', stepNext: '下一题', stepProgress: '{index} / {total}', answerCustom: '输入你的答案',
     pendingElsewhere: '这个会话的确认在「{title}」卡片上', attachmentsLabel: '{n} 个附件',
+    noOutput: '（本轮完成，没有文本输出）', turnNo: '第 {n} 轮', expandTurns: '展开全部 {n} 轮',
+    collapseTurns: '收起较早的 {n} 轮', turnsTrimmed: '更早的 {n} 轮未保留',
+    turnQueuedHint: '已排队，等当前回合结束', cancelQueued: '取消排队', turnStopped: '（本轮已停止）',
+    queueLost: '排队未执行（会话已不在运行）', turnFailed: '本轮出错', queuedHint: '正在创建会话…',
     attachAdd: '附加', attachRemove: '移除附件', attachHint: '可粘贴截图、拖入文件',
     attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}',
     attachFailed: '读取附件失败：{message}', reply: '发送', replyPlaceholder: '回复这条任务',
@@ -706,11 +875,12 @@ expect(text().includes('2 个附件'), 'card should summarize what travelled wit
 await waitFor(() => composerTextarea().value === '', 'the task text should clear once dispatched')
 expect(document.querySelectorAll('.db-composer .db-attach').length === 0, 'staged attachments should clear once dispatched')
 
-// 3. The blocked turn surfaces its approval on the running card only.
-expect(cardFor('改一下支付回调')?.getAttribute('data-status') === 'needs-input', 'a blocked turn should park the card')
+// 3. A published request parks the turn it belongs to, and only that card
+//    offers the answer.
 const approval = makeApproval('s1', 'Bash')
 await act(async () => { publishStatus('s1', approval) })
 await flush()
+expect(cardFor('改一下支付回调')?.getAttribute('data-status') === 'needs-input', 'a blocked turn should park the card')
 expect(text().includes('需要授权'), 'approval block missing')
 expect(text().includes('工具「Bash」请求授权'), 'approval tool name missing')
 expect(text().includes('需要执行完整测试套件'), 'approval reason missing')
@@ -745,17 +915,21 @@ await dispatchInto('接口联调', '顺手看下接口')
 await waitFor(() => cardFor('顺手看下接口')?.getAttribute('data-status') === 'done', 'the second dispatch to finish')
 waitScript.push('input-required')
 await dispatchInto('支付重构', '再改一版')
-await waitFor(() => cardFor('再改一版')?.getAttribute('data-status') === 'needs-input', 'the third dispatch to block')
 const second = makeApproval('s1', 'Write')
 await act(async () => { publishStatus('s1', second) })
 await flush()
+await waitFor(() => cardFor('再改一版')?.getAttribute('data-status') === 'needs-input', 'the continuation to block')
 const liveCard = cardFor('再改一版')
 const doneCard = cardFor('顺手看下接口')
-const olderCard = cardFor('改一下支付回调')
+// The continuation extends its own card instead of opening a second one, and
+// keeps the first prompt as the card's title.
+expect(document.querySelectorAll('.db-card').length === 2,
+  `continuing a Session must extend its card, saw ${document.querySelectorAll('.db-card').length} cards`)
+expect(liveCard.querySelector('.db-card-title')?.textContent === '改一下支付回调',
+  'the card title should stay the first prompt')
 expect(liveCard.textContent.includes('允许一次'), 'the live card should offer the answer')
 expect(!doneCard.textContent.includes('允许一次'), 'a finished card in the same workspace must not offer it')
 expect(!doneCard.textContent.includes('需要你确认'), 'a finished card must not claim to be waiting')
-expect(!olderCard.textContent.includes('允许一次'), 'an earlier card bound to the same session must not offer it')
 await click(button('允许一次'))
 expect(second.answered === 'allowed-once', 'the live card should answer its own approval')
 await waitFor(() => cardFor('再改一版')?.getAttribute('data-status') === 'done', 'the third turn to finish')
@@ -763,13 +937,13 @@ await waitFor(() => cardFor('再改一版')?.getAttribute('data-status') === 'do
 // 6. A two-question batch is asked one question at a time with a pager.
 waitScript.push('input-required')
 await dispatchInto('支付重构', '再确认两个问题')
-await waitFor(() => cardFor('再确认两个问题')?.getAttribute('data-status') === 'needs-input', 'the question turn to block')
 const question = makeQuestion('s1', [
   { id: 'q1', question: '要在哪个环境验证？', options: [{ label: '预发' }, { label: '线上灰度' }] },
   { id: 'q2', question: '要通知谁？', multiSelect: true, options: [{ label: '产品' }, { label: '测试' }] },
 ])
 await act(async () => { publishStatus('s1', question) })
 await flush()
+await waitFor(() => cardFor('再确认两个问题')?.getAttribute('data-status') === 'needs-input', 'the question turn to block')
 const questionCard = cardFor('再确认两个问题')
 expect(questionCard.textContent.includes('1 / 2'), 'the pager should show the first question')
 expect(questionCard.textContent.includes('要在哪个环境验证？'), 'the first question should be asked')
@@ -800,6 +974,7 @@ expect(JSON.stringify(question.submitted) === JSON.stringify({
   ],
 }), `unexpected answer batch: ${JSON.stringify(question.submitted)}`)
 await waitFor(() => cardFor('再确认两个问题')?.getAttribute('data-status') === 'done', 'the question turn to finish')
+
 
 // 7. A Session whose dispatch already finished can still block a later turn
 //    started elsewhere; its card owns the request because nothing else does.
@@ -904,7 +1079,10 @@ expect(document.querySelector('.db-target-btn')?.textContent.includes('新会话
 waitScript.push('input-required')
 await typeInto(composerTextarea(), '这个要先停一下')
 await click(button('派发'))
-await waitFor(() => cardFor('这个要先停一下')?.getAttribute('data-status') === 'needs-input', 'the stoppable dispatch to block')
+await waitFor(() => cardFor('这个要先停一下')?.getAttribute('data-status') === 'running', 'the stoppable dispatch to start')
+// Continuing a filed card brings it back to the feed carrying the new turn,
+// instead of leaving the turn on a second card.
+expect(!folderFor('b2b-web'), 'a continued filed card should leave its folder')
 const stoppable = cardFor('这个要先停一下')
 const stoppableTitle = stoppable.querySelector('.db-card-title')
 expect(Boolean(stoppable.querySelector('.db-badge.is-workspace')), 'the workspace tag should carry its own class')
@@ -917,7 +1095,7 @@ await click(stoppable.querySelector('.db-stop-btn'))
 expect(cardFor('这个要先停一下')?.getAttribute('data-status') === 'stopped', '停止本轮 should park the card')
 await click(stoppableTitle.closest('.db-card').querySelector('.db-file-btn'))
 await waitFor(() => !stoppableTitle.isConnected, 'a stopped card should file away')
-expect(folderFor('b2b-web')?.querySelector('.db-folder-count').textContent === '2', 'the folder should count both filed cards')
+expect(folderFor('b2b-web')?.querySelector('.db-folder-count').textContent === '1', 'the folder should hold the restored card once, not twice')
 
 // 14. The card's session tag opens the Session, and that view offers a way back.
 const linkedCard = cardFor('顺手看下接口')
@@ -1298,7 +1476,7 @@ await typeInto(composerTextarea(), '')
 // 24. 据此新开 loads the card's setup into the composer instead of dispatching
 //     the same task again: workspace, model, effort, permission, Agent mode,
 //     and the card's own Session as the handoff source.
-const reuseCard = cardFor('再改一版')
+const reuseCard = cardFor('再确认两个问题')
 expect(Boolean(reuseCard), 'the card used for the reuse check should exist')
 const reuseButton = [...reuseCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '据此新开')
 expect(Boolean(reuseButton), 'a card should offer 据此新开')
@@ -1326,7 +1504,7 @@ expect(composerTrigger('agentPick')?.textContent.includes('创造模式'),
 
 // 25. 分叉 asks first, with the plain confirm while the context is under the
 //     configured threshold: cancel and one confirm, nothing red.
-const s1Card = cardFor('再改一版')
+const s1Card = cardFor('再确认两个问题')
 const forkButton = () => [...s1Card.querySelectorAll('.db-actions button')].find(node => node.textContent === '分叉')
 const confirmBox = () => document.querySelector('.db-confirm')
 const confirmButtons = () => [...(confirmBox()?.querySelectorAll('.db-confirm-btn') ?? [])]
@@ -1395,8 +1573,177 @@ const handedOff = calls.filter(([name]) => name === 'prompt').at(-1)[1]
 expect(handedOff.sessionId === 's-new', '交接并新开 should create a new Session')
 expect(handedOff.content[0].text.includes('【交接开始｜来自会话「支付重构」】'),
   '交接并新开 should carry the source Session brief')
-expect(handedOff.content[0].text.trimEnd().endsWith('再改一版'), 'the card task should follow the brief')
+expect(handedOff.content[0].text.trimEnd().endsWith('再确认两个问题'),
+  'the card\'s latest turn should follow the brief')
 expect(calls.filter(([name]) => name === 'fork').length === forksBeforeAsk + 1, '交接并新开 must not fork')
+
+// 6b. The card keeps every turn; only the latest shows until it is expanded.
+// The card is the one that owns the continued Session, named by its first
+// prompt; a forked card can carry the same latest text.
+const turnCard = cards().find(card => card.querySelector('.db-card-title')?.textContent === '改一下支付回调')
+const turnsOf = () => [...turnCard.querySelectorAll('.db-turn')]
+const turnsToggle = () => turnCard.querySelector('.db-turns-toggle')
+expect(turnsOf().length === 1, `only the latest turn should show by default, saw ${turnsOf().length}`)
+expect(turnsOf()[0].textContent.includes('再确认两个问题'), 'the latest turn is the visible one')
+expect(turnsOf()[0].textContent.includes('第 3 轮'), `the turn should carry its number, saw ${turnsOf()[0].textContent.slice(0,80)} / total ${turnsOf().length}`)
+expect(turnsToggle().textContent === '展开全部 3 轮', `the toggle should count the turns, saw ${turnsToggle().textContent}`)
+await click(turnsToggle())
+const allTurns = turnsOf()
+expect(allTurns.length === 3, `expanding should reveal every turn, saw ${allTurns.length}`)
+expect(allTurns[0].textContent.includes('再确认两个问题'), 'the newest turn should come first')
+expect(allTurns[1].textContent.includes('再改一版'), 'the middle turn should follow')
+expect(allTurns[2].textContent.includes('改一下支付回调'), 'the first turn should come last')
+// The attachments belong to the turn that carried them, not to the card.
+expect(allTurns[2].querySelectorAll('.db-attach-chip').length === 2, 'the first turn should keep its two attachments')
+expect(!allTurns[0].querySelector('.db-attach-summary'), 'a turn with no attachments should show none')
+// Each answer half belongs to its own ask.
+expect(allTurns[0].textContent.includes('本轮回声：再确认两个问题'), 'the newest answer should echo its own ask')
+expect(!allTurns[0].textContent.includes('本轮回声：再改一版'), 'answers must not leak between turns')
+expect(allTurns[1].textContent.includes('本轮回声：再改一版'), 'the middle answer should echo its own ask')
+// Older answers start folded so the history stays scannable.
+expect(allTurns[2].querySelector('.db-report').classList.contains('is-collapsed'), 'an older answer should start folded')
+expect(!allTurns[0].querySelector('.db-report').classList.contains('is-collapsed'), 'the latest answer should be open')
+await click(allTurns[2].querySelector('.db-report-head'))
+expect(allTurns[2].textContent.includes('本轮回声：改一下支付回调'), 'an older answer should open on demand')
+await click(turnCard.querySelector('.db-turns-toggle'))
+expect(turnsOf().length === 1, 'collapsing should go back to the latest turn')
+
+// 6c. A reply sent while the card works waits in the Host queue, and its own
+//     row can be withdrawn without touching the other turns.
+const replyInto = async (prompt) => {
+  await click([...turnCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+  await typeInto(turnCard.querySelector('.db-reply textarea'), prompt)
+  const send = [...turnCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送')
+  await click(send)
+}
+holdPrompts = 2
+await replyInto('排队一')
+await replyInto('排队二')
+await waitFor(() => turnCard.querySelector('.db-turn')?.textContent.includes('排队二'), 'the queued turn to show')
+const queuedTurn = () => turnCard.querySelector('.db-turn')
+expect(queuedTurn().textContent.includes('已排队，等当前回合结束'), 'a queued turn should say it waits')
+expect(queuedTurn().querySelectorAll('.db-turn-answer button').length === 1,
+  'a queued turn should offer its own removal')
+expect(calls.some(([name]) => name === 'updateQueue') === false, 'nothing should be withdrawn yet')
+// Expanding shows the turn it waits behind as well.
+await click(turnCard.querySelector('.db-turns-toggle'))
+const queuedTurns = () => [...turnCard.querySelectorAll('.db-turn')].filter(node => node.textContent.includes('已排队'))
+expect(queuedTurns().length === 2, 'both queued turns should be listed')
+await click([...turnCard.querySelectorAll('.db-turn')].find(node => node.textContent.includes('排队二')).querySelector('.db-turn-answer button'))
+expect(calls.some(([name, request]) => name === 'updateQueue' && request?.action?.kind === 'remove'),
+  'cancelling a queued turn should withdraw its Host row')
+// The card still has an older queued turn, so the card as a whole waits; the
+// withdrawn turn itself is the one that closed and it stays on screen.
+expect(turnCard.getAttribute('data-status') === 'queued', 'the card should still show the queue behind the withdrawn turn')
+expect(queuedTurns().length === 1, 'the withdrawn turn should leave the queue')
+expect([...turnCard.querySelectorAll('.db-turn')].find(node => node.textContent.includes('排队二'))
+  .textContent.includes('（本轮已停止）'), 'the withdrawn turn should say it stopped')
+// The older queued turn still runs when the Host gets to it.
+releaseHeld()
+await waitFor(() => turnCard.textContent.includes('本轮回声：排队一'), 'the remaining queued turn to run')
+expect(turnCard.textContent.includes('（本轮已停止）'), 'the withdrawn turn should say it was stopped')
+
+// 6d. A turn the Host ends with an error reports the failure itself.
+waitScript.push('error')
+await dispatchInto('支付重构', '这轮会失败')
+await waitFor(() => cardFor('这轮会失败')?.getAttribute('data-status') === 'failed', 'the failing turn to fail')
+expect(text().includes('本轮失败'), 'the error text should be shown')
+
+// 6e. A ledger written before turns existed still loads: its prompt, reply,
+//     attachments, and title become turn 1 of the card.
+await act(async () => { root.render(null) })
+window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
+  v: 3,
+  threads: [{
+    id: 'legacy-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '旧的卡片',
+    task: '旧的第一次任务', mode: 'new', status: 'done',
+    createdAt: 1_700_000_000_000, updatedAt: 1_700_000_100_000,
+    report: '旧的回复',
+    attachments: [{ kind: 'file', name: 'old.txt', bytes: 3 }],
+  }],
+  settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null },
+}))
+exported.apply(ctx)
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+const migratedMain = registrations.get('main')
+const migratedInjected = migratedMain.options.inject()
+const legacyHost = document.createElement('div')
+document.body.appendChild(legacyHost)
+const legacyRoot = ReactDOMClient.createRoot(legacyHost)
+await act(async () => {
+  legacyRoot.render(React.createElement(migratedMain.component, {
+    t: (key, params) => interpolate(key, params),
+    runtime: migratedInjected.runtime,
+    useWorkspaces,
+    useSessions,
+    useSessionStatus,
+  }))
+})
+await flush()
+expect(legacyHost.textContent.includes('旧的第一次任务'), 'a pre-v4 prompt should survive the upgrade')
+expect(legacyHost.textContent.includes('旧的回复'), 'its reply should survive too')
+const migratedCard = legacyHost.querySelector('.db-card')
+expect(Boolean(migratedCard), 'the migrated card should render')
+expect(migratedCard.querySelector('.db-card-title')?.textContent === '旧的卡片', 'the stored title should be kept')
+expect(migratedCard.querySelectorAll('.db-attach-chip').length === 1, 'the pre-v4 attachments should become turn 1\'s')
+// Selecting anything persists the ledger, now in the turn format.
+await click([...legacyHost.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('前端骨架')))
+await waitFor(() => {
+  const stored = JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1') ?? '{}')
+  return stored.v === 4 && Array.isArray(stored.threads?.[0]?.turns)
+    && stored.threads[0].turns[0].task === '旧的第一次任务'
+    && stored.threads[0].turns[0].report === '旧的回复'
+}, 'the ledger to be rewritten in the turn format')
+
+// 6f. A reloaded card is resolved from the Session's own log: the turn it left
+//     running is closed by its `turn/end` instead of spinning forever.
+pushEvent('s-resume', 'turn/start', { turn: 1 })
+pushEvent('s-resume', 'user/message', {
+  role: 'user',
+  source: { kind: 'user', rpcId: 'rq-resume' },
+  content: [{ type: 'text', text: '断线前的一轮' }],
+})
+pushEvent('s-resume', 'assistant/message', {
+  turn: 1,
+  step: 1,
+  message: { role: 'assistant', content: [{ type: 'text', text: '断线前已经跑完' }] },
+})
+pushEvent('s-resume', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
+  v: 4,
+  threads: [{
+    id: 'resume-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '断线前的一轮',
+    mode: 'continue', sessionId: 's-resume', createdAt: 1_700_000_000_000, updatedAt: 1_700_000_100_000,
+    turns: [{
+      id: 'resume-1:1', task: '断线前的一轮', status: 'running', createdAt: 1_700_000_000_000,
+      requestId: 'rq-resume', startedAt: 1_700_000_000_000,
+    }],
+  }],
+  settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null },
+}))
+exported.apply(ctx)
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+const resumedMain = registrations.get('main')
+const resumedInjected = resumedMain.options.inject()
+const resumeHost = document.createElement('div')
+document.body.appendChild(resumeHost)
+const resumeRoot = ReactDOMClient.createRoot(resumeHost)
+await act(async () => {
+  resumeRoot.render(React.createElement(resumedMain.component, {
+    t: (key, params) => interpolate(key, params),
+    runtime: resumedInjected.runtime,
+    useWorkspaces,
+    useSessions,
+    useSessionStatus,
+  }))
+})
+await flush()
+await waitFor(() => resumeHost.querySelector('.db-card')?.getAttribute('data-status') === 'done',
+  'the reopened card to resolve its running turn')
+expect(resumeHost.textContent.includes('断线前已经跑完'), 'the turn should show the reply it already had')
+expect(!resumeHost.textContent.includes('已派发，等待结果'), 'a resolved turn must not keep running')
 
 console.log(JSON.stringify({
   ok: true,

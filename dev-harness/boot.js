@@ -217,24 +217,46 @@
 
   const threads = [
     {
+      // Three turns: the card shows the newest one and keeps the earlier asks
+      // and answers behind 展开全部.
       id: 't-running',
+      turns: [
+        {
+          id: 't-running:1',
+          task: '调度台里的回复区太挤，先把卡片信息层级理一遍，正文和附件分开。',
+          status: 'done',
+          createdAt: now - minutes(38),
+          startedAt: now - minutes(38),
+          endedAt: now - minutes(34),
+          attachments: [{ kind: 'image', name: 'layout.png', bytes: 182_004, thumb: shot }],
+          report: '已把卡片拆成「正文 + 附件」和「回复」两块，中间用一条虚线分开。',
+        },
+        {
+          id: 't-running:2',
+          task: '继续：把工作区徽标换成品牌色胶囊，暗色主题也要能看清。',
+          status: 'done',
+          createdAt: now - minutes(30),
+          startedAt: now - minutes(30),
+          endedAt: now - minutes(24),
+          report: '徽标改成品牌色底 + 主色字，暗色下对比度 4.8:1。',
+        },
+        {
+          id: 't-running:3',
+          task: '继续：把停止本轮挪到右下角，和工作区卡片的红色跑马灯一起看效果。',
+          status: 'running',
+          createdAt: now - minutes(6),
+          startedAt: now - minutes(6),
+        },
+      ],
       workspaceId: 'w-deepseek',
       workspaceTitle: 'deepseek-harness',
       title: '1. 为什么调度台里输入 @ 和 / 无法触发原生输入框的提示，不要丢失原生输入框的能力',
       task: '1. 为什么调度台里输入 @ 和 / 无法触发原生输入框的提示，不要丢失原生输入框的能力\n2. 参考截图1，停止本轮按钮给我挪到右下角来，和打开会话这些按钮放在同一行\n3. 参考截图2，工作区面板中，有正在执行任务的 workspace 卡片，边框上做一个红色线无限滚动的动画',
       mode: 'continue',
-      status: 'running',
       sessionId: 's1',
       sessionTitle: '调度台：停止本轮挪到右下角',
-      createdAt: now - minutes(6),
+      createdAt: now - minutes(38),
       updatedAt: now - minutes(1),
-      startedAt: now - minutes(6),
-      afterSeq: 0,
-      lastCursor: 0,
-      attachments: [
-        { kind: 'image', name: 'image.png', bytes: 248_112, thumb: shot },
-        { kind: 'image', name: 'image.png', bytes: 512_004, thumb: shot },
-      ],
     },
     {
       // A dispatch that created its own Session and left the default "new" mode
@@ -254,20 +276,37 @@
       startedAt: now - minutes(22),
     },
     {
+      // Two finished turns: the newest answer is open, the earlier one folded.
       id: 't-done',
       workspaceId: 'w-b2b',
       workspaceTitle: 'b2b-web',
       title: '登录页样式返工，顺便把表单校验文案统一成英文',
-      task: '登录页样式返工，顺便把表单校验文案统一成英文。',
       mode: 'continue',
-      status: 'done',
       sessionId: 's7',
       sessionTitle: '登录页样式返工',
       createdAt: now - minutes(90),
       updatedAt: now - minutes(48),
-      endedAt: now - minutes(48),
-      report,
-      attachments: [{ kind: 'image', name: 'before.png', bytes: 180_224 }],
+      turns: [
+        {
+          id: 't-done:1',
+          task: '登录页样式返工，先把表单校验文案统一成英文。',
+          status: 'done',
+          createdAt: now - minutes(90),
+          startedAt: now - minutes(90),
+          endedAt: now - minutes(70),
+          attachments: [{ kind: 'image', name: 'before.png', bytes: 180_224 }],
+          report: '登录页已按新版式重排，校验文案统一为英文。',
+        },
+        {
+          id: 't-done:2',
+          task: '继续：顺手把「记住我」那一行和按钮的间距对齐。',
+          status: 'done',
+          createdAt: now - minutes(60),
+          startedAt: now - minutes(60),
+          endedAt: now - minutes(48),
+          report,
+        },
+      ],
     },
     {
       id: 't-failed',
@@ -344,9 +383,55 @@
     statuses,
   }
 
+  // One card keeps its turns; the fixtures above that still carry a single
+  // prompt on the card are read as card 1 with one turn.
+  const ledgerThreads = threads.map((thread) => {
+    if (Array.isArray(thread.turns)) {
+      return {
+        id: thread.id,
+        workspaceId: thread.workspaceId,
+        workspaceTitle: thread.workspaceTitle,
+        title: thread.title,
+        mode: thread.mode,
+        ...(thread.sessionId === undefined ? {} : { sessionId: thread.sessionId }),
+        ...(thread.sessionTitle === undefined ? {} : { sessionTitle: thread.sessionTitle }),
+        createdAt: thread.createdAt,
+        updatedAt: thread.updatedAt,
+        ...(thread.filed ? { filed: true, filedAt: thread.filedAt } : {}),
+        ...(thread.pendingKey === undefined ? {} : { pendingKey: thread.pendingKey }),
+        ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
+        turns: thread.turns,
+      }
+    }
+    return {
+      id: thread.id,
+      workspaceId: thread.workspaceId,
+      workspaceTitle: thread.workspaceTitle,
+      title: thread.title,
+      mode: thread.mode,
+      ...(thread.sessionId === undefined ? {} : { sessionId: thread.sessionId }),
+      ...(thread.sessionTitle === undefined ? {} : { sessionTitle: thread.sessionTitle }),
+      createdAt: thread.createdAt,
+      updatedAt: thread.updatedAt,
+      ...(thread.filed ? { filed: true, filedAt: thread.filedAt } : {}),
+      ...(thread.pendingKey === undefined ? {} : { pendingKey: thread.pendingKey }),
+      turns: [{
+        id: `${thread.id}:1`,
+        task: thread.task,
+        status: thread.status,
+        createdAt: thread.createdAt,
+        ...(thread.startedAt === undefined ? {} : { startedAt: thread.startedAt }),
+        ...(thread.endedAt === undefined ? {} : { endedAt: thread.endedAt }),
+        ...(thread.report === undefined ? {} : { report: thread.report }),
+        ...(thread.error === undefined ? {} : { error: thread.error }),
+        ...(thread.attachments === undefined ? {} : { attachments: thread.attachments }),
+      }],
+    }
+  })
+
   window.localStorage.setItem(STORE_KEY, JSON.stringify({
-    v: 3,
-    threads,
+    v: 4,
+    threads: ledgerThreads,
     settings: {
       defaultMode: 'new',
       suggestNewAbove: 75,
@@ -455,7 +540,14 @@
         },
         session: {
           wait: () => new Promise(() => {}),
-          state: async () => ({ ok: true, cursor: 0 }),
+          state: async () => ({ ok: true, value: { cursor: 0, running: false, queue: [] } }),
+          updateQueue: async () => ({ ok: true, value: { accepted: true } }),
+          // Fixture Sessions are not driven by a Host, so the stream only has
+          // to open and stay quiet: the running card keeps its state.
+          follow: async function* follow(request, signal) {
+            yield { type: 'snapshot', header: { id: request?.address?.sessionId }, cursor: 0, records: [], hasMore: false, projections: {} }
+            while (!signal?.aborted) await new Promise(resolve => setTimeout(resolve, 1000))
+          },
           // Handoff reads a Session's log tail; two messages are enough to build
           // a brief, and every fixture Session gets its own wording.
           events: async (request) => {

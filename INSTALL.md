@@ -1,4 +1,4 @@
-# 调度台（dsh-dispatch-board）0.7.2 — 安装说明 (INSTALL)
+# 调度台（dsh-dispatch-board）0.8.0 — 安装说明 (INSTALL)
 
 一个 DeepSeek Harness 客户端插件：把「找 workspace → 找/建 session → 发任务（可贴图/传文件）→ 等结果 → 答授权」收进一个面板。
 装完在左侧栏「新会话」下面多一个「调度台」。
@@ -11,7 +11,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `dsh-dispatch-board-0.7.2.tgz` | **安装包**。桌面应用和 `dsh plugin add` 都吃它，最省事。 |
+| `dsh-dispatch-board-0.8.0.tgz` | **安装包**。桌面应用和 `dsh plugin add` 都吃它，最省事。 |
 | `dsh-dispatch-board/` | 同一份内容的**目录版**。插件页的输入框写「本地目录路径」时用它；想改代码、重新构建也用它。 |
 | `INSTALL.md` | 本文件（中文）。 |
 
@@ -25,11 +25,11 @@
 
 ## 安装（桌面应用，推荐）
 
-1. 解压这个 zip 到任意目录，例如 `~/Downloads/dsh-dispatch-board-0.7.2`。
+1. 解压这个 zip 到任意目录，例如 `~/Downloads/dsh-dispatch-board-0.8.0`。
 2. 打开 DSH，进 **插件页**（左侧栏的插件市场/插件管理入口），点 **「添加插件」**。
 3. 在 **「包名或地址」** 里填**绝对路径**，二选一：
-   - 填 tgz：`/Users/你的用户名/Downloads/dsh-dispatch-board-0.7.2/dsh-dispatch-board-0.7.2.tgz`
-   - 填目录：`/Users/你的用户名/Downloads/dsh-dispatch-board-0.7.2/dsh-dispatch-board`
+   - 填 tgz：`/Users/你的用户名/Downloads/dsh-dispatch-board-0.8.0/dsh-dispatch-board-0.8.0.tgz`
+   - 填目录：`/Users/你的用户名/Downloads/dsh-dispatch-board-0.8.0/dsh-dispatch-board`
 4. 点 **「安装」**。装完这个包会自动被选进 profile 的组合层（它声明了 `dsh.bundle`）。
 5. **重载插件**：老版本应用里客户端 bundle 在启动时按 revision 读入并缓存，
    刷新页面不一定拿到新代码；最稳的是重启 DeepSeek Harness（关掉应用再打开），
@@ -42,7 +42,7 @@
 
 ```sh
 # 装成可更新依赖；装完会自动加入 dsh.profile.bundles
-dsh plugin --profile <profile 名> add /绝对路径/dsh-dispatch-board-0.7.2.tgz
+dsh plugin --profile <profile 名> add /绝对路径/dsh-dispatch-board-0.8.0.tgz
 
 # 或者用目录版（link，改完源码重新 build 就生效，不用重装）
 dsh plugin --profile <profile 名> add link:/绝对路径/dsh-dispatch-board
@@ -79,6 +79,8 @@ node dsh-dispatch-board/install.mjs <profile 名>     # 默认 desktop
 
 派发记录存在浏览器 localStorage（`dsh.dispatch-board.v1`），卸载不会删会话；记录随手清缓存也会丢，但会话本身还在。
 
+从 0.7.x 升到 0.8.0：账本格式升到 `v: 4`（一卡多轮），老记录加载时自动折成第 1 轮，prompt、附件、回复都保留，不需要手动迁移。升级是单向覆写同一个 key，**要回滚旧版本请先导出 `localStorage['dsh.dispatch-board.v1']`**，否则旧代码读不出轮次会把卡过滤掉。
+
 ## 自己改代码
 
 ```sh
@@ -97,7 +99,9 @@ node smoke.mjs     # jsdom 里跑一遍：# 选会话 → 贴图/拖文件派发
 - 一个会话的待确认**只由它所属的那张卡片**呈现；同一会话被多条记录引用时，只有正在跑的那张出按钮。
 - 同一个会话同时有多种待确认时，面板只呈现最高优先级的那个，其余用「在会话里作答」。
 - 交接是文本摘要；要无损上下文用「分叉」（会复制全部历史）。交接弹层同样支持按任务/工作区/会话标题搜索、分批加载。
-- 没有「删除记录」入口；「停止本轮」是取消当前回合而不是可续跑的暂停。
+- 没有「删除记录」入口；「停止本轮」是取消当前回合（以及本卡还在排队的轮）而不是可续跑的暂停。
+- 每张卡最多保留 40 轮，超出后先丢最旧的已结束轮，卡上会注明「更早的 N 轮未保留」。
+- 排队复用 Host 自己的 inbox：面板只按请求 id 撤销**本卡**排的那一条，别的客户端排的队不受影响；Host 重启后未开始的排队轮会标成「排队未执行」。
 - 会话选择器按标题搜索；空会话（没有 prompt）不列为可续接目标，弹层顶部会说明隐藏了几个。
 - 账本上限 160 条（未收纳 + 已收纳合计），超出后最旧的记录被丢弃。
 - 收纳只进不出：目前没有「移出收纳」的入口，需要重新做时直接在输入框派发即可（会话不受影响）。

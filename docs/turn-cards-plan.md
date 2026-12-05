@@ -223,3 +223,19 @@ follow(seq) ─┬─ user/message(rpcId = 我们某轮的 requestId)
 4. **文档与版本**：README/INSTALL、版本 0.8.0、账本回滚说明。
 
 每步单独验证；第 1 步之后旧账本已被迁移，回滚只能靠事先导出的 localStorage。
+
+## 12. 实施记录（0.8.0）
+
+状态：**已实现**。
+
+落地内容：
+
+- `Turn` 数据模型与 `v3 → v4` 账本迁移（老卡折成第 1 轮，prompt/附件/回复保留；`OVERVIEW_SINCE` 与存储版本解耦，避免升版本重置概览开关）。
+- 输入框「续接」并入该会话最新的卡（已收纳先还原），新轮把卡移到任务流最上面；卡标题仍取第一轮。
+- 排队复用 Host inbox：prompt 仍走 `session.prompt({mode:'queue'})`；`state.queue` 按 `rpcId` 对账，「取消排队」走 `updateQueue({action:{kind:'remove'}})`；`停止本轮` 同时撤掉本卡还在排队的轮。
+- 轮次归属改用 `session.follow` 事件流：`user/message` 的 `source.rpcId` 定轮，`assistant/message` 收文本，`turn/end` 定量结束与 `reason`（`aborted` → 已停止、`error` → 失败并带原因）。事件流断开时重连，重试用尽把该轮标失败；Host 重启后未开始的排队轮标成「排队未执行」。
+- UI：每轮一张子卡片（上 prompt + 附件、虚线、下回复），默认只显示最新一轮，`展开全部 N 轮` 后按新 → 旧展开、较早轮回复默认收起；卡头状态取「待确认 > 运行中 > 排队中 > 当前轮」。
+- `重试` 在原卡重跑当前轮；`据此新开 / 分叉` 用最新一轮的 prompt。
+- 测试：`smoke.mjs` 新增轮次展开与归属、排队与撤销、失败归属、`v3 → v4` 迁移、断线后按日志恢复五组断言；`dev-harness` 换成 v4 多轮 fixture。
+
+与方案的差异：无结构性差异。额外补了 §7 表里「事件流断开」「Host 重启后排队丢失」两条的落地处理；`steer / 插话` 按 §9.3 仍未做。
