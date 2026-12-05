@@ -134,6 +134,8 @@ const FOLLOW_TAIL_MESSAGES = 500;
 const TURN_UNATTRIBUTED = '这条记录缺少可核对的请求，旧版本没有收尾；会话可能已经结束，请重试';
 /** How often a card with still-queued turns compares them with the Host inbox. */
 const QUEUE_POLL_MS = 2_500;
+/** Pages the change lookup may read back before it says the window misses the turn. */
+const TURN_DIFF_MAX_PAGES = 12;
 /** Reconnect attempts for the event stream of one active card. */
 const FOLLOW_RETRIES = 3;
 /** Filed tasks shown per page of a workspace folder. */
@@ -433,14 +435,16 @@ const ZH = {
     filePreviewContent: '内容',
     filePreviewDiff: '本轮改动',
     filePreviewNoDiff: '这一轮没有记录到这个文件的改动',
+    filePreviewUnknownWindow: '日志窗口没覆盖到这一轮，无法确认有没有改动',
+    filePreviewDiffFailed: '读取本轮改动失败',
+    filePreviewDiffHint: '可以切到「内容」看这个文件当前的样子',
+    filePreviewDiffN: '本轮改动 {n}',
+    filePreviewTried: '已尝试：{paths}',
+    filePreviewWorkspace: '会话工作区：{cwd}',
     filePreviewBinary: '这是二进制文件，不能在面板里预览',
     filePreviewTooLarge: '文件太大，面板里只显示文字内容',
     filePreviewLines: '{n} 行',
     filePreviewClose: '关闭预览',
-    diffCollapse: '收起',
-    diffExpand: '展开 {n} 行',
-    diffCollapseAria: '收起差异',
-    diffExpandAria: '展开 {n} 行被折叠的差异',
 };
 const EN = {
     panel: 'Dispatch board',
@@ -700,14 +704,16 @@ const EN = {
     filePreviewContent: 'Content',
     filePreviewDiff: 'This turn',
     filePreviewNoDiff: 'This turn recorded no change to this file',
+    filePreviewUnknownWindow: 'The log window does not reach this turn, so a change cannot be ruled out',
+    filePreviewDiffFailed: 'Could not read this turn’s changes',
+    filePreviewDiffHint: 'Switch to Content to see the file as it is now',
+    filePreviewDiffN: 'This turn · {n}',
+    filePreviewTried: 'Tried: {paths}',
+    filePreviewWorkspace: 'Session workspace: {cwd}',
     filePreviewBinary: 'Binary file: it cannot be previewed here',
     filePreviewTooLarge: 'The file is too large; only its text is shown',
     filePreviewLines: '{n} lines',
     filePreviewClose: 'Close preview',
-    diffCollapse: 'Collapse',
-    diffExpand: 'Expand {n} lines',
-    diffCollapseAria: 'Collapse the diff',
-    diffExpandAria: 'Expand {n} collapsed diff lines',
 };
 const DICTS = {
     en: EN, zh: ZH, ja: EN, es: EN, fr: EN, de: EN, ru: EN, pt: EN,
@@ -2201,6 +2207,30 @@ class Board {
             // A deployment without the projection RPC keeps the deployment default.
         }
     }
+    /**
+     * Ask the Host once for one Session's projections when the list has not
+     * carried them yet, so the card head can show its context percentage.
+     * @param sessionId - Session whose projections are wanted.
+     */
+    ensureContext(sessionId) {
+        if (!sessionId)
+            return;
+        const row = this.sessionList().byId[sessionId];
+        if (row?.projectionValues?.contextPressure !== undefined)
+            return;
+        if (this.contextRequested.has(sessionId))
+            return;
+        this.contextRequested.add(sessionId);
+        try {
+            const pending = this.ctx.sessions?.refreshProjections?.(sessionId);
+            if (pending && typeof pending.catch === 'function') {
+                pending.catch(() => { this.contextRequested.delete(sessionId); });
+            }
+        }
+        catch {
+            this.contextRequested.delete(sessionId);
+        }
+    }
     /** Permission presets the dispatch pickers offer. */
     getPermissions() {
         return this.permissions;
@@ -2249,6 +2279,13 @@ class Board {
                 throw new Error(String(result.text ?? this.ctx.locale.bind(NS)('permissionFailed')));
         }
     }
+    /** Working directory of one Session, when the session list knows it. */
+    sessionCwd(sessionId) {
+        if (!sessionId)
+            return undefined;
+        const row = this.sessionList().byId[sessionId];
+        return typeof row?.cwd === 'string' && row.cwd.length > 0 ? row.cwd : undefined;
+    }
     /** Whether the Session UI reports a live Agent turn in this Session. */
     sessionRunning(sessionId) {
         if (!sessionId)
@@ -2262,7 +2299,9 @@ class Board {
         }
     }
     jobsOnce = null;
-    /** Recorded diffs per Session, agent turn, and path; the session log is read once. */
+    /** Sessions whose projection refresh was already asked for. */
+    contextRequested = new Set();
+    /** Recorded diffs per Session and turn; the session log is read once. */
     diffCache = new Map();
     /**
      * The background-job service, when this deployment composes the job domain.
@@ -2332,7 +2371,7 @@ class Board {
         if (!files || typeof files.stat !== 'function')
             throw new Error('workspace-files-unavailable');
         let failure;
-        for (const candidate of filePathCandidates(path)) {
+        for (const candidate of filePathCandidates(path, this.sessionCwd(sessionId))) {
             try {
                 return await this.call(() => files.stat(sessionId, candidate, signal));
             }
@@ -2357,7 +2396,7 @@ class Board {
         if (!files || typeof files.read !== 'function')
             throw new Error('workspace-files-unavailable');
         let failure;
-        for (const candidate of filePathCandidates(path)) {
+        for (const candidate of filePathCandidates(path, this.sessionCwd(sessionId))) {
             try {
                 return await this.call(() => files.read(sessionId, candidate, { offset }, signal));
             }
@@ -2370,24 +2409,28 @@ class Board {
         throw failure;
     }
     /**
-     * The diffs a turn recorded for one path.
+     * The diffs one turn recorded, indexed by the path they changed.
      *
      * The file tools attach their applied hunks to the `tool/result` metadata, so
-     * the viewer can show what this turn actually changed instead of guessing a
-     * baseline. The read is cached per Session, agent turn, and path: the same
-     * file reopened does not walk the log again.
+     * the viewer shows what the turn actually changed instead of guessing a
+     * baseline. The log is read once per Session and turn and kept in memory; a
+     * second file of the same turn costs nothing.
+     *
+     * The read walks back from the tail until it passes the turn's own first
+     * message, so `complete` says whether the window really covers the turn: a
+     * missing change is then a fact, not a guess.
      * @param sessionId - Session whose log is read.
-     * @param agentTurn - Host turn number, when the card knows it; undefined reads every turn.
-     * @param path - the file the diffs must name.
-     * @returns diff hunks in `{ path, oldText, newText }` form, oldest first.
+     * @param agentTurn - Host turn number, when the card knows it; undefined scans every turn.
+     * @param promptSeq - log position of the turn's first message, when known.
+     * @returns changed paths mapped to their hunks, plus whether the window covered the turn.
      */
-    async fileDiffs(sessionId, agentTurn, path) {
-        const key = `${sessionId}:${agentTurn ?? '-'}:${path}`;
+    async turnDiffs(sessionId, agentTurn, promptSeq) {
+        const key = `${sessionId}:${agentTurn ?? '-'}:${promptSeq ?? '-'}`;
         const cached = this.diffCache.get(key);
         if (cached !== undefined)
             return cached;
-        const { events } = await this.readSessionEvents(sessionId);
-        const hunks = [];
+        const { events, complete } = await this.readTurnEvents(sessionId, promptSeq);
+        const files = new Map();
         for (const event of events) {
             if (event?.type !== 'tool/result')
                 continue;
@@ -2395,17 +2438,59 @@ class Board {
                 continue;
             const diffs = Array.isArray(event.data?.meta?.diffs) ? event.data.meta.diffs : [];
             for (const diff of diffs) {
-                if (typeof diff?.newText !== 'string' || !samePath(String(diff?.path ?? ''), path))
+                const path = String(diff?.path ?? '');
+                if (typeof diff?.newText !== 'string' || path.length === 0)
                     continue;
-                hunks.push({
-                    path: String(diff.path),
+                const list = files.get(path) ?? [];
+                list.push({
+                    path,
                     oldText: typeof diff.oldText === 'string' ? diff.oldText : null,
                     newText: diff.newText,
                 });
+                files.set(path, list);
             }
         }
-        this.diffCache.set(key, hunks);
-        return hunks;
+        const result = { files, complete };
+        this.diffCache.set(key, result);
+        return result;
+    }
+    /**
+     * Read a Session's tail back to (and past) one turn's first message.
+     *
+     * The handoff reader stops at a fixed page budget; this one keeps going until
+     * it reaches `promptSeq`, with a larger budget, because the answer it feeds
+     * ("this turn changed nothing") must be a fact rather than a truncated guess.
+     * @param sessionId - Session whose log is read.
+     * @param promptSeq - log position of the turn's first message; undefined reads the tail budget.
+     * @returns the events read, oldest first, and whether the window reached the turn.
+     */
+    async readTurnEvents(sessionId, promptSeq) {
+        const collected = [];
+        let beforeSeq;
+        for (let page = 0; page < TURN_DIFF_MAX_PAGES; page += 1) {
+            const value = await this.call(() => this.ctx.remote.session.events({
+                address: { kind: 'session', sessionId },
+                ...(beforeSeq === undefined ? {} : { beforeSeq }),
+                maxMessages: HANDOFF_EVENT_PAGE,
+            }));
+            const records = Array.isArray(value?.records) ? value.records : [];
+            const events = records.map((record) => record?.event).filter(Boolean);
+            // An empty page, the log's own end, or passing the turn's first message
+            // all mean the read saw everything there is between the tail and the
+            // turn. Only running out of page budget leaves the answer unknown.
+            if (events.length === 0)
+                return { events: collected, complete: true };
+            collected.unshift(...events);
+            const head = events[0]?.seq;
+            if (typeof head !== 'number' || head <= 0)
+                return { events: collected, complete: true };
+            if (promptSeq !== undefined && head <= promptSeq)
+                return { events: collected, complete: true };
+            if (value?.hasMore !== true)
+                return { events: collected, complete: true };
+            beforeSeq = head;
+        }
+        return { events: collected, complete: false };
     }
     /** Pending interaction of one Session, when the Session UI reports one. */
     pendingOf(sessionId) {
@@ -2919,7 +3004,10 @@ class Board {
             turns: [this.createTurn(options.task, options)],
         };
         this.threads = [thread, ...this.threads].slice(0, MAX_THREADS);
-        this.focusThread(thread);
+        const first = thread.turns[0];
+        if (first !== undefined)
+            this.stampStart(thread, first);
+        this.focusThread(thread, first === undefined ? undefined : { turnId: first.id });
         this.emit();
         this.save();
         // Resolves once the Session exists and the prompt is accepted; a rejected
@@ -2973,21 +3061,66 @@ class Board {
      * scrolls it into view and folds the answers of the cards around it.
      * @param thread - card the user acted on.
      */
-    moveToTop(thread) {
+    moveToTop(thread, target) {
         this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)];
-        this.focusThread(thread);
+        this.focusThread(thread, target);
     }
-    /** Point the panel at one card; a fresh nonce re-runs the fold and the scroll. */
-    focusThread(thread) {
-        this.focus = { threadId: thread.id, nonce: this.focusNonce += 1 };
+    /**
+     * Point the panel at one card; a fresh nonce re-runs the fold and the scroll.
+     * @param thread - card the user just acted on.
+     * @param target - turn or queue strip to land on inside that card.
+     */
+    focusThread(thread, target) {
+        this.focus = {
+            threadId: thread.id,
+            nonce: this.focusNonce += 1,
+            ...(target?.turnId === undefined ? {} : { turnId: target.turnId }),
+            ...(target?.queue === true ? { queue: true } : {}),
+        };
+    }
+    /**
+     * Where a card should land after the user sent one more turn.
+     *
+     * A prompt handed to an idle Session is the turn that starts next, so the
+     * panel shows that turn; one sent while the card is already working waits in
+     * the queue strip, and the panel shows the strip instead.
+     * @param thread - card the turn was added to.
+     * @param turn - the turn just recorded.
+     * @returns the focus target inside the card.
+     */
+    focusTurnOf(thread, turn) {
+        return this.startsNext(thread, turn) ? { turnId: turn.id } : { queue: true };
+    }
+    /**
+     * Whether a freshly added turn is the one this card starts next: nothing else
+     * of the card is live or waiting in front of it.
+     * @param thread - card that holds the turn.
+     * @param turn - the turn just recorded.
+     * @returns whether the Host will pick this turn up first.
+     */
+    startsNext(thread, turn) {
+        return !thread.turns.some(candidate => candidate !== turn
+            && (turnLive(candidate) || candidate.status === 'queued'));
+    }
+    /**
+     * Stamp the clock of a turn that starts next, so the card shows it running
+     * from the moment it is recorded instead of flashing a queue row before the
+     * prompt call returns.
+     * @param thread - card that holds the turn.
+     * @param turn - the turn just recorded.
+     */
+    stampStart(thread, turn) {
+        if (turn.startedAt === undefined && this.startsNext(thread, turn))
+            turn.startedAt = Date.now();
     }
     /** Record one more turn on an existing card and admit it. */
     async appendTurn(thread, options) {
         const turn = this.createTurn(options.task, options);
         thread.turns.push(turn);
         trimTurns(thread);
+        this.stampStart(thread, turn);
         thread.updatedAt = Date.now();
-        this.moveToTop(thread);
+        this.moveToTop(thread, this.focusTurnOf(thread, turn));
         this.emit();
         this.save();
         try {
@@ -3089,13 +3222,12 @@ class Board {
         // the card shows it running without a queue flash; one behind another turn
         // starts only when that turn's own `user/message` names it. The Session's
         // own status covers a turn another client is running right now.
-        const solo = !this.sessionRunning(sessionId)
-            && !thread.turns.some(candidate => candidate !== turn && turnActive(candidate));
+        const solo = this.startsNext(thread, turn) && !this.sessionRunning(sessionId);
         turn.requestId = requestId;
         turn.status = 'queued';
         turn.report = undefined;
         turn.error = undefined;
-        turn.startedAt = solo ? Date.now() : undefined;
+        turn.startedAt = solo ? (turn.startedAt ?? Date.now()) : undefined;
         turn.endedAt = undefined;
         thread.updatedAt = Date.now();
         this.emit();
@@ -3180,8 +3312,9 @@ class Board {
         const turn = this.createTurn(content.length === 0 ? '请看附件。' : content, { attachments });
         thread.turns.push(turn);
         trimTurns(thread);
+        this.stampStart(thread, turn);
         thread.updatedAt = Date.now();
-        this.moveToTop(thread);
+        this.moveToTop(thread, this.focusTurnOf(thread, turn));
         this.emit();
         this.save();
         try {
@@ -3410,8 +3543,9 @@ class Board {
             resume.resumeOf = turn.id;
             thread.turns.push(resume);
             trimTurns(thread);
+            this.stampStart(thread, resume);
             thread.updatedAt = Date.now();
-            this.moveToTop(thread);
+            this.moveToTop(thread, { turnId: resume.id });
             this.emit();
             this.save();
             void this.startTurn(thread, resume, { task: resume.task })
@@ -4300,7 +4434,35 @@ const CSS = `
 .db-view-body img.db-view-media { max-width: 100%; max-height: 100%; padding: 16px; box-sizing: border-box; }
 .db-view-body video.db-view-media { width: 100%; max-height: 100%; padding: 16px; box-sizing: border-box; }
 .db-view-code { margin: 0 !important; border: 0 !important; border-radius: 0 !important; min-height: 100%; }
-.db-view-diff { padding: 10px; }
+.db-view-hint { display: block; margin-top: 6px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-view-note strong { font-weight: 600; color: var(--dsw-alias-label-secondary); }
+/* The turn's own change: one block per recorded hunk, +/- rows aligned like the
+   native diff card, and the reader lands on the first changed line. */
+.db-diff {
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.db-diff-hunk + .db-diff-hunk { border-top: 1px solid var(--dsw-alias-border-l1); }
+.db-diff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10.5px;
+}
+.db-diff-head span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-diff-rows { padding: 2px 0; }
+.db-diff-row { display: flex; gap: 8px; padding: 0 10px; white-space: pre-wrap; word-break: break-word; }
+.db-diff-mark { flex: none; width: 9px; text-align: center; color: var(--dsw-alias-label-tertiary); user-select: none; }
+.db-diff-text { flex: 1; min-width: 0; }
+.db-diff-row.is-same .db-diff-text { color: var(--dsw-alias-label-secondary); }
+.db-diff-row.is-add { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent); }
+.db-diff-row.is-del { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); }
+.db-diff-row.is-add .db-diff-mark { color: var(--dsw-alias-state-success-primary); }
+.db-diff-row.is-del .db-diff-mark { color: var(--dsw-alias-state-error-primary); }
 
 /* Background-job badge: the header tally's dot grammar, sized for the card
    head beside the context meter. */
@@ -5902,7 +6064,6 @@ const primitives = (() => {
 const MarkdownText = primitives?.MarkdownText ?? null;
 const MarkdownDelegateProvider = primitives?.MarkdownDelegateProvider ?? null;
 const CodeBlock = primitives?.CodeBlock ?? null;
-const DiffBlock = primitives?.DiffBlock ?? null;
 const languageForPath = primitives?.languageForPath ?? null;
 /**
  * Project selected text as one Markdown blockquote, per line.
@@ -5984,9 +6145,34 @@ function markdownLabels(t) {
  * @param path - the path exactly as the answer spelled it.
  * @returns the path as written, then its workspace-relative spelling.
  */
-function filePathCandidates(path) {
-    const stripped = path.replace(/^\/+/u, '');
-    return stripped.length > 0 && stripped !== path ? [path, stripped] : [path];
+function filePathCandidates(path, cwd) {
+    const candidates = [];
+    const add = (value) => {
+        if (value.length > 0 && !candidates.includes(value))
+            candidates.push(value);
+    };
+    add(path);
+    // Markdown/answers carry escapes and trailing punctuation from prose.
+    let decoded = path;
+    try {
+        decoded = decodeURIComponent(path);
+    }
+    catch {
+        decoded = path;
+    }
+    add(decoded);
+    const trimmed = decoded.replace(/[.,;:)\]}]+$/u, '');
+    add(trimmed);
+    for (const value of [path, decoded, trimmed])
+        add(value.replace(/^\.?\/+/u, ''));
+    // An answer may repeat the workspace directory name in a path written from
+    // outside it (`deepseek-harness/src/app.ts`); the root is already the base.
+    const base = cwd?.replace(/[/\\]+$/u, '').split(/[/\\]/u).pop();
+    if (base !== undefined && base.length > 0) {
+        for (const value of [...candidates])
+            add(value.replace(new RegExp(`^(?:\\./)?${base.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/`, 'u'), ''));
+    }
+    return candidates;
 }
 /**
  * Whether two recorded paths name the same file, tolerating absolute and
@@ -7584,45 +7770,105 @@ function fileBaseName(path) {
     const parts = path.split(/[\\/]/u);
     return parts[parts.length - 1] || path;
 }
-/** Localized chrome the shell's diff renderer needs. */
-function diffLabels(t) {
-    return {
-        copy: t('mdCopy'),
-        copied: t('mdCopied'),
-        codeLabel: t('mdCode'),
-        wrapLabel: t('mdWrap'),
-        unwrapLabel: t('mdUnwrap'),
-        collapse: t('diffCollapse'),
-        collapseAria: t('diffCollapseAria'),
-        expand: (hidden) => t('diffExpand', { n: hidden }),
-        expandAria: (hidden) => t('diffExpandAria', { n: hidden }),
-    };
+/** Content lines of one diff side; a single trailing newline terminates the last line. */
+function textLines(text) {
+    if (text.length === 0)
+        return [];
+    const body = text.endsWith('\n') ? text.slice(0, -1) : text;
+    return body.split('\n');
 }
+/**
+ * Line rows of one recorded hunk.
+ *
+ * The hunks carry the applied change plus context on both sides, so a small
+ * longest-common-subsequence pass turns them into the +/- rows a reader scans;
+ * a hunk too large for the table falls back to whole-fragment replacement, which
+ * stays truthful, only coarser.
+ * @param oldText - the removed side, or null for a pure insertion.
+ * @param newText - the added side.
+ * @returns rows in display order.
+ */
+function diffRowsOf(oldText, newText) {
+    const oldLines = textLines(oldText ?? '');
+    const newLines = textLines(newText);
+    if (oldLines.length === 0)
+        return newLines.map(text => ({ kind: 'add', text }));
+    if (newLines.length === 0)
+        return oldLines.map(text => ({ kind: 'del', text }));
+    if (oldLines.length * newLines.length > 250_000) {
+        return [
+            ...oldLines.map(text => ({ kind: 'del', text })),
+            ...newLines.map(text => ({ kind: 'add', text })),
+        ];
+    }
+    const rows = oldLines.length + 1;
+    const cols = newLines.length + 1;
+    const table = Array.from({ length: rows }, () => new Uint16Array(cols));
+    for (let left = oldLines.length - 1; left >= 0; left -= 1) {
+        for (let right = newLines.length - 1; right >= 0; right -= 1) {
+            table[left][right] = oldLines[left] === newLines[right]
+                ? table[left + 1][right + 1] + 1
+                : Math.max(table[left + 1][right], table[left][right + 1]);
+        }
+    }
+    const result = [];
+    let left = 0;
+    let right = 0;
+    while (left < oldLines.length && right < newLines.length) {
+        if (oldLines[left] === newLines[right]) {
+            result.push({ kind: 'same', text: oldLines[left] });
+            left += 1;
+            right += 1;
+        }
+        else if (table[left + 1][right] >= table[left][right + 1]) {
+            result.push({ kind: 'del', text: oldLines[left] });
+            left += 1;
+        }
+        else {
+            result.push({ kind: 'add', text: newLines[right] });
+            right += 1;
+        }
+    }
+    while (left < oldLines.length) {
+        result.push({ kind: 'del', text: oldLines[left] });
+        left += 1;
+    }
+    while (right < newLines.length) {
+        result.push({ kind: 'add', text: newLines[right] });
+        right += 1;
+    }
+    return result;
+}
+const EMPTY_TURN_DIFF = { loading: true, complete: false, failed: false, hunks: [] };
 /**
  * The card's own file viewer.
  *
  * Paths in a turn's answer open here instead of the native right sidebar, so the
- * card stays the place the work is read: text renders through the shell's own
- * shiki code renderer (Monaco is not part of the shell, and a client plugin can
- * only require what the module table exposes), media renders inline, and the
- * turn's recorded file-tool hunks render through the shell's diff renderer.
+ * card stays the place the work is read. The change this turn recorded is what a
+ * reader usually wants, so the viewer opens on it (positioned at the first
+ * changed line) whenever the turn touched the file, and on the content
+ * otherwise. Text renders through the shell's own shiki code renderer; Monaco is
+ * not part of the shell and cannot be required from a client plugin, so the
+ * change view is rendered here instead. Media renders inline.
  * @param props.sessionId - Session whose workspace resolves relative paths.
  * @param props.path - the file to show.
  * @param props.line - line the source Markdown linked to, when it named one.
  * @param props.agentTurn - Host turn whose recorded diffs are offered, when known.
+ * @param props.promptSeq - log position of that turn's first message, when known.
  * @param props.board - panel owner carrying the file reads and diff lookup.
  * @param props.t - locale lookup.
  * @param props.onClose - dismisses the dialog.
  */
 function FilePreview(props) {
-    const { sessionId, path, line, agentTurn, board, t, onClose } = props;
+    const { sessionId, path, line, agentTurn, promptSeq, board, t, onClose } = props;
     const kind = filePreviewKind(path);
     const [meta, setMeta] = useState({ loading: true });
     const [page, setPage] = useState({
         lines: [], eof: false, next: 1, pages: 0, loading: kind === 'text',
     });
     const [tab, setTab] = useState('content');
-    const [diffs, setDiffs] = useState(null);
+    const [diff, setDiff] = useState(EMPTY_TURN_DIFF);
+    const bodyRef = useRef(null);
     useEffect(() => {
         const abort = new AbortController();
         setMeta({ loading: true });
@@ -7651,7 +7897,7 @@ function FilePreview(props) {
                 return;
             const text = typeof value?.text === 'string' ? value.text : '';
             const lines = text.length > 0 ? text.split('\n') : [];
-            return setPage({
+            setPage({
                 lines,
                 eof: value?.eof !== false,
                 next: 1 + lines.length,
@@ -7665,18 +7911,52 @@ function FilePreview(props) {
         });
         return () => abort.abort();
     }, [board, sessionId, path, kind]);
-    // The diff is read only when it is asked for: most previews never switch tabs.
+    // The turn's own change is asked for on open, not on a tab click: it decides
+    // which view the reader lands on.
     useEffect(() => {
-        if (tab !== 'diff' || diffs !== null)
+        if (kind !== 'text')
             return undefined;
         let cancelled = false;
-        void board.fileDiffs(sessionId, agentTurn, path)
-            .then((hunks) => { if (!cancelled)
-            setDiffs(hunks); })
-            .catch(() => { if (!cancelled)
-            setDiffs([]); });
+        setDiff(EMPTY_TURN_DIFF);
+        void board.turnDiffs(sessionId, agentTurn, promptSeq).then(({ files, complete }) => {
+            if (cancelled)
+                return;
+            let hunks = [];
+            for (const candidate of filePathCandidates(path)) {
+                const recorded = [...files.keys()].find(name => samePath(name, candidate));
+                if (recorded !== undefined) {
+                    hunks = files.get(recorded) ?? [];
+                    break;
+                }
+            }
+            setDiff({ loading: false, complete, failed: false, hunks });
+            if (hunks.length > 0)
+                setTab('diff');
+        }).catch(() => {
+            if (!cancelled)
+                setDiff({ loading: false, complete: false, failed: true, hunks: [] });
+        });
         return () => { cancelled = true; };
-    }, [tab, diffs, board, sessionId, agentTurn, path]);
+    }, [board, sessionId, agentTurn, promptSeq, path, kind]);
+    // Land on the first changed line instead of the top of the hunk.
+    useEffect(() => {
+        if (tab !== 'diff' || diff.hunks.length === 0)
+            return undefined;
+        let frame = window.requestAnimationFrame(() => {
+            frame = 0;
+            const body = bodyRef.current;
+            const row = body?.querySelector('[data-diff-row="add"], [data-diff-row="del"]');
+            if (body === null || body === undefined || row === null || row === undefined)
+                return;
+            const top = row.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 24;
+            if (typeof body.scrollTo === 'function')
+                body.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+            else
+                body.scrollTop = Math.max(0, top);
+        });
+        return () => { if (frame !== 0)
+            window.cancelAnimationFrame(frame); };
+    }, [tab, diff]);
     useEffect(() => {
         const onKey = (event) => { if (event.key === 'Escape')
             onClose(); };
@@ -7704,6 +7984,13 @@ function FilePreview(props) {
     };
     const mediaUrl = meta.absolutePath === undefined ? undefined : localImageUrl(meta.absolutePath);
     const code = page.lines.join('\n');
+    const diffNote = diff.loading
+        ? t('filePreviewLoading')
+        : diff.failed
+            ? t('filePreviewDiffFailed')
+            : diff.complete
+                ? t('filePreviewNoDiff')
+                : t('filePreviewUnknownWindow');
     return (React.createElement("div", { className: "db-modal-mask", onMouseDown: onClose },
         React.createElement("div", { className: "db-modal db-view", role: "dialog", "aria-modal": "true", "aria-label": fileBaseName(path), onMouseDown: event => event.stopPropagation() },
             React.createElement("header", { className: "db-modal-head" },
@@ -7716,15 +8003,27 @@ function FilePreview(props) {
                     React.createElement("span", { title: path }, meta.absolutePath ?? path)),
                 React.createElement("span", { className: "db-spacer" }),
                 kind === 'text' ? (React.createElement("div", { className: "db-view-tabs", role: "tablist" },
-                    React.createElement("button", { type: "button", role: "tab", "aria-selected": tab === 'content', className: `db-view-tab${tab === 'content' ? ' is-active' : ''}`, onClick: () => setTab('content') }, t('filePreviewContent')),
-                    React.createElement("button", { type: "button", role: "tab", "aria-selected": tab === 'diff', className: `db-view-tab${tab === 'diff' ? ' is-active' : ''}`, onClick: () => setTab('diff') }, t('filePreviewDiff')))) : null,
+                    React.createElement("button", { type: "button", role: "tab", "aria-selected": tab === 'diff', className: `db-view-tab${tab === 'diff' ? ' is-active' : ''}`, onClick: () => setTab('diff') }, diff.hunks.length > 0 ? t('filePreviewDiffN', { n: diff.hunks.length }) : t('filePreviewDiff')),
+                    React.createElement("button", { type: "button", role: "tab", "aria-selected": tab === 'content', className: `db-view-tab${tab === 'content' ? ' is-active' : ''}`, onClick: () => setTab('content') }, t('filePreviewContent')))) : null,
                 React.createElement("button", { type: "button", className: "db-modal-close", "aria-label": t('filePreviewClose'), onClick: onClose }, "\u00D7")),
-            React.createElement("div", { className: "db-view-body" }, meta.error !== undefined ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewFailed', { message: meta.error }))) : kind === 'image' ? (mediaUrl === undefined
+            React.createElement("div", { className: "db-view-body", ref: bodyRef }, meta.error !== undefined ? (React.createElement("div", { className: "db-view-note" },
+                React.createElement("strong", null, t('filePreviewFailed', { message: meta.error })),
+                React.createElement("span", { className: "db-view-hint" }, t('filePreviewTried', { paths: filePathCandidates(path, board.sessionCwd(sessionId)).join(' · ') })),
+                board.sessionCwd(sessionId) === undefined
+                    ? null
+                    : React.createElement("span", { className: "db-view-hint" }, t('filePreviewWorkspace', { cwd: board.sessionCwd(sessionId) })))) : kind === 'image' ? (mediaUrl === undefined
                 ? React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))
                 : React.createElement("img", { className: "db-view-media", src: mediaUrl, alt: path })) : kind === 'video' ? (mediaUrl === undefined
                 ? React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))
-                : React.createElement("video", { className: "db-view-media", src: mediaUrl, controls: true, preload: "metadata" })) : tab === 'diff' ? (diffs === null ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))) : diffs.length === 0 ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewNoDiff'))) : DiffBlock !== null ? (React.createElement("div", { className: "db-view-diff" },
-                React.createElement(DiffBlock, { diffs: diffs, labels: diffLabels(t) }))) : (React.createElement("pre", { className: "db-code db-view-code" }, diffs.map(diff => `--- ${diff.path}\n${diff.oldText ?? ''}\n+++\n${diff.newText}`).join('\n\n')))) : page.loading ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))) : page.error !== undefined ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewFailed', { message: page.error }))) : page.lines.length === 0 ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewBinary'))) : CodeBlock !== null ? (React.createElement(CodeBlock, { code: code, lang: languageForPath?.(path), lineNumbers: true, copyLabel: t('mdCopy'), copiedLabel: t('mdCopied'), showHeader: false })) : (React.createElement("pre", { className: "db-code db-view-code" }, code))),
+                : React.createElement("video", { className: "db-view-media", src: mediaUrl, controls: true, preload: "metadata" })) : tab === 'diff' ? (diff.hunks.length === 0 ? (React.createElement("div", { className: "db-view-note" },
+                React.createElement("strong", null, diffNote),
+                React.createElement("span", { className: "db-view-hint" }, t('filePreviewDiffHint')))) : (React.createElement("div", { className: "db-diff", role: "region", "aria-label": t('filePreviewDiff') }, diff.hunks.map((hunk, hunkIndex) => (React.createElement("div", { className: "db-diff-hunk", key: `${hunk.path}-${hunkIndex}` },
+                React.createElement("div", { className: "db-diff-head" },
+                    React.createElement("span", { title: hunk.path }, hunk.path),
+                    diff.hunks.length > 1 ? React.createElement("span", null, `${hunkIndex + 1}/${diff.hunks.length}`) : null),
+                React.createElement("div", { className: "db-diff-rows" }, diffRowsOf(hunk.oldText ?? null, hunk.newText).map((row, index) => (React.createElement("div", { className: `db-diff-row is-${row.kind}`, key: index, "data-diff-row": row.kind },
+                    React.createElement("span", { className: "db-diff-mark", "aria-hidden": true }, row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ' '),
+                    React.createElement("span", { className: "db-diff-text" }, row.text))))))))))) : page.loading ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))) : page.error !== undefined ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewFailed', { message: page.error }))) : page.lines.length === 0 ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewBinary'))) : CodeBlock !== null ? (React.createElement(CodeBlock, { code: code, lang: languageForPath?.(path), lineNumbers: true, copyLabel: t('mdCopy'), copiedLabel: t('mdCopied'), showHeader: false })) : (React.createElement("pre", { className: "db-code db-view-code" }, code))),
             React.createElement("footer", { className: "db-modal-foot" },
                 React.createElement("span", null, t('filePreviewLines', { n: page.lines.length })),
                 line === undefined ? null : React.createElement("span", null,
@@ -7767,15 +8066,23 @@ function ThreadCard(props) {
     /** Sink the open question box lends the card; see `quoteFromCard`. */
     const answerQuote = useRef(null);
     const focused = focus !== null && focus.threadId === thread.id;
-    // Bring the card the user just acted on into view: a dispatch lands at the top
-    // of the feed, but the feed itself may be scrolled anywhere.
+    // Bring the thing the user just acted on into view: the new turn of the card,
+    // its queue row when the card is already working, or the whole card when the
+    // target is not on screen yet.
     useEffect(() => {
         if (!focused)
             return;
-        const node = cardRef.current;
-        if (node === null || typeof node.scrollIntoView !== 'function')
+        const card = cardRef.current;
+        if (card === null)
             return;
-        node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        const turn = focus.queue === true || focus.turnId === undefined
+            ? null
+            : card.querySelector(`[data-turn-id="${focus.turnId}"]`);
+        const target = focus.queue === true ? card.querySelector('[data-db-queue]') : turn;
+        const node = target ?? card;
+        if (typeof node.scrollIntoView !== 'function')
+            return;
+        node.scrollIntoView({ block: target === null ? 'nearest' : 'center', behavior: 'smooth' });
     }, [focused, focus]);
     // Every other card folds its answers: the new dispatch is what the panel is
     // about now, and a page of open replies buries it.
@@ -7841,6 +8148,11 @@ function ThreadCard(props) {
         if (replying)
             board.ensureProjections(thread.sessionId);
     }, [board, replying, thread.sessionId]);
+    // A finished Session's list row may not carry its projections until asked, and
+    // the head shows the context meter for every card.
+    useEffect(() => {
+        board.ensureContext(thread.sessionId);
+    }, [board, thread.sessionId]);
     // Follow the Session's own title once it exists (and again after a rename), so
     // the ledger, the search index, and the card head keep the same name.
     useEffect(() => {
@@ -7925,7 +8237,7 @@ function ThreadCard(props) {
                 ask === undefined ? null : React.createElement("span", { className: "db-card-ask", title: ask }, ask)),
             React.createElement("span", { className: "db-spacer" }),
             thread.sessionId ? React.createElement(JobBadge, { sessionId: thread.sessionId, board: board, t: t }) : null,
-            context ? React.createElement(ContextMeter, { session: session, t: t }) : null,
+            thread.sessionId ? React.createElement(ContextMeter, { session: session, t: t }) : null,
             React.createElement("span", { className: "db-status" },
                 React.createElement("span", { className: `db-dot ${statusClass(status)}` }),
                 statusLabel(status, t)),
@@ -7937,7 +8249,7 @@ function ThreadCard(props) {
                     React.createElement("path", { d: "M10 13h4" })),
                 t('fileAway'))) : null),
         React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: turns.indexOf(candidate) + 1, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t, fold: foldAnswers, onPreviewFile: path => onPreviewFile(thread, candidate, path), quoteSink: answerQuote })))),
-        queued.length > 0 ? (React.createElement("div", { className: "db-queue" },
+        queued.length > 0 ? (React.createElement("div", { className: "db-queue", "data-db-queue": true },
             React.createElement("div", { className: "db-queue-head" },
                 React.createElement("span", { className: "db-queue-title" }, t('queueTitle', { n: queued.length })),
                 React.createElement("span", { className: "db-queue-hint" }, t('queueHint'))),
@@ -8066,7 +8378,7 @@ function TurnBlock(props) {
     const resumed = turn.resumeOf === undefined
         ? 0
         : thread.turns.findIndex(candidate => candidate.id === turn.resumeOf) + 1;
-    return (React.createElement("section", { className: "db-turn", "data-status": shown },
+    return (React.createElement("section", { className: "db-turn", "data-status": shown, "data-turn-id": turn.id },
         React.createElement("div", { className: "db-turn-meta" },
             React.createElement("span", { className: "db-turn-no" }, t('turnNo', { n: index })),
             resumed > 0 ? React.createElement("span", { className: "db-turn-tag" }, t('resumeTag', { n: resumed })) : null,
@@ -9587,12 +9899,13 @@ function Panel(props) {
                             path,
                             ...(line === undefined ? {} : { line }),
                             ...(turn.agentTurn === undefined ? {} : { agentTurn: turn.agentTurn }),
+                            ...(turn.promptSeq === undefined ? {} : { promptSeq: turn.promptSeq }),
                         });
                     }, onSelectWorkspace: workspaceId => board.selectWorkspace(workspaceId), onReuse: reuseSetup, onQuote: text => setComposerQuote({ text, nonce: quoteNonce.current += 1 }) }))))),
         React.createElement("div", { className: "db-composer-wrap" },
             snapshot.toast ? (React.createElement("div", { className: "db-toast", key: snapshot.toast.id, role: "status" }, snapshot.toast.text)) : null,
             React.createElement(Composer, { t: t, board: board, workspaces: workspaces, sessions: sessions, settings: settings, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', agents: snapshot.agents ?? null, workspaceId: ui.selectedWorkspaceId, onWorkspace: workspaceId => board.selectWorkspace(workspaceId), prefill: prefill, quote: composerQuote })),
-        preview !== null ? (React.createElement(FilePreview, { key: `${preview.sessionId}:${preview.path}`, sessionId: preview.sessionId, path: preview.path, ...(preview.line === undefined ? {} : { line: preview.line }), ...(preview.agentTurn === undefined ? {} : { agentTurn: preview.agentTurn }), board: board, t: t, onClose: () => setPreview(null) })) : null,
+        preview !== null ? (React.createElement(FilePreview, { key: `${preview.sessionId}:${preview.path}`, sessionId: preview.sessionId, path: preview.path, ...(preview.line === undefined ? {} : { line: preview.line }), ...(preview.agentTurn === undefined ? {} : { agentTurn: preview.agentTurn }), ...(preview.promptSeq === undefined ? {} : { promptSeq: preview.promptSeq }), board: board, t: t, onClose: () => setPreview(null) })) : null,
         shownFolder ? (React.createElement(FolderDialog, { key: shownFolder.workspaceId, t: t, folder: shownFolder, closing: folderClosing, onClose: closeFolder, onPick: pickFiled, onRestore: restoreFiled })) : null));
 }
 /**

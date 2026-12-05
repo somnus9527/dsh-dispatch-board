@@ -55,6 +55,10 @@ const scrolledIntoView = []
 window.HTMLElement.prototype.scrollIntoView = function scrollIntoView(options) {
   scrolledIntoView.push({ element: this, options })
 }
+const scrolledTo = []
+window.HTMLElement.prototype.scrollTo = function scrollTo(options) {
+  scrolledTo.push({ element: this, options })
+}
 window.localStorage.removeItem('dsh.dispatch-board.v1')
 
 const now = Date.now()
@@ -100,6 +104,17 @@ const sessions = {
   },
   phase: 'ready',
   projectionsBySession: {},
+}
+const sessionsListeners = new Set()
+const sessionsStore = {
+  getSnapshot: () => sessions,
+  subscribe(listener) {
+    sessionsListeners.add(listener)
+    return () => { sessionsListeners.delete(listener) }
+  },
+}
+function publishSessions() {
+  for (const listener of sessionsListeners) listener()
 }
 
 // -- Session UI status: the pending approval/question source -----------------
@@ -334,6 +349,7 @@ const workspaceFileLines = new Map([
     '}',
     'export const done = true',
   ]],
+  ['/repo/web-architecture-skeleton/src/other.ts', ['export const other = 1']],
 ])
 function absoluteWorkspacePath(path) {
   return path.startsWith('/') ? path : `/repo/web-architecture-skeleton/${path}`
@@ -394,8 +410,19 @@ const ctx = {
     register(options, component) { registrations.set(options.name, { options, component }); return () => {} },
   },
   sessions: {
-    list: { getSnapshot: () => sessions, subscribe: () => () => {} },
+    list: sessionsStore,
     refresh: async () => {},
+    // A finished Session's row may lack projections until asked; the Host fills
+    // them and the list re-publishes.
+    refreshProjections: async (sessionId) => {
+      const row = sessions.byId[sessionId]
+      if (!row) return
+      row.projectionValues = {
+        ...(row.projectionValues ?? {}),
+        contextPressure: { pressureTokens: 40_000, contextWindow: 200_000 },
+      }
+      publishSessions()
+    },
     create: async (opts) => { calls.push(['create', opts]); return 's-new' },
     fork: async (opts) => { calls.push(['fork', opts]); return 's-fork' },
     using: async (sessionId, options, callback) => {
@@ -723,8 +750,10 @@ function interpolate(key, params) {
     filePreviewLoading: '正在读取文件…', filePreviewFailed: '打不开这个文件：{message}', filePreviewMore: '加载更多',
     filePreviewContent: '内容', filePreviewDiff: '本轮改动', filePreviewNoDiff: '这一轮没有记录到这个文件的改动',
     filePreviewBinary: '二进制文件，不能预览', filePreviewTooLarge: '文件太大', filePreviewLines: '{n} 行',
-    filePreviewClose: '关闭预览', diffCollapse: '收起', diffExpand: '展开 {n} 行',
-    diffCollapseAria: '收起差异', diffExpandAria: '展开差异',
+    filePreviewClose: '关闭预览',
+    filePreviewUnknownWindow: '日志窗口没覆盖到这一轮', filePreviewDiffFailed: '读取本轮改动失败',
+    filePreviewDiffHint: '可以切到「内容」看当前文件', filePreviewDiffN: '本轮改动 {n}',
+    filePreviewTried: '已尝试：{paths}', filePreviewWorkspace: '会话工作区：{cwd}',
     noTarget: '没有可续接的会话', runningCount: '{n} 个在跑', timeMinutes: '{n} 分钟前', timeHours: '{n} 小时前', timeDays: '{n} 天前',
     stepPrev: '上一题', stepNext: '下一题', stepProgress: '{index} / {total}', answerCustom: '输入你的答案',
     pendingElsewhere: '这个会话的确认在「{title}」卡片上', attachmentsLabel: '{n} 个附件',
@@ -856,7 +885,7 @@ const Panel = main.component
 
 const root = ReactDOMClient.createRoot(document.getElementById('root'))
 const useWorkspaces = (selector) => selector({ items: workspaces })
-const useSessions = (selector) => selector(sessions)
+const useSessions = (selector) => selector(React.useSyncExternalStore(sessionsStore.subscribe, sessionsStore.getSnapshot))
 // Mirrors the shell's status hook: a real subscription, so publishing a pending
 // interaction re-renders the panel exactly as it does in the app.
 const useSessionStatus = (selector) => selector(React.useSyncExternalStore(
@@ -2396,8 +2425,8 @@ await waitFor(() => freshCard.textContent.includes('本轮回声：刚派发的�
 expect(foldedCard()?.querySelector('.db-report')?.classList.contains('is-collapsed'),
   'a dispatch must fold the answers of the other cards')
 expect(scrolledIntoView.length > scrollsBefore, 'a dispatch should scroll its card into view')
-expect(scrolledIntoView.at(-1).element === freshCard,
-  'the scroll should target the card the dispatch just created')
+expect(scrolledIntoView.at(-1).element === freshCard.querySelector('[data-turn-id]'),
+  'the scroll should target the turn the dispatch just created')
 expect(!freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
   'the dispatched card keeps its own answer open')
 
@@ -2453,9 +2482,9 @@ expect(Boolean(stopAll), 'a live job should offer 全部停止')
 await click(stopAll)
 expect(jobKills.some(([, id]) => id === 'job-c'), `全部停止 should kill every live job: ${JSON.stringify(jobKills)}`)
 
-// 11. A path in a turn's answer opens the panel's own viewer: text through the
-//     shell's code renderer, the turn's recorded change on its own tab, and the
-//     dialog closes without touching the card.
+// 11. A path in a turn's answer opens the panel's own viewer, on the change the
+//     turn recorded, positioned at the first changed line; the content view is
+//     one tab away and pages as before.
 const viewAt = Date.now() - 30_000
 const viewing = await reseed({
   v: 4,
@@ -2465,7 +2494,7 @@ const viewing = await reseed({
     turns: [{
       id: 'view-1:1', task: '文件预览的卡', status: 'done',
       createdAt: viewAt, startedAt: viewAt, endedAt: viewAt,
-      report: '改好了 `/src/pay/callback.ts:2`', requestId: 'rq-view',
+      report: '改好了 `/src/pay/callback.ts:2`，另外看 `src/other.ts`', requestId: 'rq-view',
     }],
   }],
   ...LEDGER_SHELL,
@@ -2475,33 +2504,108 @@ expect(Boolean(fileButton), 'a path in an answer should be offered as a file ope
 await click(fileButton)
 const viewer = () => document.querySelector('.db-view')
 expect(Boolean(viewer()), 'clicking the path should open the file viewer')
-await waitFor(() => Boolean(viewer()?.querySelector('[data-code-block]')), 'the file content to load')
-expect(viewer().querySelector('.db-modal-titles strong').textContent === 'callback.ts', 'the viewer should name the file it renders')
-// The answer spelled the path from the workspace root; the viewer retried it
-// relative to the Session and shows what it actually opened.
+await waitFor(() => Boolean(viewer()?.querySelector('[data-diff-row="add"]')), 'the turn change to open first')
+const activeTab = () => viewer().querySelector('.db-view-tabs [role="tab"][aria-selected="true"]')
+expect((activeTab()?.textContent ?? '').includes('本轮改动'), `a file the turn changed should open on its change, saw ${activeTab()?.textContent}`)
+expect(viewer().querySelector('.db-diff-row.is-add').textContent.includes('return sign(order)'),
+  'the change view should show the added line')
+expect(viewer().querySelector('.db-diff-row.is-del').textContent.includes('return 1'),
+  'the change view should show the removed line')
+expect(scrolledTo.length > 0, 'the change view should position the viewport at its first changed line')
 expect(viewer().querySelector('.db-modal-titles span').textContent === '/repo/web-architecture-skeleton/src/pay/callback.ts',
   `the viewer should show the resolved path, saw ${viewer().querySelector('.db-modal-titles span').textContent}`)
 expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === '/src/pay/callback.ts'),
   'the viewer should first ask for the path as written')
 expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === 'src/pay/callback.ts'),
   'a path the Host does not find must be retried from the workspace root')
+// The content view is one tab away and still pages the text.
+const contentTab = () => [...viewer().querySelectorAll('.db-view-tab')].find(node => node.textContent === '内容')
+expect(Boolean(contentTab()), 'a text file should offer its content')
+await click(contentTab())
+await waitFor(() => Boolean(viewer()?.querySelector('[data-code-block]')), 'the file content to load')
 expect(viewer().querySelector('[data-code-block]').textContent.includes('export function callback'),
   'the viewer should render the file through the shell code renderer')
-expect(workspaceFilesCalls.some(([kind]) => kind === 'stat'), 'the viewer should stat the file for its absolute path')
 const moreButton = () => [...viewer().querySelectorAll('button')].find(node => node.textContent === '加载更多')
 expect(Boolean(moreButton()), 'a partial file should offer 加载更多')
 await click(moreButton())
 await waitFor(() => (viewer()?.querySelector('[data-code-block]')?.textContent ?? '').includes('export const done'),
   'the next page to load into the same view')
-const diffTab = () => [...viewer().querySelectorAll('.db-view-tab')].find(node => node.textContent === '本轮改动')
-expect(Boolean(diffTab()), 'a text file should offer the turn changes')
-await click(diffTab())
-await waitFor(() => Boolean(viewer()?.querySelector('[data-diff-block]')), 'the recorded diff to render')
-expect(viewer().querySelector('[data-diff-block]').textContent.includes('return sign(order)'),
-  'the diff should show the change the turn recorded')
 await click(viewer().querySelector('.db-modal-close'))
 expect(!document.querySelector('.db-view'), 'closing the viewer should dismiss it')
 expect(Boolean(viewing.host.querySelector('.db-card')), 'closing the viewer must leave the card alone')
+
+// A file this turn did not touch opens on its content, and the change tab says
+// the turn changed nothing instead of looking broken.
+const otherButton = () => [...viewing.host.querySelectorAll('.stub-file')].find(node => node.getAttribute('data-path') === 'src/other.ts')
+expect(Boolean(otherButton()), 'every path in the answer should be an opener')
+await click(otherButton())
+await waitFor(() => Boolean(viewer()?.querySelector('[data-code-block]')), 'the untouched file content to load')
+const otherDiffTab = () => [...viewer().querySelectorAll('.db-view-tab')].find(node => node.textContent === '本轮改动')
+expect(Boolean(otherDiffTab()), 'the change tab should still be offered')
+await click(otherDiffTab())
+await waitFor(() => (viewer()?.querySelector('.db-view-note')?.textContent ?? '').includes('没有记录到'),
+  'the change tab to explain that the turn changed nothing')
+await click(viewer().querySelector('.db-modal-close'))
+
+// 12. A card whose Session row has no projections still keeps its context slot,
+//     and asks the Host once so the percentage appears.
+const meterAt = Date.now() - 20_000
+const metering = await reseed({
+  v: 4,
+  threads: [{
+    id: 'meter-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '上下文百分比的卡',
+    mode: 'continue', createdAt: meterAt, updatedAt: meterAt, sessionId: 's3',
+    turns: [{
+      id: 'meter-1:1', task: '上下文百分比的卡', status: 'done',
+      createdAt: meterAt, startedAt: meterAt, endedAt: meterAt,
+      report: '好了', requestId: 'rq-meter',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const meterCard = () => metering.host.querySelector('.db-card')
+expect(Boolean(meterCard().querySelector('.db-ctx')), 'the context slot should exist even without a projection')
+await waitFor(() => (meterCard().querySelector('.db-ctx')?.textContent ?? '').includes('%'),
+  'the Host projection to fill the context meter')
+expect(meterCard().querySelector('.db-ctx').textContent.includes('20%'),
+  `the meter should show the asked percentage, saw ${meterCard().querySelector('.db-ctx').textContent}`)
+
+// 13. Sending a reply lands on the turn it created; a reply that has to wait
+//     lands on the queue strip instead.
+const focusAt = Date.now() - 25_000
+const focusCase = await reseed({
+  v: 4,
+  threads: [{
+    id: 'focus-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '回复定位的卡',
+    mode: 'continue', createdAt: focusAt, updatedAt: focusAt, sessionId: 's1',
+    turns: [{
+      id: 'focus-1:1', task: '回复定位的卡', status: 'done',
+      createdAt: focusAt, startedAt: focusAt, endedAt: focusAt,
+      report: '先这样', requestId: 'rq-focus',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const focusCard = () => focusCase.host.querySelector('.db-card')
+const replyIntoCard = async (text) => {
+  await click([...focusCard().querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+  await typeInto(focusCard().querySelector('.db-reply textarea'), text)
+  await click([...focusCard().querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+}
+// The Host inbox holds both replies, so the second one really waits behind the
+// first: that is the queue case the panel must land on.
+holdPrompts = 2
+await replyIntoCard('刚发的一轮')
+await waitFor(() => focusCard().querySelector('[data-turn-id]')?.textContent.includes('刚发的一轮'), 'the new turn to render')
+const lastScroll = () => scrolledIntoView.at(-1)?.element
+expect(lastScroll()?.getAttribute('data-turn-id') !== null,
+  `sending should scroll the new turn into view, saw ${lastScroll()?.className}`)
+expect(lastScroll()?.textContent.includes('刚发的一轮'), 'the scroll target should be the turn just created')
+await replyIntoCard('排队的一轮')
+await waitFor(() => focusCard().querySelector('[data-db-queue]'), 'the queued reply to join the strip')
+expect(lastScroll()?.hasAttribute('data-db-queue') === true,
+  `a queued reply should scroll its queue strip into view, saw ${lastScroll()?.className}`)
+releaseHeld()
 
 console.log(JSON.stringify({
   ok: true,
