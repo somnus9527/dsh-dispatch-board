@@ -1,0 +1,9037 @@
+/**
+ * dsh-dispatch-board — the client half.
+ *
+ * One sidebar entry and one main panel that turn a workspace list into a
+ * dispatch board: pick a workspace with `#`, send it a task, watch the session
+ * run, and read its reply back in the feed. Replies inside a card continue the
+ * same session, verbatim; a new dispatch sends exactly what the user typed, and
+ * carries a handoff brief only when the user picks the source session for it.
+ *
+ * The panel is client-only. Tasks run in their own Host Sessions, so closing
+ * the panel or the browser does not stop them; the board stores its ledger in
+ * localStorage and reconciles a running entry with `session.wait` when the
+ * page loads again.
+ *
+ * Every business call goes through the public Client remotes
+ * (`ctx.remote.session.*`) or the public Client services (`ctx.sessions`,
+ * `ctx.workspaces`, `ctx.uiWorkspace`). No Host code is involved.
+ */
+import * as React from 'react'
+import * as ReactDOM from 'react-dom'
+
+/**
+ * The module-table `require` the shell's client-module factory binds around
+ * this bundle. Platform modules, including the Markdown renderer, resolve here.
+ */
+declare const require: (specifier: string) => unknown
+
+const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
+
+/**
+ * Popups are portaled to `<body>`: the composer scrolls and clips its own box.
+ *
+ * `createPortal` lives in the `react-dom` namespace, which the shell resolves
+ * beside `react` for a client bundle; a bundle built without it keeps every
+ * picker closed rather than failing to mount.
+ */
+const runtimeCreatePortal: typeof ReactDOM.createPortal | null =
+  typeof ReactDOM.createPortal === 'function' ? ReactDOM.createPortal : null
+
+/** Viewport margin a picker popup keeps from the window edges, in px. */
+const POPUP_MARGIN = 8
+/** Distance between a picker popup and its trigger, in px. */
+const POPUP_GAP = 6
+
+/**
+ * Viewport styles that place a picker popup beside its trigger.
+ *
+ * The popup is `position: fixed` inside `<body>`, so without explicit
+ * coordinates it would land at the document's top-left instead of the
+ * control. It opens upward — a composer sits at the bottom of the panel and a
+ * downward list would run under the window edge — then flips below when the
+ * space above is the smaller side.
+ *
+ * An upward popup is anchored by its `bottom` edge rather than its `top`: the
+ * list's natural height changes while the popup is open (a search narrows the
+ * rows), and anchoring the bottom keeps that edge beside the trigger while the
+ * height grows upward. Measuring the height to compute a top would freeze the
+ * popup at the height it had when it opened, so a taller list ran off the
+ * bottom of the window until a scroll forced a re-measure. `max-height` still
+ * caps the list against the room on the chosen side, so growth cannot leave
+ * the viewport.
+ * @param trigger - the trigger button's viewport rect, or null before layout.
+ * @param popup - the measured popup width once it is in the document.
+ * @returns the anchored `left`, `top` or `bottom`, and `max-height`, or undefined while unplaced.
+ */
+function placePopup(
+  trigger: { left: number; top: number; bottom: number; width: number } | null,
+  popup: { width: number } | null,
+): { left: number; top?: number; bottom?: number; maxHeight: number } | undefined {
+  if (trigger === null) return undefined
+  const viewportWidth = window.innerWidth
+  const viewportHeight = window.innerHeight
+  const width = popup?.width ?? 0
+  const maxLeft = Math.max(POPUP_MARGIN, viewportWidth - width - POPUP_MARGIN)
+  const left = Math.min(Math.max(trigger.left, POPUP_MARGIN), maxLeft)
+  const roomAbove = trigger.top - POPUP_GAP - POPUP_MARGIN
+  const roomBelow = viewportHeight - trigger.bottom - POPUP_GAP - POPUP_MARGIN
+  const above = roomAbove >= roomBelow
+  const space = Math.max(160, above ? roomAbove : roomBelow)
+  const maxHeight = Math.min(400, space)
+  return above
+    ? { left, bottom: viewportHeight - trigger.top + POPUP_GAP, maxHeight }
+    : { left, top: trigger.bottom + POPUP_GAP, maxHeight }
+}
+
+let currentRuntime: Runtime | null = null
+
+const PANEL_ID = 'dispatch-board'
+const NS = 'dispatch.board'
+const STORE_KEY = 'dsh.dispatch-board.v1'
+/** Bumped when a stored panel choice should not survive the upgrade. */
+const STORE_VERSION = 3
+const MAX_THREADS = 160
+const WAIT_TIMEOUT_MS = 15_000
+/** Filed tasks shown per page of a workspace folder. */
+const FOLDER_PAGE_SIZE = 20
+/** Sessions revealed per scroll batch in the continuation picker. */
+const TARGET_PAGE_SIZE = 20
+/** sessionStorage marker refreshed while the board is the active main panel. */
+const ACTIVE_MARKER_KEY = 'dsh.dispatch-board.active-at'
+const ACTIVE_HEARTBEAT_MS = 4_000
+/**
+ * How recent the marker must be for a plugin reload to bring the board back.
+ * A client-plugin hot reload unregisters the `main` entry, and the layout drops
+ * its selected panel (retainMainPanels), falling back to the current Session;
+ * re-selecting the board is only right when it was on screen moments before.
+ */
+const ACTIVE_RESTORE_WINDOW_MS = 10_000
+/**
+ * Serialized ledger size at which attachment previews are dropped.
+ *
+ * Thumbnails are a convenience, not dispatch data: localStorage holds about
+ * 5 MB for the whole origin, so the ledger keeps its text and gives up the
+ * previews of older cards instead of failing the write altogether.
+ */
+const LEDGER_THUMB_BUDGET_BYTES = 3_200_000
+
+type Mode = 'new' | 'continue' | 'fork'
+type Status = 'queued' | 'running' | 'needs-input' | 'done' | 'failed' | 'stopped'
+
+/**
+ * One card-to-composer request, carrying what the composer has to take over.
+ *
+ * `continue` targets the Session it names. `reuse` starts a new dispatch from
+ * that Session instead: its recorded model, permission, and Agent preset move
+ * into the composer, and the Session becomes the handoff source, so the card's
+ * setup is rebuilt without pretending the card's own turn is a template.
+ */
+interface ComposerPrefill {
+  kind: 'continue' | 'reuse'
+  workspaceId: string
+  sessionId: string
+  /** Agent preset the card's dispatch named; absent when it named none. */
+  agentPreset?: string
+  /** Fresh value per request: the same card may be picked twice in a row. */
+  nonce: number
+}
+
+interface Settings {
+  defaultMode: Mode
+  suggestNewAbove: number
+  maxHandoffChars: number
+}
+
+interface Thread {
+  id: string
+  workspaceId: string
+  workspaceTitle: string
+  title: string
+  task: string
+  mode: Mode
+  status: Status
+  sessionId?: string
+  sessionTitle?: string
+  afterSeq?: number
+  createdAt: number
+  updatedAt: number
+  startedAt?: number
+  endedAt?: number
+  /** Last assistant text of the turn, shown as the card's reply. */
+  report?: string
+  error?: string
+  cancelRequested?: boolean
+  lastCursor?: number
+  /** Key of the pending approval/question this thread is blocked on. */
+  pendingKey?: string
+  /** Ledger-safe summary of what travelled with this dispatch. */
+  attachments?: AttachmentSummary[]
+  /** Set once the user files a finished card away into its workspace folder. */
+  filed?: boolean
+  filedAt?: number
+  /** Agent preset the dispatch asked the Host to compose a new Session with. */
+  agentPreset?: string
+}
+
+/** Panel state that outlives a reload but is not a dispatch setting. */
+interface BoardUi {
+  /** Whether the workspace cards above the feed are collapsed. */
+  workspaceCollapsed: boolean
+  /** Whether the filed folder strip is collapsed. */
+  filedCollapsed: boolean
+  /** Whether the overview card sits open at the bottom-right. */
+  overviewOpen: boolean
+  /** Workspace the composer targets; chosen by a workspace card or `#`. */
+  selectedWorkspaceId: string | null
+}
+
+/** Status buckets offered by the task filter. */
+type StatusFilter = 'all' | 'running' | 'needs-input' | 'done' | 'failed' | 'stopped'
+
+/** Filed cards of one workspace, shown as a folder above the feed. */
+interface FolderGroup {
+  workspaceId: string
+  title: string
+  path: string
+  lastAt: number
+  threads: Thread[]
+}
+
+/** What one dispatch carried, kept small enough for the ledger. */
+interface AttachmentSummary {
+  kind: 'image' | 'file'
+  name: string
+  bytes: number
+  /** Downscaled JPEG of an image attachment, shown on hover. */
+  thumb?: string
+}
+
+/** One attachment staged in a composer, ready to travel with the next prompt. */
+interface OutgoingAttachment {
+  id: string
+  kind: 'image' | 'file'
+  name: string
+  bytes: number
+  /** Image media type; only images the prompt accepts inline become image parts. */
+  mediaType?: string
+  /** Canonical base64 of the image bytes, without the data URL prefix. */
+  data?: string
+  /** Raw bytes of a file, uploaded once the Session is known. */
+  blob?: Blob
+  /** Downscaled JPEG data URL kept with the dispatch so the card can preview it. */
+  thumb?: string
+}
+
+
+interface Snapshot {
+  threads: Thread[]
+  unread: number
+  error: string | null
+  ready: boolean
+  /** Session the user opened from the board; the Session view offers a way back. */
+  returnSessionId?: string
+  /** Transient notice shown above the composer. */
+  toast: { id: number; text: string } | null
+  /** Host model catalog for the dispatch pickers; absent until it loads. */
+  models?: ModelChoice[]
+  /** Deployment default model, shown before a target Session records its own. */
+  modelDefault?: ModelSelectionValue
+  /** Permission presets this deployment offers; absent when the domain is not composed. */
+  permissions?: PermissionChoice[]
+  /** Preset a new Session starts with; the picker names it instead of a placeholder. */
+  permissionDefault?: string
+  /** Agent presets this deployment offers; absent while loading or when the domain is missing. */
+  agents?: AgentChoice[]
+}
+
+/** One model-related value as the catalog and Session projections carry it. */
+interface ModelSelectionValue {
+  provider: string
+  model: string
+  /** Adapter-owned effort, absent when the provider default applies. */
+  reasoningEffort?: string
+}
+
+/** One selectable model route, flattened from the provider catalog. */
+interface ModelChoice {
+  /** `provider/model`, the value the picker stores. */
+  value: string
+  name: string
+  provider: string
+  /** Provider id, matched against {@link reasonings} (display names are not unique). */
+  providerId: string
+  /** The route's own search key: `group/models/`, as typed into a model search. */
+  path: string
+  /** Reasoning efforts the model accepts; absent when it does not reason. */
+  efforts?: { id: string; name: string; description?: string }[]
+  /** Effort the provider applies when none is chosen. */
+  defaultEffort?: string
+}
+
+/** One selectable permission preset. */
+interface PermissionChoice {
+  value: string
+  name: string
+  description?: string
+}
+
+/**
+ * One selectable Agent preset for a new Session.
+ *
+ * A preset fixes the composition a Session starts with, so it is only offered
+ * before that Session's first turn; continuing or forking keeps what the
+ * Session already runs.
+ */
+interface AgentChoice {
+  id: string
+  name: string
+  description?: string
+  /** The preset the Host applies when none is named; marked in the list. */
+  isDefault?: boolean
+}
+
+/**
+ * Model and permission chosen for one dispatch or reply.
+ *
+ * Empty strings mean "leave the Session as it is": a new Session then takes the
+ * deployment default, and a continuation keeps its own value.
+ */
+interface DispatchControls {
+  model: string
+  /** Reasoning effort id for the chosen model; empty keeps the provider default. */
+  effort: string
+  permission: string
+}
+
+interface WorkspaceRow {
+  workspaceId: string
+  title: string
+  path: string
+  sessionIds: string[]
+}
+
+interface SessionRow {
+  id: string
+  displayTitle: string
+  title?: string
+  running: boolean
+  blank: boolean
+  updatedAt: number
+  projectionValues?: {
+    contextPressure?: {
+      pressureTokens?: number
+      projectedTokens?: number
+      contextWindow?: number
+    }
+    sessionListMetadata?: { blank?: boolean; lastPromptAt?: number | null }
+    /** Durable model fold: the next selection and the last one a request used. */
+    modelSelection?: {
+      next?: ModelSelectionValue | null
+      lastUsed?: ModelSelectionValue | null
+    }
+    /** Durable permission fold: the preset this Session currently runs. */
+    permissions?: { currentValue?: string }
+    /** Preset this Session runs, or null when the deployment composes none. */
+    agentPreset?: string | null
+  }
+}
+
+/** One row of the unified `#` picker: a Session (with its workspace) or a Workspace. */
+type MentionItem =
+  | {
+    kind: 'session'
+    id: string
+    title: string
+    workspaceId: string
+    workspaceTitle: string
+    lastActiveAt: number
+    percent: number | null
+    running: boolean
+  }
+  | {
+    kind: 'workspace'
+    workspaceId: string
+    title: string
+    path: string
+    sessionCount: number
+    runningCount: number
+    lastActiveAt: number
+  }
+
+/** One `@` file or directory candidate, scoped to the selected workspace. */
+interface FileItem {
+  kind: 'file'
+  path: string
+  fileKind: 'file' | 'directory'
+}
+
+/** One Host command in the `/` menu. */
+interface CommandItem {
+  kind: 'command'
+  name: string
+  description?: string
+  hint?: string
+  attachments: boolean
+}
+
+/** One skill in the `/` menu. */
+interface SkillItem {
+  kind: 'skill'
+  name: string
+  description?: string
+  modelInvocable: boolean
+}
+
+/** Everything the composer's dropdown can show, keyed by trigger. */
+type TriggerItem = MentionItem | FileItem | CommandItem | SkillItem
+type TriggerKind = '#' | '@' | '/'
+
+/** The token under the caret that opened the dropdown. */
+interface TriggerState {
+  kind: TriggerKind
+  start: number
+  caret: number
+  query: string
+  /** An open `@"…` path: spaces stay part of the query. */
+  quoted?: boolean
+}
+
+interface SessionList {
+  ids: string[]
+  byId: Record<string, SessionRow>
+}
+
+interface Runtime {
+  ctx: any
+  board: Board
+}
+
+interface Locale {
+  (key: string, params?: Record<string, string | number>): string
+}
+
+/** Default character budget for one handoff brief. */
+const DEFAULT_MAX_HANDOFF_CHARS = 3000
+/** Messages requested per history page when a brief is built from a Session. */
+const HANDOFF_EVENT_PAGE = 120
+/** History pages one brief may read before it stops and says the tail is partial. */
+const HANDOFF_MAX_PAGES = 6
+/** User asks carried into a brief, and how long each may be. */
+const HANDOFF_ASK_COUNT = 4
+const HANDOFF_ASK_CHARS = 180
+/** Files listed in a brief, and how long each entry may be. */
+const HANDOFF_FILE_COUNT = 20
+const HANDOFF_FILE_CHARS = 120
+
+const DEFAULT_SETTINGS: Settings = {
+  defaultMode: 'new',
+  suggestNewAbove: 75,
+  maxHandoffChars: DEFAULT_MAX_HANDOFF_CHARS,
+}
+
+// ---------------------------------------------------------------------------
+// Locale dictionaries
+// ---------------------------------------------------------------------------
+
+type Dict = Record<string, string>
+
+const ZH: Dict = {
+  panel: '调度台',
+  subtitle: '{workspaces} 个工作区 · {running} 个任务在跑',
+  emptyTitle: '还没有派发记录',
+  emptyFiledTitle: '任务都收纳好了',
+  emptyFiledBody: '已收纳的任务在上面的工作区文件夹里；派发新任务会出现在这里。',
+  emptyBody: '点上方工作区卡片或输入 # 选中工作区/会话，再写任务；完成后点卡片右上角「收纳」归进工作区文件夹。',
+  emptyWorkspaces: '还没有工作区。先在左侧「工作区」里登记一个目录。',
+  composerPlaceholder: '输入 # 选工作区（新开）或会话（续接），再写任务；⌘/Ctrl + Enter 发送',
+  noWorkspace: '先选一个工作区',
+  modeNew: '新开',
+  modeContinue: '续接',
+  modeFork: '分叉',
+  handoffNone: '新会话，不带交接',
+  suggestNew: '该会话上下文已 {percent}%，建议新开',
+  autoSession: '自动（最近会话）',
+  send: '派发',
+  replyPlaceholder: '回复这条任务，继续同一个会话…',
+  reply: '发送',
+  report: '回复',
+  openSession: '打开会话',
+  retry: '重试',
+  reuseSetup: '据此新开',
+  reuseSetupHint: '把这张卡片的配置带进下面的对话框，并把它的会话设为交接来源',
+  forkFrom: '分叉',
+  forkConfirmAsk: '从「{title}」分叉出新会话？',
+  forkConfirmContext: '该会话上下文已 {percent}%',
+  forkConfirmAdvice: '建议交接并新开（分叉会继承整段历史）',
+  forkConfirmFork: '确认分叉',
+  forkConfirmNew: '交接并新开',
+  confirmCancel: '取消',
+  continueFrom: '继续',
+  running: '运行中',
+  queued: '排队中',
+  needsInput: '需要你确认',
+  done: '已完成',
+  failed: '失败',
+  stopped: '已停止',
+  queuedHint: '正在创建会话…',
+  runningHint: '已派发，等待结果',
+  needsInputHint: '会话在等你处理，点「打开会话」',
+  noOutput: '（本轮完成，没有文本输出）',
+  settings: '设置',
+  settingsHint: '设置只保存在本机浏览器',
+  settingsDefaultMode: '新任务默认',
+  settingsThreshold: '建议新开阈值（%）',
+  settingsMaxHandoff: '交接最大字符数',
+  settingsReset: '恢复默认',
+  close: '关闭',
+  mentionEmpty: '没有匹配的工作区或会话',
+  mentionHint: '↑↓ 选择 · Enter 确认 · Esc 取消',
+  timeJustNow: '刚刚',
+  timeMinutes: '{n} 分钟前',
+  timeHours: '{n} 小时前',
+  timeDays: '{n} 天前',
+  ctxLabel: '上下文',
+  workspaceSessions: '{n} 个会话',
+  runningCount: '{n} 个在跑',
+  noSessionForReply: '这条记录还没有会话，先重新派发。',
+  newSessionFailed: '创建会话失败：{message}',
+  dispatchFailed: '派发失败：{message}',
+  waitFailed: '等待结果失败：{message}',
+  forkFailed: '分叉失败：{message}',
+  noSession: '没有可用的会话',
+  stoppedByUser: '已停止等待；会话本身可能仍在运行，可在「打开会话」里确认',
+  reportEmpty: '（本轮结束，没有文本输出）',
+  mdCopy: '复制',
+  mdCopied: '复制成功',
+  mdCode: '代码块',
+  mdWrap: '自动换行',
+  mdUnwrap: '取消自动换行',
+  mdFootnotes: '脚注',
+  dispatchQueued: '排队中',
+  dispatchRunning: '运行中',
+  expand: '展开',
+  collapse: '收起',
+  removeThread: '删除记录',
+  replySent: '已继续该会话',
+  refreshTitle: '刷新会话列表',
+  loadFailed: '读取数据失败：{message}',
+  mentionSessions: '会话',
+  mentionWorkspaces: '工作区',
+  mentionFiles: '文件',
+  mentionCommands: '命令',
+  mentionSkills: '技能',
+  mentionNoFiles: '没有匹配的文件',
+  mentionNoCommands: '没有匹配的命令或技能',
+  mentionNoWorkspace: '先选工作区',
+  mentionLoading: '加载中…',
+  mentionUp: '上一级',
+  mentionSkillUserOnly: '仅用户',
+  commandModelHint: '选择模型',
+  commandFileHint: '添加附件',
+  commandAttachmentsUnsupported: '该命令不接受附件',
+  commandNeedsWorkspace: '先选工作区',
+  commandUnavailable: '当前部署没有可用的命令服务',
+  commandFailed: '命令执行失败：{message}',
+  commandDone: '命令已执行',
+  modelUnavailable: '当前部署没有可用的模型目录',
+  workspacesZone: '工作区',
+  workspacePickHint: '点一张卡片选中，作为派发目标',
+  filedZone: '已收纳',
+  filedHint: '完成的任务点「收纳」后归到这里',
+  folderCount: '{n} 个任务',
+  folderSummary: '{n} 个任务 · 命中 {matched} 个',
+  folderSearch: '按当时的提示词搜索…',
+  searchClear: '清空搜索',
+  folderSearchEmpty: '没有匹配的已收纳任务',
+  pagePrev: '上一页',
+  pageNext: '下一页',
+  pageOf: '第 {page} / {total} 页',
+  fileAway: '收纳',
+  fileAwayHint: '收进「{title}」的文件夹',
+  fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
+  stopTurn: '停止本轮',
+  stopTurnHint: '中断当前回合；会话保留，之后可以继续',
+  openSessionFromTag: '打开这条会话（会话里可返回调度台）',
+  backToBoard: '返回调度台',
+  returnFailed: '回到调度台失败：{message}',
+  returnUnavailable: '这个界面没有可用的布局服务，无法切回调度台',
+  clearWorkspace: '移除工作区',
+  clearSession: '移除会话（保留工作区，切到新开）',
+  tasksZone: '任务',
+  handoffChip: '交接 ·「{title}」',
+  handoffPick: '选择交接',
+  handoffClear: '移除交接',
+  handoffSources: '可交接的会话',
+  handoffSearch: '搜索会话标题…',
+  handoffCount: '共 {n} 个可交接会话',
+  handoffMatched: '命中 {n} / {total} 个',
+  handoffSearchEmpty: '没有匹配的会话',
+  handoffEmpty: '还没有可交接的会话',
+  handoffEmptySession: '这个会话里还没有可交接的内容',
+  handoffMenuHint: '选一个会话，把它的进展带进这个新会话',
+  handoffMeta: '{workspace} · {time}',
+  handoffGenerating: '正在整理交接…',
+  handoffGeneratingHint: '读取「{title}」的记录',
+  handoffFailed: '交接生成失败',
+  handoffFailedHint: '{message}',
+  handoffRetry: '重试',
+  handoffPreview: '预览',
+  handoffPreviewTitle: '交接预览 ·「{title}」',
+  handoffPreviewHint: '这段内容会放在新会话最前面，后面接你写的任务；可以直接改。',
+  handoffPreviewReset: '按源会话重新生成',
+  handoffNeedReady: '交接还没准备好，不能发送',
+  targetAuto: '自动 · {title}',
+  targetAutoEmpty: '自动（该工作区还没有可续接的会话）',
+  targetPick: '选择要续接的会话',
+  targetSearch: '搜索会话标题…',
+  targetSearchEmpty: '没有匹配的会话',
+  targetCount: '共 {n} 个可续接会话',
+  targetHidden: '另有 {n} 个空会话已隐藏',
+  targetMatched: '命中 {n} / {total} 个',
+  targetMore: '加载更多（还有 {n} 个）',
+  targetSearchClear: '清空搜索',
+  targetHintContinue: '将在「{title}」（{time}）里继续',
+  targetHintFork: '将从「{title}」分叉出新会话',
+  sessionTag: '续接于「{title}」',
+  needsApproval: '需要授权',
+  approvalTitle: '工具「{tool}」请求授权',
+  allowOnce: '允许一次',
+  reject: '拒绝',
+  needsAnswer: '需要你回答',
+  answerSubmit: '提交回答',
+  answerOpen: '在会话里作答',
+  pendingWaiting: '会话停在你的输入上，任务不会自己继续',
+  pendingCountdown: '剩余 {time}',
+  headerPending: '{n} 个待确认',
+  railPending: '{n} 待确认',
+  noTarget: '没有可续接的会话',
+  attachAdd: '附加',
+  attachRemove: '移除附件',
+  attachHint: '可粘贴截图、拖入文件',
+  attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}，请压缩后再试',
+  attachFailed: '读取附件失败：{message}',
+  stepPrev: '上一题',
+  stepNext: '下一题',
+  stepProgress: '{index} / {total}',
+  answerCustom: '输入你的答案',
+  pendingElsewhere: '这个会话的确认在「{title}」卡片上',
+  attachmentsLabel: '{n} 个附件',
+  taskSearch: '搜索任务…',
+  taskFilter: '状态筛选',
+  statusAll: '全部状态',
+  workspaceSearch: '搜索工作区…',
+  filedSearch: '搜索已收纳…',
+  searchEmptyTasks: '没有匹配的任务',
+  searchEmptyWorkspaces: '没有匹配的工作区',
+  searchEmptyFiled: '没有匹配的已收纳',
+  restore: '恢复',
+  restoreHint: '把这张卡片放回任务面板',
+  restored: '已恢复到任务面板',
+  overview: '概览',
+  overviewRunning: '运行中',
+  overviewWaiting: '等待',
+  overviewDone: '已完成',
+  overviewCollapse: '收起概览',
+  overviewExpand: '展开概览',
+  modelPick: '模型',
+  modelDefault: '默认模型',
+  modelHint: '这条派单用哪个模型；显示的是会话当前模型，选了才改',
+  modelSearch: '搜索模型…',
+  modelSearchEmpty: '没有匹配的模型',
+  modelHasEffort: '可调推理',
+  effortPick: '推理强度',
+  effortProviderDefault: '默认',
+  effortProviderDefaultHint: '不指定，用模型自己的默认强度',
+  effortNeedsModel: '先选一个模型，再调推理强度',
+  effortUnavailable: '这个模型没有可调的推理等级',
+  agentPick: 'Agent 模式',
+  agentDefault: '默认',
+  agentDefaultMeta: '部署默认',
+  agentDefaultHint: '新会话使用部署默认的 Agent 模式',
+  agentFollowSession: '沿用会话',
+  agentFollowHint: '续接/分叉沿用会话已有的 Agent 模式',
+  agentEmpty: '没有可用的 Agent 预设',
+  pickerEsc: 'Esc 关闭',
+  permissionPick: '权限等级',
+  permissionUnavailable: '当前部署没有可用的权限命令，无法切换权限',
+  permissionUnknown: '未知权限预设「{name}」',
+  permissionFailed: '权限切换失败',
+  previewMissing: '这张卡片创建时还没有缩略图',
+  previewMissingHint: '重新派发一次即可预览截图',
+}
+
+const EN: Dict = {
+  panel: 'Dispatch board',
+  subtitle: '{workspaces} workspaces · {running} tasks running',
+  emptyTitle: 'No dispatches yet',
+  emptyFiledTitle: 'Everything is filed away',
+  emptyFiledBody: 'Filed tasks live in the workspace folders above. A new dispatch shows up here.',
+  emptyBody: 'Click a workspace card or type # to pick a workspace or session, then write the task. File a finished card away and it moves into that workspace folder.',
+  emptyWorkspaces: 'No workspaces yet. Register a directory under Workspaces in the sidebar first.',
+  composerPlaceholder: 'Type # to pick a workspace (new session) or a session (continue it), then write the task. ⌘/Ctrl + Enter sends',
+  noWorkspace: 'Pick a workspace first',
+  modeNew: 'New',
+  modeContinue: 'Continue',
+  modeFork: 'Fork',
+  handoffNone: 'New session without handoff',
+  suggestNew: 'This session is at {percent}% context; a new session is safer',
+  autoSession: 'Auto (most recent)',
+  send: 'Dispatch',
+  replyPlaceholder: 'Reply to continue the same session…',
+  reply: 'Send',
+  report: 'Reply',
+  openSession: 'Open session',
+  retry: 'Retry',
+  reuseSetup: 'New from this',
+  reuseSetupHint: 'Load this card\'s setup into the composer and use its session as the handoff source',
+  forkFrom: 'Fork',
+  forkConfirmAsk: 'Fork a new session from "{title}"?',
+  forkConfirmContext: 'This session is at {percent}% context',
+  forkConfirmAdvice: 'Hand off and start new is safer; a fork inherits the whole history',
+  forkConfirmFork: 'Confirm fork',
+  forkConfirmNew: 'Hand off & start new',
+  confirmCancel: 'Cancel',
+  continueFrom: 'Continue',
+  running: 'Running',
+  queued: 'Queued',
+  needsInput: 'Needs your input',
+  done: 'Done',
+  failed: 'Failed',
+  stopped: 'Stopped',
+  queuedHint: 'Creating the session…',
+  runningHint: 'Dispatched, waiting for the result',
+  needsInputHint: 'The session is waiting for you; open it to answer',
+  noOutput: '(this turn finished with no text output)',
+  settings: 'Settings',
+  settingsHint: 'Settings are stored in this browser only',
+  settingsDefaultMode: 'Default for new tasks',
+  settingsThreshold: 'Suggest a new session at (%)',
+  settingsMaxHandoff: 'Max handoff characters',
+  settingsReset: 'Reset',
+  close: 'Close',
+  mentionEmpty: 'No matching workspace or session',
+  mentionHint: '↑↓ to move · Enter to pick · Esc to close',
+  timeJustNow: 'just now',
+  timeMinutes: '{n} min ago',
+  timeHours: '{n} h ago',
+  timeDays: '{n} d ago',
+  ctxLabel: 'Context',
+  workspaceSessions: '{n} sessions',
+  runningCount: '{n} running',
+  noSessionForReply: 'This record has no session yet; dispatch it again.',
+  newSessionFailed: 'Could not create a session: {message}',
+  dispatchFailed: 'Dispatch failed: {message}',
+  waitFailed: 'Waiting failed: {message}',
+  forkFailed: 'Fork failed: {message}',
+  noSession: 'No usable session',
+  stoppedByUser: 'Stopped waiting; the session itself may still be running',
+  reportEmpty: '(this turn finished with no text output)',
+  mdCopy: 'Copy',
+  mdCopied: 'Copied',
+  mdCode: 'Code block',
+  mdWrap: 'Wrap lines',
+  mdUnwrap: 'Do not wrap lines',
+  mdFootnotes: 'Footnotes',
+  dispatchQueued: 'Queued',
+  dispatchRunning: 'Running',
+  expand: 'Expand',
+  collapse: 'Collapse',
+  removeThread: 'Delete record',
+  replySent: 'Continued the session',
+  refreshTitle: 'Refresh session list',
+  loadFailed: 'Failed to read data: {message}',
+  mentionSessions: 'Sessions',
+  mentionWorkspaces: 'Workspaces',
+  mentionFiles: 'Files',
+  mentionCommands: 'Commands',
+  mentionSkills: 'Skills',
+  mentionNoFiles: 'No matching files',
+  mentionNoCommands: 'No matching commands or skills',
+  mentionNoWorkspace: 'Pick a workspace first',
+  mentionLoading: 'Loading…',
+  mentionUp: 'Up one level',
+  mentionSkillUserOnly: 'user only',
+  commandModelHint: 'Pick a model',
+  commandFileHint: 'Add attachments',
+  commandAttachmentsUnsupported: 'This command does not accept attachments',
+  commandNeedsWorkspace: 'Pick a workspace first',
+  commandUnavailable: 'The command service is unavailable',
+  commandFailed: 'Command failed: {message}',
+  commandDone: 'Command executed',
+  modelUnavailable: 'No model catalog is available',
+  workspacesZone: 'Workspaces',
+  workspacePickHint: 'Click a card to target it',
+  filedZone: 'Filed away',
+  filedHint: 'Finished tasks you filed with 收纳 land here',
+  folderCount: '{n} tasks',
+  folderSummary: '{n} tasks · {matched} matched',
+  folderSearch: 'Search the original prompt…',
+  searchClear: 'Clear search',
+  folderSearchEmpty: 'No filed task matches',
+  pagePrev: 'Previous',
+  pageNext: 'Next',
+  pageOf: 'Page {page} / {total}',
+  fileAway: 'File away',
+  fileAwayHint: 'File into the "{title}" folder',
+  fileBlocked: 'The task has not finished: wait for it, or stop this turn before filing',
+  stopTurn: 'Stop turn',
+  stopTurnHint: 'Interrupt the current turn; the session is kept and can continue',
+  openSessionFromTag: 'Open this session (it can return to the board)',
+  backToBoard: 'Back to dispatch board',
+  returnFailed: 'Could not return to the dispatch board: {message}',
+  returnUnavailable: 'This shell has no layout service, so the board cannot be shown again',
+  clearWorkspace: 'Clear the workspace',
+  clearSession: 'Clear the session (keep the workspace, switch to New)',
+  tasksZone: 'Tasks',
+  handoffChip: 'Handoff · "{title}"',
+  handoffPick: 'Pick a handoff',
+  handoffClear: 'Clear the handoff',
+  handoffSources: 'Sessions to hand off',
+  handoffSearch: 'Search session titles…',
+  handoffCount: '{n} sessions to hand off',
+  handoffMatched: '{n} / {total} matched',
+  handoffSearchEmpty: 'No matching session',
+  handoffEmpty: 'No session to hand off yet',
+  handoffEmptySession: 'This session has nothing to carry over yet',
+  handoffMenuHint: 'Pick a session to bring its progress into this new session',
+  handoffMeta: '{workspace} · {time}',
+  handoffGenerating: 'Building the handoff…',
+  handoffGeneratingHint: 'Reading "{title}"',
+  handoffFailed: 'Handoff failed',
+  handoffFailedHint: '{message}',
+  handoffRetry: 'Retry',
+  handoffPreview: 'Preview',
+  handoffPreviewTitle: 'Handoff preview · "{title}"',
+  handoffPreviewHint: 'This text goes in front of the new session\'s first message; the task you write follows it. Edit it freely.',
+  handoffPreviewReset: 'Rebuild from the source session',
+  handoffNeedReady: 'The handoff is not ready yet, so this cannot be sent',
+  targetAuto: 'Auto · {title}',
+  targetAutoEmpty: 'Auto (no continuation in this workspace yet)',
+  targetPick: 'Pick the session to continue',
+  targetSearch: 'Search session titles…',
+  targetSearchEmpty: 'No matching session',
+  targetCount: '{n} sessions to continue',
+  targetHidden: '{n} empty sessions hidden',
+  targetMatched: '{n} / {total} matched',
+  targetMore: 'Load more ({n} left)',
+  targetSearchClear: 'Clear search',
+  targetHintContinue: 'Continues "{title}" ({time})',
+  targetHintFork: 'Forks a new session from "{title}"',
+  sessionTag: 'Continues "{title}"',
+  needsApproval: 'Needs approval',
+  approvalTitle: 'Tool "{tool}" asks for approval',
+  allowOnce: 'Allow once',
+  reject: 'Reject',
+  needsAnswer: 'Needs your answer',
+  answerSubmit: 'Submit answer',
+  answerOpen: 'Answer in session',
+  pendingWaiting: 'The session is blocked on your input; the task will not continue by itself',
+  pendingCountdown: '{time} left',
+  headerPending: '{n} awaiting you',
+  railPending: '{n} awaiting',
+  noTarget: 'No session to continue',
+  attachAdd: 'Attach',
+  attachRemove: 'Remove attachment',
+  attachHint: 'Paste a screenshot or drop files',
+  attachTooLarge: '"{name}" is {size}, over the {limit} per-image limit; compress it first',
+  attachFailed: 'Could not read the attachment: {message}',
+  stepPrev: 'Previous',
+  stepNext: 'Next',
+  stepProgress: '{index} / {total}',
+  answerCustom: 'Type your answer',
+  pendingElsewhere: 'This session is answered on the "{title}" card',
+  attachmentsLabel: '{n} attachments',
+  taskSearch: 'Search tasks…',
+  taskFilter: 'Filter by status',
+  statusAll: 'All statuses',
+  workspaceSearch: 'Search workspaces…',
+  filedSearch: 'Search filed tasks…',
+  searchEmptyTasks: 'No task matches',
+  searchEmptyWorkspaces: 'No workspace matches',
+  searchEmptyFiled: 'No filed task matches',
+  restore: 'Restore',
+  restoreHint: 'Put this card back into the task feed',
+  restored: 'Restored to the task feed',
+  overview: 'Overview',
+  overviewRunning: 'Running',
+  overviewWaiting: 'Waiting',
+  overviewDone: 'Done',
+  overviewCollapse: 'Collapse overview',
+  overviewExpand: 'Expand overview',
+  modelPick: 'Model',
+  modelDefault: 'Default model',
+  modelHint: 'Model this dispatch runs on; shows the session’s current model, and only a pick changes it',
+  modelSearch: 'Search models…',
+  modelSearchEmpty: 'No matching model',
+  modelHasEffort: 'adjustable',
+  effortPick: 'Reasoning effort',
+  effortProviderDefault: 'Default',
+  effortProviderDefaultHint: "Leave it to the model's own default",
+  effortNeedsModel: 'Pick a model before choosing reasoning effort',
+  effortUnavailable: 'This model has no adjustable reasoning effort',
+  agentPick: 'Agent mode',
+  agentDefault: 'Default',
+  agentDefaultMeta: 'Deployment default',
+  agentDefaultHint: 'New sessions use the deployment default Agent mode',
+  agentFollowSession: 'From session',
+  agentFollowHint: 'Continue/fork keeps the session’s existing Agent mode',
+  agentEmpty: 'No Agent presets are available',
+  pickerEsc: 'Esc to close',
+  permissionPick: 'Permission',
+  permissionUnavailable: 'This deployment has no permission command available',
+  permissionUnknown: 'Unknown permission preset "{name}"',
+  permissionFailed: 'Could not switch the permission preset',
+  previewMissing: 'This card predates attachment previews',
+  previewMissingHint: 'Dispatch once more to preview screenshots',
+}
+
+const DICTS: Record<string, Dict> = {
+  en: EN, zh: ZH, ja: EN, es: EN, fr: EN, de: EN, ru: EN, pt: EN,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function mintSessionId(): string {
+  return `session-${newId()}`
+}
+
+function newId(): string {
+  try {
+    return crypto.randomUUID()
+  } catch {
+    return `t-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => { window.setTimeout(resolve, ms) })
+}
+
+function errorMessage(error: any): string {
+  if (error === null || error === undefined) return 'unknown error'
+  if (typeof error === 'string') return error
+  const rpc = error.rpcError
+  if (rpc && typeof rpc.message === 'string') return rpc.message
+  if (typeof error.message === 'string') return error.message
+  return String(error)
+}
+
+function firstLine(text: string, max: number): string {
+  const line = text.split('\n').map(part => part.trim()).find(part => part.length > 0) ?? text
+  return line.length > max ? `${line.slice(0, max)}…` : line
+}
+
+/**
+ * The title a Session actually carries, if it has one.
+ *
+ * `displayTitle` always resolves to something — the durable title, else the
+ * project directory name, else the raw id. A Session that was just created has
+ * no title yet, so its display title is the directory name: the same string as
+ * a card's workspace badge, and no evidence that anything was continued.
+ * @param session - Session list row, when the list knows it.
+ * @returns the durable or projected title, or undefined.
+ */
+function realSessionTitle(session: SessionRow | undefined): string | undefined {
+  const title = session?.title?.trim()
+  return title !== undefined && title.length > 0 ? title : undefined
+}
+
+function contextOf(session: SessionRow | undefined): { percent: number; used: number; window: number } | null {
+  const pressure = session?.projectionValues?.contextPressure
+  if (!pressure) return null
+  const used = typeof pressure.projectedTokens === 'number' ? pressure.projectedTokens : pressure.pressureTokens
+  const window = pressure.contextWindow
+  if (typeof used !== 'number' || typeof window !== 'number' || window <= 0) return null
+  return { percent: Math.max(0, Math.min(100, Math.round(used / window * 100))), used, window }
+}
+
+function contextTone(percent: number): string {
+  if (percent >= 80) return 'var(--dsw-alias-state-error-primary)'
+  if (percent >= 50) return 'var(--dsw-alias-state-warn-primary)'
+  return 'var(--dsw-alias-state-success-primary)'
+}
+
+function relativeTime(ts: number, t: Locale): string {
+  const delta = Date.now() - ts
+  if (delta < 60_000) return t('timeJustNow')
+  if (delta < 3_600_000) return t('timeMinutes', { n: Math.floor(delta / 60_000) })
+  if (delta < 86_400_000) return t('timeHours', { n: Math.floor(delta / 3_600_000) })
+  return t('timeDays', { n: Math.floor(delta / 86_400_000) })
+}
+
+function elapsedText(startedAt: number | undefined): string {
+  if (startedAt === undefined) return ''
+  const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes}m ${String(seconds % 60).padStart(2, '0')}s`
+}
+
+/** Image types a prompt accepts as inline image parts. */
+const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+/**
+ * Board-side ceiling for one inline image. The Host accepts more, but an inline
+ * part travels as base64 inside the prompt call, so an oversized screenshot is
+ * refused here with a readable reason instead of a multi-megabyte request.
+ */
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
+
+/**
+ * Read an image as canonical base64.
+ * @param file - image chosen, dropped, or pasted by the user.
+ * @returns the encoded bytes without their data URL prefix.
+ */
+async function readImageBase64(file: Blob): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : ''
+      const comma = text.indexOf(',')
+      resolve(comma >= 0 ? text.slice(comma + 1) : '')
+    }
+    reader.onerror = () => { reject(reader.error ?? new Error('读取图片失败')) }
+    reader.readAsDataURL(file)
+  })
+}
+
+/** Human-readable byte size. */
+function bytesText(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/** Last human prompt time from the summary projection, falling back to the row update time. */
+function lastActiveOf(session: SessionRow | undefined): number {
+  const promptAt = session?.projectionValues?.sessionListMetadata?.lastPromptAt
+  if (typeof promptAt === 'number' && promptAt > 0) return promptAt
+  return session?.updatedAt ?? 0
+}
+
+/** Compact countdown for a timed question request. */
+function countdownText(remainingMs: number): string {
+  const seconds = Math.max(0, Math.round(remainingMs / 1000))
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+/**
+ * Human text of a pending approval: the asker's localized copy when it carries
+ * one, else its audit reason. Falls back to the tool name.
+ */
+function pendingReasonOf(pending: any, ctx: any): string | undefined {
+  const display = pending?.displayReason
+  if (display && typeof display === 'object') {
+    try {
+      const resolved = ctx?.locale?.resolveText?.(display)
+      if (typeof resolved === 'string' && resolved.trim().length > 0) return resolved
+    } catch {
+      // A locale without resolveText falls through to the raw copy.
+    }
+    if (typeof display.en === 'string' && display.en.trim().length > 0) return display.en
+  }
+  const reason = pending?.reason
+  return typeof reason === 'string' && reason.trim().length > 0 ? reason : undefined
+}
+
+
+/** Newest assistant message text from a `session.wait` output window (records are newest first). */
+function extractReport(records: any): string {
+  if (!Array.isArray(records)) return ''
+  for (const record of records) {
+    const event = record?.event
+    if (!event || event.type !== 'assistant/message') continue
+    const content = event.data?.message?.content
+    if (!Array.isArray(content)) continue
+    const text = content
+      .filter((part: any) => part && part.type === 'text' && typeof part.text === 'string')
+      .map((part: any) => part.text)
+      .join('\n')
+      .trim()
+    if (text.length > 0) return text
+  }
+  return ''
+}
+
+/**
+ * The `#`, `@`, or `/` token under the caret, when one is being typed.
+ *
+ * `#` keeps the board's own workspace/session target picker. `@` is a
+ * workspace-scoped file reference (quoted form `@"path with spaces` keeps
+ * spaces in the query). `/` is a leading command or skill token; a slash after
+ * other text stays a literal character, so paths and URLs never open the menu.
+ * @param value - composer text.
+ * @param caret - selection start in that text.
+ * @returns the active trigger and its token bounds, or null when none is open.
+ */
+function findTrigger(value: string, caret: number): TriggerState | null {
+  const before = value.slice(0, caret)
+
+  // `/` is a command only at the start of the draft (leading whitespace allowed).
+  const command = /^(\s*)\/([^\s/]*)$/.exec(before)
+  if (command) {
+    return { kind: '/', start: command[1].length, caret, query: command[2] }
+  }
+
+  // An open quoted path owns spaces until the closing quote is typed.
+  const quoted = /(^|[\s，。；：、])@"([^"]*)$/.exec(before)
+  if (quoted) {
+    return { kind: '@', start: caret - quoted[2].length - 2, caret, query: quoted[2], quoted: true }
+  }
+  const at = /(^|[\s，。；：、])@([^\s@，。；：、]*)$/.exec(before)
+  if (at) {
+    return { kind: '@', start: caret - at[2].length - 1, caret, query: at[2] }
+  }
+
+  const hash = /(^|[\s，。；：、])#([^\s#]*)$/.exec(before)
+  if (hash) {
+    return { kind: '#', start: caret - hash[2].length - 1, caret, query: hash[2] }
+  }
+  return null
+}
+
+/** Drop `@path` / `@"path with spaces"` tokens while leaving the rest of a draft. */
+function stripAtMentions(value: string): string {
+  return value
+    .replace(/(^|[\s，。；：、])@(?:"[^"\n]*"|[^\s@\n，。；：、]*)/gu, '$1')
+    .replace(/[ \t]+([，。；：、])/gu, '$1')
+    .replace(/[ \t]{2,}/gu, ' ')
+    .replace(/^[ \t]+|[ \t]+$/gu, '')
+}
+
+/**
+ * The mention text for one file reference, following the native grammar.
+ * @param path - workspace-relative path.
+ * @param fileKind - a directory keeps a trailing slash and an open quote.
+ * @param preserveQuote - the user's token was already quoted.
+ * @returns the token to insert, or undefined for paths the grammar cannot carry.
+ */
+function fileMentionText(path: string, fileKind: 'file' | 'directory', preserveQuote: boolean): string | undefined {
+  const target = fileKind === 'directory' ? `${path}/` : path
+  if (/[\u0000-\u001f\u007f-\u009f"]/u.test(target)) return undefined
+  const quoted = preserveQuote || /\s/u.test(target)
+  if (!quoted) return `@${target}`
+  return fileKind === 'directory' ? `@"${target}` : `@"${target}"`
+}
+
+/**
+ * Fuzzy match of one prompt against the folder search box.
+ *
+ * Every character of the query must appear in order; contiguous and early hits
+ * score higher so the most literal matches come first.
+ * @param text - original dispatch prompt.
+ * @param query - trimmed search box text.
+ * @returns a positive score, or -1 when the prompt does not match.
+ */
+function fuzzyScore(text: string, query: string): number {
+  if (query.length === 0) return 1
+  const haystack = text.toLowerCase()
+  const needle = query.toLowerCase()
+  let cursor = 0
+  let lastHit = -2
+  let score = 0
+  for (const character of needle) {
+    const hit = haystack.indexOf(character, cursor)
+    if (hit < 0) return -1
+    score += hit === lastHit + 1 ? 4 : 1
+    score += Math.max(0, 8 - Math.floor(hit / 16))
+    lastHit = hit
+    cursor = hit + 1
+  }
+  return score
+}
+
+/** Most informative line of a reply for a folder thumbnail. */
+function reportSnippet(text: string): string {
+  const lines = text.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+  // A card from before the report format was dropped keeps its most specific
+  // line on top; newer replies just open with the sentence worth showing.
+  const change = lines.find(line => /^改动[:：]/.test(line))
+  if (change) return change.replace(/^改动[:：]\s*/, '')
+  const carried = lines.find(line => /^交接[:：]/.test(line))
+  if (carried) return carried.replace(/^交接[:：]\s*/, '')
+  const first = lines[0] ?? ''
+  return first.replace(/^#{1,6}\s*/, '').replace(/^[>*+-]\s*/, '')
+}
+
+// ---------------------------------------------------------------------------
+// Handoff briefs
+// ---------------------------------------------------------------------------
+
+/** Path-like argument keys a tool call may carry. */
+const HANDOFF_PATH_KEYS = ['path', 'file_path', 'filePath', 'target', 'file']
+/** Directories that never belong to a workspace and only add noise to a brief. */
+const HANDOFF_NOISE_PREFIXES = [
+  '/usr', '/opt', '/Applications', '/System', '/bin', '/sbin',
+  '/Library', '/private', '/etc', '/var', '/dev', '/tmp',
+]
+
+/** Whether a path is machine or dependency noise rather than workspace content. */
+function isNoisePath(value: string): boolean {
+  for (const prefix of HANDOFF_NOISE_PREFIXES) {
+    if (value === prefix || value.startsWith(`${prefix}/`)) return true
+  }
+  return /(^|\/)(node_modules|\.git)(\/|$)/.test(value)
+}
+
+/** Cut text to a character budget, marking the cut so the reader knows it is partial. */
+function clipText(value: string, budget: number): string {
+  const text = value.trim()
+  if (text.length <= budget) return text
+  return `${text.slice(0, Math.max(0, budget - 1)).trimEnd()}…`
+}
+
+/**
+ * Text parts of one `user/message` or `assistant/message` event.
+ *
+ * `user/message` carries the message inline in `data`; every other message
+ * event wraps it in `data.message`. Reading only one of the two shapes makes a
+ * brief silently lose exactly the half it needs.
+ */
+function messageTextOf(event: any): string {
+  const message = event?.type === 'user/message' ? event?.data : event?.data?.message
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((part: any) => part && part.type === 'text' && typeof part.text === 'string')
+    .map((part: any) => part.text)
+    .join('\n')
+    .trim()
+}
+
+/**
+ * Strip the wrappers older board versions put around a user message.
+ *
+ * A Session started before briefs replaced the fixed report is still a valid
+ * handoff source, but carrying our old labels and the report format forward
+ * would teach the next Session a contract nobody wants any more.
+ */
+function stripDispatchEnvelope(text: string): string {
+  let body = text
+  const formatAt = body.search(/完成后请在最后一条消息按以下格式汇报[：:]/)
+  if (formatAt >= 0) body = body.slice(0, formatAt)
+  const carriedAt = body.indexOf('【上一会话交接】')
+  if (carriedAt >= 0) {
+    const taskAt = body.indexOf('任务：', carriedAt)
+    body = taskAt >= 0
+      ? `${body.slice(0, carriedAt)}${body.slice(taskAt + '任务：'.length)}`
+      : body.slice(0, carriedAt)
+  }
+  body = body
+    .replace(/【调度台(?:派单|追问)】/g, '')
+    .replace(/^工作区：.*$/gm, '')
+    .replace(/^任务：\s*$/gm, '')
+    .replace(/^请继续当前任务.*$/gm, '')
+  return body.replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/**
+ * Files one Session touched, newest first, rebased onto its workspace root.
+ *
+ * Only tool-call arguments are read: they carry what the agent asked a tool to
+ * work on, which is the part a next Session needs. Tool output is ignored so a
+ * search result never turns into a reference.
+ * @param events - the Session's events, oldest first.
+ * @param root - workspace root the paths are made relative to; empty keeps them as recorded.
+ * @returns at most {@link HANDOFF_FILE_COUNT} distinct paths.
+ */
+function handoffFiles(events: any[], root: string): string[] {
+  const seen = new Set<string>()
+  const ordered: string[] = []
+  const base = root.replace(/\/+$/, '')
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'tool/call') continue
+    let args: any
+    try {
+      args = JSON.parse(typeof event.data?.arguments === 'string' ? event.data.arguments : '{}')
+    } catch {
+      continue
+    }
+    for (const key of HANDOFF_PATH_KEYS) {
+      const value = args?.[key]
+      if (typeof value !== 'string' || value.length === 0) continue
+      if (!value.includes('/') || /^[a-z][a-z0-9+.-]*:\/\//i.test(value) || isNoisePath(value)) continue
+      const shown = base.length > 0 && value.startsWith(`${base}/`) ? value.slice(base.length + 1) : value
+      if (seen.has(shown)) continue
+      seen.add(shown)
+      ordered.push(shown)
+      if (ordered.length >= HANDOFF_FILE_COUNT) return ordered
+    }
+  }
+  return ordered
+}
+
+/**
+ * Build one handoff brief from a Session's own log.
+ *
+ * The brief states facts only — what was asked, what was said last, which files
+ * were touched — inside explicit begin and end markers, and ends with the line
+ * that introduces the new task. It deliberately does not summarise decisions or
+ * next steps: a mechanical extractor that guessed at them would be inventing,
+ * and the reader can read further in the source Session if it needs to.
+ * @param input - source Session identity, its labels, the events already read, and the budget.
+ * @returns the brief text, or an empty string when the Session holds nothing to carry.
+ */
+function buildHandoffBrief(input: {
+  sessionId: string
+  title: string
+  workspaceTitle: string
+  /** Pre-formatted activity stamp, e.g. "12 分钟前". */
+  when: string
+  events: any[]
+  workspacePath: string
+  budget: number
+  /** Whether the read stopped before the Session's first event. */
+  partial: boolean
+}): string {
+  const goals: string[] = []
+  const asks: string[] = []
+  const progress: string[] = []
+  for (const event of input.events) {
+    if (event?.type === 'user/message') {
+      const text = stripDispatchEnvelope(messageTextOf(event))
+      if (text.length === 0) continue
+      if (goals.length === 0) {
+        goals.push(text)
+        continue
+      }
+      if (asks[asks.length - 1] === text) continue
+      asks.push(text)
+      continue
+    }
+    if (event?.type === 'assistant/message') {
+      const text = messageTextOf(event)
+      if (text.length > 0) progress.push(text)
+    }
+  }
+  const recentAsks = asks.slice(-HANDOFF_ASK_COUNT)
+  const recentProgress = progress.slice(-2)
+  const files = handoffFiles(input.events, input.workspacePath)
+  if (goals.length === 0 && recentAsks.length === 0 && recentProgress.length === 0 && files.length === 0) return ''
+
+  const budget = Math.max(500, input.budget)
+  const goalCap = Math.max(120, Math.floor(budget * 0.25))
+  const asksCap = Math.max(80, Math.floor(budget * 0.2))
+  const progressCap = Math.max(200, Math.floor(budget * 0.45))
+  const askCap = recentAsks.length > 0
+    ? Math.max(60, Math.min(HANDOFF_ASK_CHARS, Math.floor(asksCap / recentAsks.length)))
+    : HANDOFF_ASK_CHARS
+  const progressEachCap = recentProgress.length > 0
+    ? Math.max(120, Math.floor(progressCap / recentProgress.length))
+    : progressCap
+
+  const lines: string[] = [
+    `【交接开始｜来自会话「${input.title}」】`,
+    '以下是从上一轮工作带过来的背景，不是本次要做的事。',
+    '',
+    `来源：${input.workspaceTitle} · ${input.when} · sessionId=${input.sessionId}`,
+  ]
+  if (goals.length > 0) lines.push(`目标：${clipText(goals[0], goalCap)}`)
+  if (recentAsks.length > 0) {
+    lines.push('后续要求：')
+    for (const ask of recentAsks) lines.push(`- ${clipText(ask, askCap)}`)
+  }
+  if (recentProgress.length > 0) {
+    lines.push('最近进展：')
+    recentProgress.forEach((text, index) => {
+      if (index > 0) lines.push('')
+      lines.push(clipText(text, progressEachCap))
+    })
+  }
+  if (files.length > 0) {
+    lines.push('动过的文件：')
+    for (const file of files) lines.push(`- ${clipText(file, HANDOFF_FILE_CHARS)}`)
+  }
+  if (input.partial) lines.push('（这个会话更长，交接只覆盖最近一段）')
+  lines.push('【交接结束｜以下是本次任务】')
+  return lines.join('\n')
+}
+
+/** Label of a workspace card: its title, else the last path segment. */
+function workspaceLabel(workspace: WorkspaceRow): string {
+  if (workspace.title.trim().length > 0) return workspace.title
+  const parts = workspace.path.split('/').filter(Boolean)
+  return parts[parts.length - 1] ?? workspace.path
+}
+
+/** One-character avatar of a workspace card. */
+function workspaceInitial(label: string): string {
+  const trimmed = label.trim()
+  return trimmed.length > 0 ? trimmed.slice(0, 1).toUpperCase() : '·'
+}
+
+/**
+ * Whether a task card matches the task search: its short fields are matched
+ * as a subsequence, its prompt as a plain substring.
+ *
+ * Subsequence matching over a whole prompt would make every card match every
+ * two-letter query just by having enough text, so the prompt stays literal.
+ * @param thread - ledger entry to test.
+ * @param query - trimmed search box text.
+ * @returns true when the card should stay visible.
+ */
+function threadMatches(thread: Thread, query: string): boolean {
+  if (query.length === 0) return true
+  const short = `${thread.title} ${thread.workspaceTitle} ${thread.sessionTitle ?? ''}`
+  return fuzzyScore(short, query) >= 0 || thread.task.toLowerCase().includes(query.toLowerCase())
+}
+
+/** A ledger record without attachment previews. */
+function trimPreviews(thread: Thread): Thread {
+  const attachments = thread.attachments
+  if (!attachments || !attachments.some(attachment => attachment.thumb !== undefined)) return thread
+  return {
+    ...thread,
+    attachments: attachments.map(({ thumb: _thumb, ...rest }) => rest),
+  }
+}
+
+/**
+ * Downscale one image to a small JPEG data URL for the hover preview.
+ *
+ * The ledger must not grow by the full screenshot: a 480px JPEG stays in the
+ * tens of kilobytes, which is what makes keeping it in localStorage viable.
+ * @param file - image the user attached.
+ * @returns the data URL, or undefined when the browser cannot decode it.
+ */
+async function makeThumbnail(file: File): Promise<string | undefined> {
+  try {
+    const bitmap = await createImageBitmap(file)
+    const scale = Math.min(1, 480 / Math.max(1, bitmap.width))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+    const context = canvas.getContext('2d')
+    if (!context) return undefined
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    bitmap.close?.()
+    return canvas.toDataURL('image/jpeg', 0.66)
+  } catch {
+    return undefined
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Board engine
+// ---------------------------------------------------------------------------
+
+class Board {
+  readonly ctx: any
+  private readonly listeners = new Set<() => void>()
+  private readonly watches = new Map<string, { cancelled: boolean }>()
+  private readonly inputPolls = new Map<string, any>()
+  private snapshot: Snapshot = { threads: [], unread: 0, error: null, ready: false, toast: null }
+  private threads: Thread[] = []
+  private settings: Settings = { ...DEFAULT_SETTINGS }
+  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null }
+  private unread = 0
+  private lastError: string | null = null
+  private errorTimer: any = null
+  private toast: { id: number; text: string } | null = null
+  private toastTimer: any = null
+  private returnSessionId: string | undefined = undefined
+  private saveTimer: any = null
+  private lastSignature = ''
+  private pendingUnsubscribe: (() => void) | undefined = undefined
+  /** Loaded dispatch pickers; null when the deployment offers none. */
+  private models: ModelChoice[] | null = null
+  /** Deployment default used by Sessions that never selected a model. */
+  private modelDefault: ModelSelectionValue | null = null
+  private permissions: PermissionChoice[] | null = null
+  /** Preset new Sessions start with; empty when the catalog did not name one. */
+  private permissionDefault = ''
+  private agents: AgentChoice[] | null = null
+  private modelsLoaded = false
+  private permissionsLoaded = false
+  private agentsLoaded = false
+  /** Scope carrying `remote.commands` / `remote.permissionPresets`, when composed. */
+  private controlCtx: any = null
+  /** Scope carrying `remote.agentPresets`, when this shell mounts the domain. */
+  private agentCtx: any = null
+  /** Scope carrying `remote.fileReferences` / `remote.commands` / `remote.skills`. */
+  private inputCtx: any = null
+  /** Blank Session per workspace used for candidate queries and then the dispatch. */
+  private readonly draftSessions = new Map<string, string>()
+  private readonly draftCreating = new Map<string, Promise<string | null>>()
+  private disposed = false
+  panelOpen = false
+
+  constructor(ctx: any) {
+    this.ctx = ctx
+    this.load()
+  }
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  readonly getSnapshot = (): Snapshot => this.snapshot
+
+  getSettings(): Settings {
+    return this.settings
+  }
+
+  getUi(): BoardUi {
+    return this.ui
+  }
+
+  /** Collapse or expand the workspace cards; the choice survives a reload. */
+  setWorkspaceCollapsed(collapsed: boolean): void {
+    if (this.ui.workspaceCollapsed === collapsed) return
+    this.ui = { ...this.ui, workspaceCollapsed: collapsed }
+    this.emit()
+    this.save()
+  }
+
+  /** Collapse or expand the filed folder strip; the choice survives a reload. */
+  setFiledCollapsed(collapsed: boolean): void {
+    if (this.ui.filedCollapsed === collapsed) return
+    this.ui = { ...this.ui, filedCollapsed: collapsed }
+    this.emit()
+    this.save()
+  }
+
+  /** Collapse or expand the overview card at the bottom-right. */
+  setOverviewOpen(open: boolean): void {
+    if (this.ui.overviewOpen === open) return
+    this.ui = { ...this.ui, overviewOpen: open }
+    this.emit()
+    this.save()
+  }
+
+  /** Target one workspace from its card; null clears the composer target. */
+  selectWorkspace(workspaceId: string | null): void {
+    if (this.ui.selectedWorkspaceId === workspaceId) return
+    this.ui = { ...this.ui, selectedWorkspaceId: workspaceId }
+    this.emit()
+    this.save()
+  }
+
+  getThreads(): Thread[] {
+    return this.threads
+  }
+
+  // -- persistence --------------------------------------------------------
+
+  private load(): void {
+    try {
+      const raw = window.localStorage.getItem(STORE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && Array.isArray(parsed.threads)) {
+          this.threads = parsed.threads.filter((thread: any) => thread
+            && typeof thread.id === 'string'
+            && typeof thread.workspaceId === 'string'
+            && typeof thread.task === 'string'
+            && typeof thread.status === 'string').slice(0, MAX_THREADS)
+        }
+        this.settings = this.normalizeSettings(parsed?.settings)
+        this.ui = this.normalizeUi(parsed?.ui, parsed?.v)
+      }
+    } catch {
+      this.threads = []
+      this.settings = { ...DEFAULT_SETTINGS }
+      this.ui = { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null }
+    }
+    this.snapshot = { threads: this.threads.slice(), unread: 0, error: null, ready: true, toast: null }
+  }
+
+  /**
+   * Panel choices from storage.
+   *
+   * Only a record from the current version may carry `overviewOpen`: earlier
+   * versions shipped a different overview (a tall machine panel, briefly
+   * collapsed by default), so a stored flag there is not a choice the user made
+   * about the compact one.
+   * @param patch - stored `ui` object.
+   * @param version - stored record version.
+   * @returns normalized panel state.
+   */
+  private normalizeUi(patch: any, version?: number): BoardUi {
+    return {
+      workspaceCollapsed: patch?.workspaceCollapsed === true,
+      filedCollapsed: patch?.filedCollapsed === true,
+      overviewOpen: (typeof version === 'number' && version >= STORE_VERSION) ? patch?.overviewOpen !== false : true,
+      selectedWorkspaceId: typeof patch?.selectedWorkspaceId === 'string' && patch.selectedWorkspaceId.length > 0
+        ? patch.selectedWorkspaceId
+        : null,
+    }
+  }
+
+  private normalizeSettings(patch: any): Settings {
+    const raw: any = { ...DEFAULT_SETTINGS, ...(patch ?? {}) }
+    // A ledger written before the report format was dropped still carries it;
+    // stripping it here keeps the field out of every later write.
+    delete raw.reportFormat
+    const next: Settings = raw
+    if (next.defaultMode !== 'new' && next.defaultMode !== 'continue' && next.defaultMode !== 'fork') {
+      next.defaultMode = 'new'
+    }
+    next.suggestNewAbove = clampNumber(next.suggestNewAbove, 50, 95, 75)
+    next.maxHandoffChars = clampNumber(next.maxHandoffChars, 500, 8000, DEFAULT_MAX_HANDOFF_CHARS)
+    return next
+  }
+
+  private save(): void {
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null
+      try {
+        window.localStorage.setItem(STORE_KEY, JSON.stringify(this.ledgerPayload(true)))
+      } catch {
+        // A full or unavailable storage keeps the in-memory ledger working.
+        try {
+          window.localStorage.setItem(STORE_KEY, JSON.stringify(this.ledgerPayload(false)))
+        } catch {
+          // Without any room the ledger stays in memory only.
+        }
+      }
+    }, 250)
+  }
+
+  /**
+   * Serialized ledger, optionally thinned to fit the origin's storage quota.
+   * @param withPreviews - whether attachment thumbnails may be included.
+   * @returns the value written to localStorage.
+   */
+  private ledgerPayload(withPreviews: boolean): any {
+    const threads = withPreviews ? this.threads.slice(0, MAX_THREADS) : this.threads.slice(0, MAX_THREADS).map(trimPreviews)
+    const payload = { v: STORE_VERSION, threads, settings: this.settings, ui: this.ui }
+    if (!withPreviews) return payload
+    const size = JSON.stringify(payload).length
+    if (size <= LEDGER_THUMB_BUDGET_BYTES) return payload
+    // Drop previews newest-last: the cards the user is most likely to reopen
+    // keep theirs.
+    const thinned = threads.map((thread, index) => index < 20 ? thread : trimPreviews(thread))
+    return { ...payload, threads: thinned }
+  }
+
+  private emit(): void {
+    // A board publication is only worth re-rendering when something a surface
+    // reads changed; identical state must not churn the feed. Settings are part
+    // of that state: the settings popover reads them through the same snapshot.
+    const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.overviewOpen ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread =>
+      `${thread.id}:${thread.status}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${thread.report?.length ?? 0}:${thread.error?.length ?? 0}`).join(';')}`
+    if (signature === this.lastSignature) return
+    this.lastSignature = signature
+    this.snapshot = {
+      threads: this.threads.slice(),
+      unread: this.unread,
+      error: this.lastError,
+      ready: true,
+      toast: this.toast,
+      ...(this.returnSessionId === undefined ? {} : { returnSessionId: this.returnSessionId }),
+      ...(this.models === null ? {} : { models: this.models }),
+      ...(this.modelDefault === null ? {} : { modelDefault: this.modelDefault }),
+      ...(this.agents === null ? {} : { agents: this.agents }),
+      ...(this.permissions === null ? {} : { permissions: this.permissions }),
+      ...(this.permissionDefault.length === 0 ? {} : { permissionDefault: this.permissionDefault }),
+    }
+    for (const listener of this.listeners) {
+      try {
+        listener()
+      } catch {
+        // One broken subscriber must not stop the rest of the board.
+      }
+    }
+  }
+
+  setError(message: string): void {
+    this.lastError = message
+    this.emit()
+    if (this.errorTimer !== null) window.clearTimeout(this.errorTimer)
+    this.errorTimer = window.setTimeout(() => {
+      this.errorTimer = null
+      this.lastError = null
+      this.emit()
+    }, 6000)
+  }
+
+  /** Show a short notice above the composer, then clear it. */
+  notify(text: string): void {
+    this.toast = { id: Date.now(), text }
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer)
+    this.toastTimer = window.setTimeout(() => {
+      this.toastTimer = null
+      this.toast = null
+      this.emit()
+    }, 3200)
+    this.emit()
+  }
+
+  /**
+   * Open one Session from the board and remember to offer the way back.
+   *
+   * The Session view's dock entry reads `returnSessionId`, so only Sessions the
+   * user reached from here show the return control.
+   * @param sessionId - Session to reveal.
+   */
+  openSessionFromBoard(sessionId: string): void {
+    try {
+      this.ctx.uiWorkspace.openSession(sessionId)
+    } catch (error: any) {
+      this.setError(errorMessage(error))
+      return
+    }
+    this.returnSessionId = sessionId
+    this.emit()
+  }
+
+  /**
+   * The layout service that switches main panels.
+   *
+   * `ctx.layout` is the injected face; reading the service through `ctx.get` is
+   * the fallback for a context that has not resolved it yet. Accessing an
+   * uninjected service throws instead of returning undefined, so both paths are
+   * guarded.
+   * @returns the layout service, or undefined when this shell has none.
+   */
+  private layoutOf(): any {
+    try {
+      const injected = this.ctx.layout
+      if (typeof injected?.selectPanel === 'function') return injected
+    } catch {
+      // Not injected in this context; ctx.get below does not require inject.
+    }
+    try {
+      return this.ctx.get?.('layout')
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Leave the Session view and select the board's main panel again.
+   *
+   * The Session view is only left once the panel selection succeeded, so a
+   * layout that refuses it keeps the return control on screen and reports why.
+   */
+  backToBoard(): void {
+    const layout = this.layoutOf()
+    if (typeof layout?.selectPanel !== 'function') {
+      this.setError(this.ctx.locale.bind(NS)('returnUnavailable'))
+      return
+    }
+    try {
+      layout.selectPanel(PANEL_ID)
+    } catch (error: any) {
+      this.setError(this.ctx.locale.bind(NS)('returnFailed', { message: errorMessage(error) }))
+      return
+    }
+    this.returnSessionId = undefined
+    this.emit()
+  }
+
+  /** The board is on screen again: stop offering the Session-view return control. */
+  enterBoard(): void {
+    this.panelOpen = true
+    this.markSeen()
+    if (this.returnSessionId === undefined) return
+    this.returnSessionId = undefined
+    this.emit()
+  }
+
+  markSeen(): void {
+    if (this.unread === 0) return
+    this.unread = 0
+    this.emit()
+  }
+
+  updateSettings(patch: Partial<Settings>): void {
+    this.settings = this.normalizeSettings({ ...this.settings, ...patch })
+    this.save()
+    this.emit()
+  }
+
+  resetSettings(): void {
+    this.settings = { ...DEFAULT_SETTINGS }
+    this.save()
+    this.emit()
+  }
+
+  // -- lifecycle ----------------------------------------------------------
+
+  start(): void {
+    window.setTimeout(() => {
+      if (this.disposed) return
+      try {
+        void this.ctx.sessions.refresh().catch(() => undefined)
+      } catch {
+        // The list refresh is best effort; live updates still arrive.
+      }
+      this.watchPendingInteractions()
+      void this.loadModels()
+      void this.loadPermissions()
+      void this.loadAgents()
+      this.resumeAll()
+    }, 800)
+  }
+
+  /**
+   * Mirror every Session's pending approval/question into the board.
+   *
+   * The Session UI publishes one pending interaction per Session while a
+   * forwarded request waits for the human, including Sessions no panel is
+   * showing. Subscribe once so a background dispatch that stops on a tool
+   * approval surfaces here without the user opening the Session first.
+   */
+  private watchPendingInteractions(): void {
+    try {
+      const observable = this.ctx.uiSession?.sessionStatus
+      if (!observable || typeof observable.subscribe !== 'function') return
+      this.pendingUnsubscribe = observable.subscribe(() => this.reconcilePending())
+      this.reconcilePending()
+    } catch {
+      // Without the Session UI status the card falls back to the wait loop.
+    }
+  }
+
+  /**
+   * Load the model catalog the dispatch pickers offer.
+   *
+   * The list is Host-generation data, not Session data. A failure only hides
+   * the picker: the board still dispatches with whatever the Session already
+   * uses.
+   */
+  private async loadModels(): Promise<void> {
+    if (this.disposed || this.modelsLoaded) return
+    this.modelsLoaded = true
+    try {
+      const catalog = await this.call(() => this.ctx.remote.session.modelCatalog())
+      const models: ModelChoice[] = []
+      const fallback = catalog?.default
+      this.modelDefault = fallback !== null
+        && fallback !== undefined
+        && typeof fallback.provider === 'string'
+        && typeof fallback.model === 'string'
+        ? {
+            provider: fallback.provider,
+            model: fallback.model,
+            ...(typeof fallback.reasoningEffort === 'string' && fallback.reasoningEffort.length > 0
+              ? { reasoningEffort: fallback.reasoningEffort }
+              : {}),
+          }
+        : null
+      for (const group of catalog?.groups ?? []) {
+        const providerId = String(group.id)
+        const provider = String(group.name ?? group.id)
+        for (const model of group.models ?? []) {
+          const efforts = (model.reasoning?.efforts ?? []).map((effort: any) => ({
+            id: String(effort.id),
+            name: String(effort.name ?? effort.id),
+          }))
+          const defaultEffort = model.reasoning?.defaultEffort
+          models.push({
+            value: `${providerId}/${model.id}`,
+            name: String(model.name ?? model.id),
+            provider,
+            providerId,
+            path: `${providerId}/${model.id}`,
+            ...(efforts.length === 0 ? {} : { efforts }),
+            ...(typeof defaultEffort === 'string' && defaultEffort.length > 0 ? { defaultEffort } : {}),
+          })
+        }
+      }
+      this.models = models
+      this.emit()
+    } catch {
+      this.models = null
+      this.modelDefault = null
+    }
+  }
+
+  /**
+   * Load the permission presets once their remote namespace is available.
+   *
+   * The permission domain is optional for this plugin: the shell injects its
+   * namespaces into {@link attachControlRemotes} only when they are composed.
+   */
+  private async loadPermissions(): Promise<void> {
+    if (this.disposed || this.permissionsLoaded) return
+    const permissions = this.remoteOf('permissionPresets')
+    if (!permissions || typeof permissions.catalog !== 'function') return
+    this.permissionsLoaded = true
+    try {
+      const catalog = await this.call(() => permissions.catalog())
+      this.permissionDefault = typeof catalog?.defaultPreset === 'string' ? catalog.defaultPreset : ''
+      this.permissions = (catalog?.options ?? [])
+        .map((option: any) => ({
+          value: String(option.value),
+          name: String(option.name ?? option.value),
+          ...(typeof option.description === 'string' && option.description.length > 0 ? { description: option.description } : {}),
+        }))
+        .filter((option: PermissionChoice) => option.value.length > 0)
+      this.emit()
+    } catch {
+      this.permissions = null
+      this.permissionDefault = ''
+      this.permissionsLoaded = false
+    }
+  }
+
+  /**
+   * Load the Agent presets a new dispatch may choose from.
+   *
+   * The roster is optional: a deployment without the agent-preset domain has
+   * no picker, and every new Session composes the Host's own default. Broken
+   * presets are dropped because they cannot compose a Session; choosing one
+   * would only move that discovery to a failed dispatch.
+   */
+  private async loadAgents(): Promise<void> {
+    if (this.disposed || this.agentsLoaded) return
+    // Read the namespace through the scope that injected it: a root-context
+    // property read is refused when the plugin never declared the dependency.
+    const namespace = this.remoteOf('agentPresets', this.agentCtx) ?? this.remoteOf('agentPresets')
+    if (!namespace || typeof namespace.list !== 'function') return
+    this.agentsLoaded = true
+    try {
+      const roster = await this.call(() => namespace.list())
+      const presets: any[] = Array.isArray(roster?.presets) ? roster.presets : []
+      // An empty roster still means the domain is mounted: keep the picker so
+      // "new session" always names the mode it will run (the default), with a
+      // note that the deployment offers no alternatives.
+      this.agents = presets
+        .filter(preset => preset && typeof preset.id === 'string' && preset.id.length > 0 && preset.broken === undefined)
+        .map(preset => ({
+          id: preset.id,
+          name: String(preset.name ?? preset.id),
+          ...(typeof preset.description === 'string' && preset.description.length > 0 ? { description: preset.description } : {}),
+          ...(preset.isDefault === true ? { isDefault: true } : {}),
+        }))
+      this.emit()
+    } catch {
+      this.agents = null
+      this.agentsLoaded = false
+    }
+  }
+
+  /**
+   * Re-read the Agent-preset roster.
+   *
+   * The registry composes asynchronously with the rest of the profile, so the
+   * first read can land before every preset declaration registered. Opening
+   * the picker refetches instead of leaving an early empty roster cached for
+   * the rest of the page life. The current rows stay visible while it runs.
+   */
+  refreshAgents(): void {
+    if (this.disposed) return
+    this.agentsLoaded = false
+    void this.loadAgents()
+  }
+
+  /**
+   * Attach (or drop) the optional Agent-preset domain.
+   *
+   * The namespace is a required service only inside its own injection scope;
+   * reading it from the board's root context after the fact can fail even when
+   * the deployment mounts it. The shell calls this with the scope that has
+   * `remote.agentPresets` injected.
+   * @param agentCtx - scope carrying the namespace, or null when it goes away.
+   */
+  attachAgentRemotes(agentCtx: any): void {
+    this.agentCtx = agentCtx
+    this.agents = null
+    this.agentsLoaded = false
+    this.emit()
+    if (agentCtx !== null) void this.loadAgents()
+  }
+
+  /**
+   * Attach (or drop) the optional remote namespaces the pickers need.
+   *
+   * The shell calls this with a context that has `remote.commands` and
+   * `remote.permissionPresets` injected, so a deployment without the permission
+   * domain loses the picker instead of failing to load the board.
+   * @param controlCtx - scope carrying both namespaces, or null when they go away.
+   */
+  attachControlRemotes(controlCtx: any): void {
+    this.controlCtx = controlCtx
+    this.permissions = null
+    this.permissionDefault = ''
+    this.permissionsLoaded = false
+    this.emit()
+    if (controlCtx !== null) {
+      void this.loadPermissions()
+      // The agent-preset remote is independent of the permission domain; a
+      // retry here covers a roster read that lost the race with its mount.
+      void this.loadAgents()
+    }
+  }
+
+  /**
+   * Attach (or drop) the reference, command, and skill remotes.
+   *
+   * These namespaces are required only inside their own injection scope: a
+   * session's opening prewarm touches them, so reading them from the board's
+   * root context is refused unless the caller declares them. The sheet passes
+   * one scope carrying all three; a deployment without them still gets the
+   * board, just with empty `@` and `/` menus.
+   * @param inputCtx - scope carrying the three namespaces, or null when they go away.
+   */
+  attachInputRemotes(inputCtx: any): void {
+    this.inputCtx = inputCtx
+  }
+
+  /**
+   * One optional remote namespace, read from an attached scope.
+   * @param name - namespace under `remote`.
+   * @param ctx - scope to read from; the permission scope by default.
+   * @returns the namespace, or undefined when that scope does not mount it.
+   */
+  private remoteOf(name: string, ctx: any = this.controlCtx): any {
+    const controlCtx = ctx
+    if (!controlCtx) return undefined
+    try {
+      const namespace = controlCtx.remote?.[name]
+      if (namespace !== undefined && namespace !== null) return namespace
+    } catch {
+      // An uninjected namespace throws on read; try the reflective lookup.
+    }
+    try {
+      return controlCtx.get?.(`remote.${name}`)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Model routes the dispatch pickers offer, in provider order. */
+  getModels(): ModelChoice[] | null {
+    return this.models
+  }
+
+  /**
+   * Ask the Session list to load one Session's durable projections.
+   *
+   * The list summary normally carries the model fold already. A row that has
+   * not loaded it yet (a Session the client never opened) would otherwise make
+   * the picker show the deployment default for a Session that selected another
+   * model, so this is a best-effort refresh rather than a blocking read.
+   * @param sessionId - Session whose projections should be read.
+   */
+  ensureProjections(sessionId: string | undefined): void {
+    if (!sessionId) return
+    const row = this.sessionList().byId[sessionId]
+    if (row?.projectionValues?.modelSelection !== undefined) return
+    try {
+      const pending = this.ctx.sessions?.refreshProjections?.(sessionId)
+      if (pending && typeof pending.catch === 'function') pending.catch(() => undefined)
+    } catch {
+      // A deployment without the projection RPC keeps the deployment default.
+    }
+  }
+
+  /** Permission presets the dispatch pickers offer. */
+  getPermissions(): PermissionChoice[] | null {
+    return this.permissions
+  }
+
+  /** Agent presets a new dispatch may choose; null when the deployment has none. */
+  getAgents(): AgentChoice[] | null {
+    return this.agents
+  }
+
+  /**
+   * Apply the chosen model and permission to one Session before its prompt.
+   *
+   * The model goes through the Session's own selection RPC; permission has a
+   * single write path in the product — the `/permission` command — so the board
+   * runs that command rather than touching knobs directly. An unknown preset or
+   * a rejected command fails the dispatch instead of prompting under a setting
+   * the user did not get.
+   * @param sessionId - Session that will receive the prompt.
+   * @param controls - picker values; empty fields are left untouched.
+   */
+  private async applyControls(sessionId: string, controls: DispatchControls | undefined): Promise<void> {
+    if (!controls) return
+    if (controls.model.length > 0) {
+      const slash = controls.model.indexOf('/')
+      if (slash > 0) {
+        const provider = controls.model.slice(0, slash)
+        const model = controls.model.slice(slash + 1)
+        await this.call(() => this.ctx.remote.session.selectModel({
+          sessionId,
+          provider,
+          model,
+          ...(controls.effort.length > 0 ? { reasoningEffort: controls.effort } : {}),
+        }))
+      }
+    }
+    if (controls.permission.length > 0) {
+      const commands = this.remoteOf('commands')
+      if (!commands || typeof commands.execute !== 'function') {
+        throw new Error(this.ctx.locale.bind(NS)('permissionUnavailable'))
+      }
+      const execution = await this.call(() => commands.execute(sessionId, `/permission ${controls.permission}`, []))
+      if (execution === undefined || execution === null) throw new Error(this.ctx.locale.bind(NS)('permissionUnknown', { name: controls.permission }))
+      const result = execution.result ?? execution
+      if (result && result.kind === 'error') throw new Error(String(result.text ?? this.ctx.locale.bind(NS)('permissionFailed')))
+    }
+  }
+
+  /** Pending interaction of one Session, when the Session UI reports one. */
+  pendingOf(sessionId: string | undefined): any {
+    if (!sessionId) return undefined
+    try {
+      const status = this.ctx.uiSession?.sessionStatus?.getSnapshot?.()
+      return status?.get?.(sessionId)?.pendingInteraction
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The one thread that answers this Session's pending request: the newest
+   * thread still working in that Session, else the newest one bound to it.
+   *
+   * Several ledger entries can name the same Session (a dispatch continued it,
+   * or the ledger was reloaded mid-turn). Rendering the request on every one of
+   * them would offer answer controls on cards that are not waiting, so the
+   * board answers it in exactly one place.
+   * @param sessionId - Session whose pending request needs an owner.
+   * @returns the owning thread, or undefined when none is bound to it.
+   */
+  ownerOf(sessionId: string | undefined): Thread | undefined {
+    if (!sessionId) return undefined
+    const bound = this.threads.filter(thread => thread.sessionId === sessionId)
+    if (bound.length === 0) return undefined
+    const live = bound.filter(thread =>
+      thread.status === 'running' || thread.status === 'queued' || thread.status === 'needs-input')
+    const pool = live.length > 0 ? live : bound
+    return pool.reduce((best, thread) => (thread.createdAt > best.createdAt ? thread : best), pool[0] as Thread)
+  }
+
+  /**
+   * Pending request this card may render and answer: only the owning card of
+   * the Session may, so one blocked Session never offers answer controls on
+   * several cards.
+   * @param thread - Ledger entry asking whether it owns a pending request.
+   * @returns the pending request to present, or undefined.
+   */
+  pendingFor(thread: Thread): any {
+    if (!thread.sessionId) return undefined
+    const pending = this.pendingOf(thread.sessionId)
+    if (pending === undefined) return undefined
+    const pendingSession = typeof pending?.sessionId === 'string' ? pending.sessionId : thread.sessionId
+    if (pendingSession !== thread.sessionId) return undefined
+    return this.ownerOf(thread.sessionId)?.id === thread.id ? pending : undefined
+  }
+
+  /**
+   * Whether this card's Session waits on an answer another card is showing.
+   *
+   * False when no card renders the request at all (every bound thread finished
+   * and nothing owns it), so a card never points at an answer surface that does
+   * not exist.
+   * @param thread - Ledger entry asking for a pointer.
+   * @returns whether another card holds the answer control.
+   */
+  pendingElsewhere(thread: Thread): boolean {
+    if (!thread.sessionId) return false
+    if (this.pendingOf(thread.sessionId) === undefined) return false
+    if (this.pendingFor(thread) !== undefined) return false
+    const owner = this.ownerOf(thread.sessionId)
+    return owner !== undefined && owner.id !== thread.id && this.pendingFor(owner) !== undefined
+  }
+
+  /**
+   * Reconcile thread status with the Session UI's pending interactions: a new
+   * request parks its owning thread on `needs-input`, and its disappearance
+   * (answered here, in the Session, or cancelled) resumes the wait loop.
+   */
+  private reconcilePending(): void {
+    if (this.disposed) return
+    let changed = false
+    for (const thread of this.threads) {
+      if (!thread.sessionId) continue
+      const pending = this.pendingOf(thread.sessionId)
+      const key = typeof pending?.key === 'string' ? pending.key : undefined
+      const finished = thread.status === 'done' || thread.status === 'failed' || thread.status === 'stopped'
+      const owns = key !== undefined && !finished && this.ownerOf(thread.sessionId)?.id === thread.id
+      if (owns && thread.pendingKey !== key) {
+        thread.pendingKey = key
+        if (thread.status !== 'needs-input') {
+          thread.status = 'needs-input'
+          thread.updatedAt = Date.now()
+        }
+        if (!this.panelOpen) this.unread += 1
+        changed = true
+        continue
+      }
+      if (!owns && thread.pendingKey !== undefined) {
+        thread.pendingKey = undefined
+        changed = true
+        if (thread.status === 'needs-input') {
+          thread.status = 'running'
+          thread.startedAt = Date.now()
+          thread.updatedAt = Date.now()
+          void this.watch(thread)
+        }
+      }
+    }
+    if (changed) {
+      this.emit()
+      this.save()
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.pendingUnsubscribe) {
+      try {
+        this.pendingUnsubscribe()
+      } catch {
+        // A disposed Session UI already dropped the subscription.
+      }
+      this.pendingUnsubscribe = undefined
+    }
+    for (const token of this.watches.values()) token.cancelled = true
+    this.watches.clear()
+    for (const timer of this.inputPolls.values()) window.clearTimeout(timer)
+    this.inputPolls.clear()
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
+    if (this.errorTimer !== null) window.clearTimeout(this.errorTimer)
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer)
+    this.save()
+  }
+
+  private resumeAll(): void {
+    for (const thread of this.threads) {
+      if (thread.status === 'running' || thread.status === 'queued') {
+        if (!thread.sessionId || thread.afterSeq === undefined) {
+          this.fail(thread, '上一轮没有完成派发；请重试')
+        } else {
+          void this.watch(thread)
+        }
+      } else if (thread.status === 'needs-input') {
+        this.pollInput(thread)
+      }
+    }
+  }
+
+  // -- workspace/session helpers -----------------------------------------
+
+  workspace(workspaceId: string | null | undefined): WorkspaceRow | undefined {
+    if (!workspaceId) return undefined
+    const items: WorkspaceRow[] = this.ctx.workspaces.list.getSnapshot()?.items ?? []
+    return items.find((item: WorkspaceRow) => item.workspaceId === workspaceId)
+  }
+
+  private sessionList(): SessionList {
+    return this.ctx.sessions.list.getSnapshot()
+  }
+
+  /** Session service from the scope that declared the reference remotes. */
+  private inputSessions(): any {
+    return this.inputCtx?.sessions ?? this.ctx.sessions
+  }
+
+  /**
+   * The blank Session this workspace uses for `@` / `/` queries.
+   *
+   * File references, commands, and skills all need a retained, open, agent-
+   * backed Session; a new dispatch has none yet. The first blank Session of
+   * the workspace is reused when possible (DSH itself treats those as "new
+   * session" slots); otherwise one is created. The Session is cached until a
+   * dispatch consumes it.
+   * @param workspaceId - workspace whose files and session catalog answer the menu.
+   * @returns the Session id, or null when creating it is not possible.
+   */
+  async ensureDraftSession(workspaceId: string): Promise<string | null> {
+    if (!workspaceId) return null
+    const cached = this.draftSessions.get(workspaceId)
+    if (cached !== undefined) {
+      const row = this.sessionList().byId[cached]
+      if (row !== undefined && row.blank) return cached
+      this.draftSessions.delete(workspaceId)
+    }
+    const pending = this.draftCreating.get(workspaceId)
+    if (pending !== undefined) return pending
+    const promise = (async (): Promise<string | null> => {
+      try {
+        const workspace = this.workspace(workspaceId)
+        const list = this.sessionList()
+        const blank = (workspace?.sessionIds ?? [])
+          .map((id: string) => list.byId[id])
+          .find((row: SessionRow | undefined) => row !== undefined && row.blank)
+        if (blank !== undefined) {
+          this.draftSessions.set(workspaceId, blank.id)
+          return blank.id
+        }
+        const created = await this.ctx.sessions.create({ workspaceId })
+        this.draftSessions.set(workspaceId, created)
+        return created
+      } catch {
+        return null
+      } finally {
+        this.draftCreating.delete(workspaceId)
+      }
+    })()
+    this.draftCreating.set(workspaceId, promise)
+    return promise
+  }
+
+  /**
+   * The Session a command should run against for one composer state.
+   * @param workspaceId - selected workspace.
+   * @param targetSessionId - continuation/fork target, absent for a new dispatch.
+   * @returns the target Session, else the workspace's draft Session.
+   */
+  async commandSessionId(workspaceId: string | null, targetSessionId: string | null): Promise<string | null> {
+    if (!workspaceId) return null
+    if (targetSessionId) return targetSessionId
+    return this.ensureDraftSession(workspaceId)
+  }
+
+  /** A blank draft Session still available to receive the next new dispatch. */
+  draftSessionIdFor(workspaceId: string): string | undefined {
+    const id = this.draftSessions.get(workspaceId)
+    if (id === undefined) return undefined
+    return this.sessionList().byId[id]?.blank === true ? id : undefined
+  }
+
+  /**
+   * Workspace-scoped `@` file candidates. A missing namespace, an absent
+   * workspace, or a failed open yields an empty list; the menu decides what to
+   * say, and the composer never turns a candidate miss into a global error.
+   * @param workspaceId - workspace whose root is queried.
+   * @param query - text after `@` (or inside `@"…`).
+   * @param quoted - whether the typed token was quoted.
+   * @param signal - cancels a superseded query.
+   * @returns matching files and directories, or an empty list.
+   */
+  async loadFileReferences(
+    workspaceId: string | null,
+    query: string,
+    quoted: boolean,
+    signal?: AbortSignal,
+  ): Promise<FileItem[]> {
+    if (!workspaceId || this.inputCtx === null) return []
+    const files = this.remoteOf('fileReferences', this.inputCtx)
+    if (!files || typeof files.list !== 'function') return []
+    const sessionId = await this.ensureDraftSession(workspaceId)
+    if (!sessionId) return []
+    const abort = signal ?? new AbortController().signal
+    try {
+      return await this.inputSessions().using(
+        sessionId,
+        { source: 'dispatchBoard', signal: abort },
+        async () => {
+          const result = await files.list(sessionId, query, abort)
+          if (!result || result.ok !== true || !Array.isArray(result.value)) return []
+          return result.value
+            .filter((item: any) => item && typeof item.path === 'string' && (item.kind === 'file' || item.kind === 'directory'))
+            .slice(0, 60)
+            .map((item: any): FileItem => ({ kind: 'file', path: item.path, fileKind: item.kind }))
+        },
+      )
+    } catch {
+      // A stale draft (archived, or consumed by a dispatch) is rebuilt next time.
+      if (!abort.aborted) this.draftSessions.delete(workspaceId)
+      return []
+    }
+  }
+
+  /**
+   * Host commands and skills for the `/` menu. Commands use the target Session
+   * when continuing; a new dispatch queries the workspace's draft Session.
+   * Each catalog failure empties only its own section.
+   * @param workspaceId - selected workspace.
+   * @param targetSessionId - continuation/fork target, absent for a new dispatch.
+   * @param signal - cancels a superseded open.
+   * @returns command and skill rows, possibly one side empty.
+   */
+  async loadCommandsAndSkills(
+    workspaceId: string | null,
+    targetSessionId: string | null,
+    signal?: AbortSignal,
+  ): Promise<{ commands: CommandItem[]; skills: SkillItem[] }> {
+    if (!workspaceId || this.inputCtx === null) return { commands: [], skills: [] }
+    const sessionId = await this.commandSessionId(workspaceId, targetSessionId)
+    if (!sessionId) return { commands: [], skills: [] }
+    const commands = this.remoteOf('commands', this.inputCtx)
+    const skills = this.remoteOf('skills', this.inputCtx)
+    const abort = signal ?? new AbortController().signal
+    try {
+      return await this.inputSessions().using(
+        sessionId,
+        { source: 'dispatchBoard', signal: abort },
+        async () => {
+          const [commandResult, skillResult] = await Promise.all([
+            commands && typeof commands.list === 'function'
+              ? commands.list(sessionId).catch(() => null)
+              : Promise.resolve(null),
+            skills && typeof skills.list === 'function'
+              ? skills.list({ sessionId }, abort).catch(() => null)
+              : Promise.resolve(null),
+          ])
+          const commandRows = commandResult?.ok === true && Array.isArray(commandResult.value) ? commandResult.value : []
+          const skillRows = skillResult?.ok === true && Array.isArray(skillResult.value?.skills) ? skillResult.value.skills : []
+          return {
+            commands: commandRows
+              .filter((row: any) => row && typeof row.name === 'string' && row.name.length > 0)
+              .map((row: any): CommandItem => ({
+                kind: 'command',
+                name: row.name,
+                ...(typeof row.description === 'string' && row.description.length > 0 ? { description: row.description } : {}),
+                ...(typeof row.input?.hint === 'string' && row.input.hint.length > 0 ? { hint: row.input.hint } : {}),
+                attachments: row.input?.attachments === true,
+              })),
+            skills: skillRows
+              .filter((row: any) => row && typeof row.name === 'string' && row.name.length > 0)
+              .map((row: any): SkillItem => ({
+                kind: 'skill',
+                name: row.name,
+                ...(typeof row.description === 'string' && row.description.length > 0 ? { description: row.description } : {}),
+                modelInvocable: row.modelInvocable !== false,
+              })),
+          }
+        },
+      )
+    } catch {
+      return { commands: [], skills: [] }
+    }
+  }
+
+  /**
+   * Run one Host command against a Session.
+   * @param sessionId - Session the command addresses.
+   * @param line - full command line including arguments.
+   * @param attachments - attachments to offer the command.
+   * @returns the command's result text, empty for a silent success.
+   * @throws when the command namespace is unavailable or the command failed.
+   */
+  async executeCommand(sessionId: string, line: string, attachments: readonly any[] = []): Promise<string> {
+    const commands = this.remoteOf('commands', this.inputCtx) ?? this.remoteOf('commands')
+    if (!commands || typeof commands.execute !== 'function') {
+      throw new Error(this.ctx.locale.bind(NS)('commandUnavailable'))
+    }
+    const execution = await commands.execute(sessionId, line, attachments)
+    if (execution === undefined || execution === null) {
+      throw new Error(this.ctx.locale.bind(NS)('commandFailed', { message: line }))
+    }
+    const result = execution.result ?? execution
+    if (result && result.kind === 'error') {
+      throw new Error(String(result.text ?? this.ctx.locale.bind(NS)('commandFailed', { message: line })))
+    }
+    return result && typeof result.text === 'string' ? result.text.trim() : ''
+  }
+
+  private latestSessionId(workspaceId: string): string | undefined {
+    const workspace = this.workspace(workspaceId)
+    const list = this.sessionList()
+    const rows = (workspace?.sessionIds ?? [])
+      .map((id: string) => list.byId[id])
+      .filter((row: SessionRow | undefined) => row !== undefined && !row.blank)
+      .sort((a: SessionRow, b: SessionRow) => b.updatedAt - a.updatedAt)
+    return rows[0]?.id
+  }
+
+  /**
+   * Read the newest history pages of one Session, oldest event first.
+   *
+   * Pages walk backwards from the log end, so a long Session costs a bounded
+   * number of reads instead of a full replay. The events feed the handoff brief
+   * only; nothing here opens or changes the source Session.
+   * @param sessionId - Session to read.
+   * @returns the collected wire events oldest first, and whether the read
+   *   stopped before the Session's first event.
+   * @throws {Error} when the Session's history cannot be read.
+   */
+  async readSessionEvents(sessionId: string): Promise<{ events: any[]; partial: boolean }> {
+    const collected: any[] = []
+    let beforeSeq: number | undefined
+    let partial = true
+    for (let page = 0; page < HANDOFF_MAX_PAGES; page += 1) {
+      const value = await this.call(() => this.ctx.remote.session.events({
+        address: { kind: 'session', sessionId },
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        maxMessages: HANDOFF_EVENT_PAGE,
+      }))
+      const records: any[] = Array.isArray(value?.records) ? value.records : []
+      const events = records.map((record: any) => record?.event).filter(Boolean)
+      if (events.length === 0) break
+      collected.unshift(...events)
+      const head = events[0]?.seq
+      if (typeof head !== 'number' || head <= 0) {
+        partial = false
+        break
+      }
+      if (value?.hasMore !== true) {
+        partial = false
+        break
+      }
+      beforeSeq = head
+    }
+    return { events: collected, partial }
+  }
+
+  /**
+   * Whether a card reached a terminal state and may be filed.
+   * @param thread - ledger entry to check.
+   * @returns true for done, failed, and stopped cards.
+   */
+  canFile(thread: Thread): boolean {
+    return thread.status === 'done' || thread.status === 'failed' || thread.status === 'stopped'
+  }
+
+  /**
+   * File a finished card away into its workspace folder.
+   *
+   * Filing is the user's own tidy-up action, so only a terminal card can be
+   * filed; the card leaves the feed and the folder appears above it.
+   * @param thread - terminal ledger entry to archive.
+   */
+  file(thread: Thread): void {
+    if (thread.filed || !this.canFile(thread)) return
+    thread.filed = true
+    thread.filedAt = Date.now()
+    thread.updatedAt = Date.now()
+    this.emit()
+    this.save()
+  }
+
+  /**
+   * Put a filed card back into the task feed.
+   *
+   * Filing is reversible from the folder dialog: the card keeps its status,
+   * report, and session, so restoring it is only a change of where it lives.
+   * @param thread - filed ledger entry to bring back.
+   */
+  restore(thread: Thread): void {
+    if (!thread.filed) return
+    thread.filed = false
+    thread.filedAt = undefined
+    thread.updatedAt = Date.now()
+    // Bring it back where the user is looking instead of its old slot deep in
+    // the feed.
+    this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)]
+    this.emit()
+    this.save()
+    this.notify(this.ctx.locale.bind(NS)('restored'))
+  }
+
+  // -- dispatch -----------------------------------------------------------
+
+  /**
+   * Record one dispatch and run it.
+   *
+   * The card joins the feed immediately; the returned promise settles when the
+   * Session exists and the prompt was accepted, or when the dispatch failed.
+   * @param options - target workspace and Session, task text, mode, and the
+   * model, reasoning effort, and permission to install before prompting.
+   * @returns the ledger entry for the new card.
+   */
+  async dispatch(options: {
+    workspaceId: string
+    workspaceTitle: string
+    task: string
+    mode: Mode
+    sessionId?: string
+    /** Brief carried into a new Session; present only when the user picked a source. */
+    handoff?: { text: string }
+    /** Agent preset a new Session should compose; omitted uses the Host default. */
+    agentPreset?: string
+    /** Blank Session created while querying `@` / `/`; a new dispatch reuses it. */
+    reuseSessionId?: string
+    attachments?: readonly OutgoingAttachment[]
+    /** Model, reasoning effort, and permission to install on the target Session before prompting. */
+    controls?: DispatchControls
+  }): Promise<Thread> {
+    const now = Date.now()
+    const attachmentSummary = (options.attachments ?? []).map(attachment => ({
+      kind: attachment.kind,
+      name: attachment.name,
+      bytes: attachment.bytes,
+      ...(attachment.thumb === undefined ? {} : { thumb: attachment.thumb }),
+    }))
+    const thread: Thread = {
+      id: newId(),
+      workspaceId: options.workspaceId,
+      workspaceTitle: options.workspaceTitle,
+      title: firstLine(options.task, 72),
+      task: options.task,
+      mode: options.mode,
+      status: 'queued',
+      sessionId: options.mode === 'new' ? undefined : options.sessionId,
+      ...(options.agentPreset === undefined || options.agentPreset.length === 0 ? {} : { agentPreset: options.agentPreset }),
+      createdAt: now,
+      updatedAt: now,
+      ...(attachmentSummary.length > 0 ? { attachments: attachmentSummary } : {}),
+    }
+    this.threads = [thread, ...this.threads].slice(0, MAX_THREADS)
+    this.emit()
+    this.save()
+    // Resolves once the Session exists and the prompt is accepted; a rejected
+    // model or permission reaches the composer before it forgets the task.
+    await this.run(thread, options)
+    return thread
+  }
+
+  private async run(thread: Thread, options: {
+    workspaceId: string
+    workspaceTitle: string
+    task: string
+    mode: Mode
+    sessionId?: string
+    handoff?: { text: string }
+    agentPreset?: string
+    reuseSessionId?: string
+    attachments?: readonly OutgoingAttachment[]
+    controls?: DispatchControls
+  }): Promise<void> {
+    try {
+      let sessionId = thread.sessionId
+      if (options.mode === 'new') {
+        // A dispatch normally takes a fresh identity. A blank Session created
+        // for `@` / `/` queries is the exception: it is this dispatch's own
+        // draft, so it is reused (the Host accepts a blank Session id) and the
+        // command state gathered there travels with the task.
+        const freshId = mintSessionId()
+        const wantedId = options.reuseSessionId ?? freshId
+        try {
+          sessionId = await this.ctx.sessions.create({
+            workspaceId: options.workspaceId,
+            sessionId: wantedId,
+            ...(options.agentPreset === undefined || options.agentPreset.length === 0
+              ? {}
+              : { agentPreset: options.agentPreset }),
+          })
+        } catch (error) {
+          if (options.reuseSessionId === undefined) throw error
+          this.draftSessions.delete(options.workspaceId)
+          sessionId = await this.ctx.sessions.create({
+            workspaceId: options.workspaceId,
+            sessionId: freshId,
+            ...(options.agentPreset === undefined || options.agentPreset.length === 0
+              ? {}
+              : { agentPreset: options.agentPreset }),
+          })
+        }
+        if (options.reuseSessionId !== undefined) this.draftSessions.delete(options.workspaceId)
+      } else if (options.mode === 'fork') {
+        if (!sessionId) sessionId = this.latestSessionId(options.workspaceId)
+        if (!sessionId) throw new Error('没有可用的会话')
+        sessionId = await this.ctx.sessions.fork({ sessionId })
+      } else if (!sessionId) {
+        sessionId = this.latestSessionId(options.workspaceId)
+        if (!sessionId) throw new Error('没有可用的会话')
+      }
+      if (!sessionId) throw new Error('没有可用的会话')
+      if (this.disposed) return
+
+      thread.sessionId = sessionId
+      // A Session with no title of its own falls back to its directory or id in
+      // displayTitle, which for a fresh dispatch is the card's own workspace
+      // name. Remember only a real title; the card title already names the task.
+      thread.sessionTitle = realSessionTitle(this.sessionList().byId[sessionId]) ?? thread.sessionTitle
+      thread.updatedAt = Date.now()
+      this.emit()
+      this.save()
+
+      const state = await this.call(() => this.ctx.remote.session.state({ sessionId }))
+      thread.afterSeq = typeof state?.cursor === 'number' ? state.cursor : -1
+      thread.updatedAt = Date.now()
+      this.save()
+
+      await this.applyControls(sessionId, options.controls)
+      const text = this.composeDispatch({ task: options.task, handoff: options.handoff })
+      const content = await this.promptContent(sessionId, text, options.attachments)
+      await this.call(() => this.ctx.remote.session.prompt({
+        sessionId,
+        requestId: newId(),
+        mode: 'queue',
+        content,
+      }))
+
+      thread.status = 'running'
+      thread.startedAt = Date.now()
+      thread.updatedAt = Date.now()
+      this.emit()
+      this.save()
+      // The card owns the rest of the turn: `dispatch` settles here so the
+      // composer can clear its draft while the Session keeps running.
+      void this.watch(thread).catch(() => undefined)
+    } catch (error: any) {
+      this.fail(thread, error)
+      throw error
+    }
+  }
+
+  /**
+   * Compose the turn text: the handoff brief, then what the human typed.
+   *
+   * This is the only place the board puts anything in front of a prompt. With
+   * no brief the text is the user's own, byte for byte; with one the brief is
+   * self-framed and the task follows it, so the model never mistakes carried
+   * context for the current instruction.
+   * @param options - task text and, when the user picked a source Session, its brief.
+   * @returns prompt text.
+   */
+  private composeDispatch(options: {
+    task: string
+    handoff?: { text: string }
+  }): string {
+    if (!options.handoff) return options.task
+    return [options.handoff.text, '', options.task].join('\n')
+  }
+
+  /**
+   * Build the prompt content for one turn: the text, then every attachment.
+   *
+   * Images the prompt accepts travel inline as image parts, so they need no
+   * Session beforehand and no upload round trip. Any other file is staged
+   * through the Session-scoped upload service and cited by its receipt, which
+   * is the only form a non-image attachment can take.
+   * @param sessionId - Session that owns the upload receipts.
+   * @param text - prompt text placed first.
+   * @param attachments - staged attachments, in the order the user added them.
+   * @returns prompt content parts.
+   * @throws {Error} when a file cannot be staged, so the card reports it.
+   */
+  private async promptContent(
+    sessionId: string,
+    text: string,
+    attachments: readonly OutgoingAttachment[] | undefined,
+  ): Promise<any[]> {
+    const parts: any[] = [{ type: 'text', text }]
+    for (const attachment of attachments ?? []) {
+      if (attachment.kind === 'image' && typeof attachment.data === 'string' && attachment.data.length > 0) {
+        parts.push({
+          type: 'image',
+          mediaType: attachment.mediaType ?? 'image/png',
+          data: attachment.data,
+          ...(attachment.name.length > 0 ? { name: attachment.name } : {}),
+        })
+        continue
+      }
+      if (!attachment.blob) throw new Error(`附件「${attachment.name}」没有内容`)
+      // Optional service: a profile without it still sends images inline.
+      const upload = this.ctx.get?.('fileUpload')
+      if (!upload || typeof upload.upload !== 'function') {
+        throw new Error('当前 DSH 版本不支持文件附件；图片仍可直接发送')
+      }
+      const uploaded = await this.call(() => upload.upload(sessionId, attachment.blob as Blob, attachment.name))
+      if (uploaded?.receiptId === undefined) throw new Error(`附件「${attachment.name}」上传失败`)
+      parts.push({ type: 'file', receiptId: uploaded.receiptId })
+    }
+    return parts
+  }
+
+  async reply(thread: Thread, text: string, attachments?: readonly OutgoingAttachment[], controls?: DispatchControls): Promise<void> {
+    const content = text.trim()
+    if (!thread.sessionId) {
+      this.setError('这条记录还没有会话')
+      return
+    }
+    if (content.length === 0 && (attachments ?? []).length === 0) return
+    // Settings land before the turn starts, so a rejection here belongs to the
+    // reply box the user is still holding open, not to the card's status.
+    if (controls !== undefined) await this.applyControls(thread.sessionId, controls)
+    try {
+      const state = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId }))
+      thread.afterSeq = typeof state?.cursor === 'number' ? state.cursor : -1
+      thread.status = 'running'
+      thread.startedAt = Date.now()
+      thread.updatedAt = Date.now()
+      thread.report = undefined
+      thread.error = undefined
+      thread.cancelRequested = false
+      this.emit()
+      this.save()
+      const parts = await this.promptContent(
+        thread.sessionId,
+        content.length === 0 ? '请看附件。' : content,
+        attachments,
+      )
+      if ((attachments ?? []).length > 0) {
+        thread.attachments = [
+          ...(thread.attachments ?? []),
+          ...(attachments ?? []).map(attachment => ({
+            kind: attachment.kind,
+            name: attachment.name,
+            bytes: attachment.bytes,
+            ...(attachment.thumb === undefined ? {} : { thumb: attachment.thumb }),
+          })),
+        ]
+      }
+      await this.call(() => this.ctx.remote.session.prompt({
+        sessionId: thread.sessionId,
+        requestId: newId(),
+        mode: 'queue',
+        content: parts,
+      }))
+      void this.watch(thread).catch(() => undefined)
+    } catch (error: any) {
+      this.fail(thread, error)
+    }
+  }
+
+  /**
+   * Answer the pending approval of one Session from the board.
+   *
+   * The Session UI publishes the forwarded request as this pending interaction,
+   * so settling it here is the same act as answering in the composer: the Host
+   * receives the decision and the waiting turn continues.
+   */
+  async answerApproval(thread: Thread, pending: any, decision: 'allowed-once' | 'rejected'): Promise<void> {
+    await this.settlePending(thread, () => pending.answer(decision))
+  }
+
+  /** Submit one structured answer batch for the pending question of a Session. */
+  async answerQuestion(thread: Thread, pending: any, answers: readonly { id: string; selected: readonly string[]; custom?: string }[]): Promise<void> {
+    await this.settlePending(thread, () => pending.answer({ answers }))
+  }
+
+  private async settlePending(thread: Thread, settle: () => Promise<unknown>): Promise<void> {
+    try {
+      await settle()
+    } catch (error: any) {
+      this.setError(errorMessage(error))
+      return
+    }
+    thread.pendingKey = undefined
+    thread.status = 'running'
+    thread.startedAt = Date.now()
+    thread.updatedAt = Date.now()
+    this.emit()
+    this.save()
+    try {
+      const state = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId }))
+      if (typeof state?.cursor === 'number') thread.afterSeq = state.cursor
+    } catch {
+      // A failed cursor read only widens the next output window.
+    }
+    void this.watch(thread)
+  }
+
+  stop(thread: Thread): void {
+    thread.cancelRequested = true
+    const token = this.watches.get(thread.id)
+    if (token) token.cancelled = true
+    this.watches.delete(thread.id)
+    thread.status = 'stopped'
+    thread.endedAt = Date.now()
+    thread.updatedAt = Date.now()
+    this.emit()
+    this.save()
+    if (thread.sessionId) {
+      void this.ctx.remote.session.cancel({ sessionId: thread.sessionId }).catch(() => undefined)
+    }
+  }
+
+  retry(thread: Thread): void {
+    const mode: Mode = thread.sessionId ? 'continue' : thread.mode
+    const options = {
+      workspaceId: thread.workspaceId,
+      workspaceTitle: thread.workspaceTitle,
+      task: thread.task,
+      // Reuse a session the failed attempt already created instead of leaving
+      // it empty and minting another.
+      mode,
+      sessionId: thread.sessionId,
+      ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
+    }
+    this.remove(thread)
+    // Retrying is the user's own action on a card they already have: a failure
+    // belongs to the card, which `run` reports, not to a returned rejection.
+    void this.dispatch(options).catch(() => undefined)
+  }
+
+  remove(thread: Thread): void {
+    const token = this.watches.get(thread.id)
+    if (token) token.cancelled = true
+    this.watches.delete(thread.id)
+    const poll = this.inputPolls.get(thread.id)
+    if (poll !== undefined) window.clearTimeout(poll)
+    this.inputPolls.delete(thread.id)
+    this.threads = this.threads.filter(candidate => candidate.id !== thread.id)
+    this.emit()
+    this.save()
+  }
+
+  private async call<T>(operation: () => Promise<any>): Promise<any> {
+    const result = await operation()
+    if (result && result.ok === false) {
+      const error = result.error
+      throw new Error(error?.message ?? error?.code ?? 'remote call failed')
+    }
+    if (result && result.ok === true) return result.value
+    return result
+  }
+
+  // -- watching -----------------------------------------------------------
+
+  private async watch(thread: Thread): Promise<void> {
+    const sessionId = thread.sessionId
+    if (!sessionId) return
+    if (this.watches.has(thread.id)) return
+    const token = { cancelled: false }
+    this.watches.set(thread.id, token)
+    let emptyIdle = 0
+    try {
+      for (;;) {
+        if (this.disposed || token.cancelled) return
+        if (thread.cancelRequested) return
+        if (thread.status !== 'running' && thread.status !== 'queued') return
+        const value = await this.call(() => this.ctx.remote.session.wait({
+          sessionId,
+          afterSeq: thread.afterSeq ?? -1,
+          timeoutMs: WAIT_TIMEOUT_MS,
+          maxMessages: 4,
+        }))
+        if (this.disposed || token.cancelled) return
+        if (thread.cancelRequested) return
+        thread.lastCursor = value?.state?.cursor ?? thread.lastCursor
+        const reason = value?.reason
+        if (reason === 'input-required') {
+          // The loop above only enters with the thread working, so this parks it
+          // once; the reconcile pass owns the state from here on.
+          thread.status = 'needs-input'
+          thread.updatedAt = Date.now()
+          this.emit()
+          this.save()
+          // A published pending interaction is the authority on this state; the
+          // probe below exists only for a shell that publishes none.
+          if (this.pendingOf(sessionId) === undefined) this.pollInput(thread)
+          return
+        }
+        if (reason === 'idle') {
+          const report = extractReport(value?.output?.records)
+          if (report.length > 0) {
+            this.finish(thread, report)
+            return
+          }
+          const cursor = typeof value?.state?.cursor === 'number' ? value.state.cursor : -1
+          if (cursor <= (thread.afterSeq ?? -1)) {
+            await sleep(700)
+            continue
+          }
+          emptyIdle += 1
+          if (emptyIdle >= 5) {
+            this.finish(thread, '')
+            return
+          }
+          await sleep(1000)
+          continue
+        }
+        // timeout: the session is still running.
+        thread.updatedAt = Date.now()
+        this.emit()
+        await sleep(300)
+      }
+    } catch (error: any) {
+      if (!token.cancelled && !this.disposed) this.fail(thread, error)
+    } finally {
+      if (this.watches.get(thread.id) === token) this.watches.delete(thread.id)
+    }
+  }
+
+  private finish(thread: Thread, report: string): void {
+    thread.status = 'done'
+    thread.report = report.length > 0 ? report : '（本轮完成，没有文本输出）'
+    thread.endedAt = Date.now()
+    thread.updatedAt = Date.now()
+    thread.error = undefined
+    if (!this.panelOpen) this.unread += 1
+    this.emit()
+    this.save()
+  }
+
+  private fail(thread: Thread, error: any): void {
+    thread.status = 'failed'
+    thread.error = errorMessage(error)
+    thread.endedAt = Date.now()
+    thread.updatedAt = Date.now()
+    if (!this.panelOpen) this.unread += 1
+    this.emit()
+    this.save()
+  }
+
+  private pollInput(thread: Thread): void {
+    if (this.disposed) return
+    if (this.inputPolls.has(thread.id)) return
+    const started = Date.now()
+    const tick = async (): Promise<void> => {
+      this.inputPolls.delete(thread.id)
+      if (this.disposed || thread.status !== 'needs-input') return
+      if (Date.now() - started > 30 * 60 * 1000) return
+      // `running` stays true while the agent waits inside a blocked tool, so
+      // flipping on it here would blink the card between 运行中 and 需要确认
+      // every poll; the pending interaction above decides that instead.
+      if (this.pendingOf(thread.sessionId) !== undefined) {
+        const parked = window.setTimeout(tick, 5000)
+        this.inputPolls.set(thread.id, parked)
+        return
+      }
+      try {
+        const state = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId }))
+        if (state?.running) {
+          thread.status = 'running'
+          thread.startedAt = Date.now()
+          thread.updatedAt = Date.now()
+          this.emit()
+          this.save()
+          void this.watch(thread)
+          return
+        }
+      } catch {
+        // A failed probe retries on the next tick.
+      }
+      const timer = window.setTimeout(tick, 5000)
+      this.inputPolls.set(thread.id, timer)
+    }
+    this.inputPolls.set(thread.id, window.setTimeout(tick, 4000))
+  }
+
+  /**
+   * Fire-and-forget re-dispatch used by the card actions; failures land on the new card.
+   *
+   * A re-dispatch never carries a handoff: the brief belongs to the dispatch the
+   * user composed, and this action did not pick a source.
+   */
+  redispatch(thread: Thread, mode: Mode): void {
+    void this.dispatch({
+      workspaceId: thread.workspaceId,
+      workspaceTitle: thread.workspaceTitle,
+      task: thread.task,
+      mode,
+      sessionId: thread.sessionId,
+      ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
+    }).catch(() => undefined)
+  }
+
+  /**
+   * Run a card's task again in a new Session seeded by that card's own Session.
+   *
+   * The alternative to forking a Session whose context is nearly full: the new
+   * Session carries the same mechanically built brief the composer attaches
+   * when a source is picked, plus the card's recorded model, permission, and
+   * Agent preset. An unreadable or empty source reports instead of dispatching
+   * a new Session that silently lost the context the user asked for.
+   * @param thread - card whose task, workspace, and Session seed the dispatch.
+   */
+  async handoffNew(thread: Thread): Promise<void> {
+    const t = this.ctx.locale.bind(NS)
+    const sourceId = thread.sessionId
+    if (!sourceId) return
+    const source = this.sessionList().byId[sourceId]
+    let text: string
+    try {
+      const read = await this.readSessionEvents(sourceId)
+      text = buildHandoffBrief({
+        sessionId: sourceId,
+        title: source?.displayTitle ?? thread.sessionTitle ?? thread.title,
+        workspaceTitle: thread.workspaceTitle,
+        when: relativeTime(lastActiveOf(source), t),
+        events: read.events,
+        workspacePath: this.workspace(thread.workspaceId)?.path ?? '',
+        budget: this.getSettings().maxHandoffChars,
+        partial: read.partial,
+      })
+    } catch (error: any) {
+      this.notify(t('handoffFailedHint', { message: errorMessage(error) }))
+      return
+    }
+    if (text.length === 0) {
+      this.notify(t('handoffEmptySession'))
+      return
+    }
+    const selection = source?.projectionValues?.modelSelection
+    const model = selection?.next ?? selection?.lastUsed ?? null
+    void this.dispatch({
+      workspaceId: thread.workspaceId,
+      workspaceTitle: thread.workspaceTitle,
+      task: thread.task,
+      mode: 'new',
+      handoff: { text },
+      ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
+      controls: {
+        model: model === null ? '' : `${model.provider}/${model.model}`,
+        effort: model?.reasoningEffort ?? '',
+        permission: permissionOf(this.sessionList(), sourceId) ?? '',
+      },
+    }).catch(() => undefined)
+  }
+}
+
+function clampNumber(value: any, min: number, max: number, fallback: number): number {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(max, Math.max(min, Math.round(parsed)))
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+const CSS = `
+.db-root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.db-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 28px 14px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.db-title { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+.db-sub { margin-top: 4px; color: var(--dsw-alias-label-tertiary); font-size: 12.5px; }
+.db-head-actions { display: flex; gap: 8px; }
+.db-zone { flex: none; padding: 0 28px; }
+.db-zone + .db-zone { border-top: 1px solid var(--dsw-alias-border-l1); }
+.db-zone-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 9px 0 7px; }
+.db-zone-head .db-control { flex: none; }
+.db-zone-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 7px 3px 4px;
+  margin-left: -4px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.db-zone-toggle:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.db-zone-toggle:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.db-zone-title { font-size: 13px; font-weight: 500; white-space: nowrap; }
+.db-zone-glyph { display: inline-flex; flex: none; color: var(--dsw-alias-label-tertiary); }
+.db-zone-head.is-static { cursor: default; }
+.db-zone-static {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 7px 3px 4px;
+  margin-left: -4px;
+}
+.db-zone-count {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-overlay);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10.5px;
+  line-height: 16px;
+}
+.db-zone-note { min-width: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Search and filter controls sit at the right edge of every zone header, so
+   the three sections read as one column of the same header. */
+.db-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  width: 188px;
+  padding: 2px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-tertiary);
+  transition: border-color .16s ease, width .18s ease;
+}
+.db-search:focus-within { border-color: var(--dsw-alias-state-business-primary); }
+.db-search svg { flex: none; opacity: .8; }
+.db-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 11.5px;
+}
+.db-search input::placeholder { color: var(--dsw-alias-label-tertiary); }
+.db-search button {
+  flex: none;
+  padding: 0 1px;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-search button:hover { color: var(--dsw-alias-label-primary); }
+.db-chevron { display: block; flex: none; color: var(--dsw-alias-label-tertiary); transition: transform .22s ease; }
+.db-chevron.is-collapsed { transform: rotate(-90deg); }
+.db-zone-body { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .26s cubic-bezier(.2,.7,.3,1), opacity .18s ease; }
+.db-zone.is-collapsed .db-zone-body { grid-template-rows: 0fr; opacity: 0; }
+.db-zone-inner { min-height: 0; overflow: hidden; }
+.db-ws-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 8px; max-height: 176px; overflow: auto; padding: 0 0 11px; }
+.db-ws-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, transform .16s ease, box-shadow .16s ease;
+}
+.db-ws-card:hover { border-color: var(--dsw-alias-border-l4); background: var(--dsw-alias-interactive-bg-hover); transform: translateY(-1px); box-shadow: var(--dsw-elevation-soft); }
+.db-ws-card.is-selected { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-state-business-tertiary); }
+/* A workspace with a running task carries a red ring that travels around the
+   card edge; the ring lives on a masked pseudo-element so the card's own
+   border, radius, and hover/selected colors stay untouched. */
+@property --db-ring-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+.db-ws-card.is-busy { position: relative; overflow: hidden; }
+.db-ws-card.is-busy::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 1.5px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from var(--db-ring-angle),
+    transparent 0turn,
+    transparent 0.56turn,
+    var(--dsw-alias-state-error-primary) 0.7turn,
+    #ffe3e3 0.82turn,
+    var(--dsw-alias-state-error-primary) 0.9turn,
+    transparent 0.97turn
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: db-ring-spin 2.6s linear infinite;
+  pointer-events: none;
+}
+@keyframes db-ring-spin { to { --db-ring-angle: 360deg; } }
+@media (prefers-reduced-motion: reduce) {
+  .db-ws-card.is-busy::after { animation: none; background: var(--dsw-alias-state-error-primary); opacity: .55; }
+}
+.db-ws-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.db-ws-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--dsw-radius-xs, 3px);
+  background: var(--dsw-alias-bg-overlay);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.db-ws-card.is-selected .db-ws-avatar { background: var(--dsw-alias-state-business-primary); color: #fff; }
+.db-ws-name { min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-ws-live { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--dsw-alias-label-tertiary); font-size: 10px; }
+.db-ws-check { flex: none; color: var(--dsw-alias-state-business-primary); font-size: 11px; font-weight: 700; }
+.db-ws-path { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-ws-foot { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-ws-wait { color: var(--dsw-alias-state-warn-label); }
+.db-ws-empty { padding: 0 0 11px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.db-folders .db-zone-inner { padding-bottom: 1px; }
+.db-folder-row { display: flex; gap: 8px; padding: 0 0 10px; overflow-x: auto; }
+.db-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  max-width: 250px;
+  padding: 6px 10px 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, transform .16s ease;
+  animation: db-folder-in .26s cubic-bezier(.2,.7,.3,1) both;
+}
+.db-folder:hover { border-color: var(--dsw-alias-state-warn-secondary); background: var(--dsw-alias-state-warn-tertiary); transform: translateY(-1px); }
+.db-folder-main { display: flex; flex-direction: column; min-width: 0; }
+.db-folder-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-folder-sub { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; white-space: nowrap; }
+.db-folder-count {
+  flex: none;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-overlay);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+  animation: db-pop .3s cubic-bezier(.2,.7,.3,1);
+}
+@keyframes db-folder-in { from { opacity: 0; transform: translateY(4px) scale(.98) } to { opacity: 1; transform: none } }
+@keyframes db-pop { 0% { transform: scale(.7) } 60% { transform: scale(1.12) } 100% { transform: scale(1) } }
+/* The task list is the panel's only scrolling region, so its header is a
+   sibling of that region instead of its first row: the title, counts, search,
+   and filter stay put while the cards move. */
+.db-feedzone {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.db-feedzone > .db-zone-head { flex: none; padding: 9px 28px 7px; }
+.db-feed {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 28px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+/* The overview floats over the feed's bottom-right corner, so the list keeps a
+   tail of empty scroll space: the last card can always be scrolled clear of it. */
+
+.db-error {
+  margin-bottom: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--dsw-alias-state-error-secondary, var(--dsw-alias-border-l2));
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-state-error-tertiary, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+}
+.db-card {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  padding: 13px 16px 12px;
+  transition: opacity .18s ease, transform .18s ease;
+}
+.db-card.is-filing { animation: db-file-away .26s cubic-bezier(.4,0,.6,1) forwards; pointer-events: none; }
+@keyframes db-file-away { to { opacity: 0; transform: translateY(-10px) scale(.97) } }
+.db-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, color .16s ease;
+}
+.db-file-btn:hover { border-color: var(--dsw-alias-state-warn-secondary); background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-label-primary); }
+.db-file-btn:disabled { opacity: .5; cursor: default; }
+/* The head stays one line: context, status, time, and 收纳 keep their place,
+   and a long title gives up width (ellipsis) before anything wraps. */
+.db-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+/* Shrink factor 1000: the title gives up nearly all of the width before the
+   workspace/session tags start truncating. */
+.db-card-title { flex: 0 1000 auto; color: var(--dsw-alias-state-business-primary); font-weight: 600; font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.db-badge:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+/* Narrow-panel fallback: only after the title collapses do the workspace and
+   session tags give up their own width. */
+.db-badge.is-workspace {
+  flex: 0 1 auto;
+  min-width: 0;
+  border-color: transparent;
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 600;
+}
+.db-badge.is-session-link { flex: 0 1 auto; min-width: 0; }
+.db-badge.is-workspace:hover { background: var(--dsw-alias-button-ghost-active-hover, var(--dsw-alias-state-business-tertiary)); }
+.db-badge.is-session-link:hover { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
+.db-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-state-error-secondary, var(--dsw-alias-border-l2));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-state-error-primary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.db-stop-btn:hover { background: var(--dsw-alias-state-error-tertiary, transparent); }
+.db-file-btn.is-locked {
+  border-style: dashed;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.72;
+}
+.db-spacer { flex: 1; }
+.db-status { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); flex: none; }
+.db-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); flex: none; }
+.db-dot.is-running { background: var(--dsw-alias-state-business-primary); animation: db-pulse 1.4s ease-in-out infinite; }
+.db-dot.is-warn { background: var(--dsw-alias-state-warn-primary); }
+.db-dot.is-ok { background: var(--dsw-alias-state-success-primary); }
+.db-dot.is-error { background: var(--dsw-alias-state-error-primary); }
+@keyframes db-pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+.db-ctx {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+  flex: none;
+}
+.db-ctx-mini { flex: none; width: 34px; height: 3px; border-radius: 2px; background: var(--dsw-alias-border-l2); overflow: hidden; }
+.db-ctxfill { display: block; height: 100%; border-radius: 2px; }
+.db-time { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size: 11px; flex: none; }
+.db-task {
+  margin-top: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+}
+.db-task.is-clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.db-task-toggle {
+  margin-top: 2px;
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-progress {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+.db-progress .db-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid var(--dsw-alias-border-l3);
+  border-top-color: var(--dsw-alias-state-business-primary);
+  animation: db-spin .9s linear infinite;
+}
+@keyframes db-spin { to { transform: rotate(360deg) } }
+.db-report {
+  margin-top: 10px;
+  border-top: 1px dashed var(--dsw-alias-border-l2);
+  padding-top: 9px;
+}
+.db-report-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-report-head:hover { color: var(--dsw-alias-label-primary); }
+.db-report-head strong { color: var(--dsw-alias-state-business-primary); font-weight: 600; }
+.db-report-head .db-chevron { margin-left: auto; }
+.db-report-wrap { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .22s cubic-bezier(.2,.7,.3,1), opacity .16s ease; }
+.db-report.is-collapsed .db-report-wrap { grid-template-rows: 0fr; opacity: 0; }
+.db-report-inner { min-height: 0; overflow: hidden; }
+.db-report-body { margin-top: 6px; font-size: 13px; color: var(--dsw-alias-label-primary); }
+/* The native Markdown sheet is tuned for a full conversation column; shorten
+   its block rhythm so a card reply keeps the board's density. */
+.db-report-md > div { font-size: 13px; line-height: 1.6; }
+.db-report-md :is(p, ul, ol, blockquote, pre) { margin: 6px 0; }
+.db-report-md :is(ul, ol) { padding-left: 18px; }
+.db-report-md :is(h1, h2, h3, h4, h5, h6) { margin: 10px 0 6px; font-size: 14px; line-height: 1.4; }
+.db-report-md hr { margin: 10px 0; }
+.db-report-md .md-code-block { margin: 6px 0; }
+.db-report-md :is(th, td) { padding: 6px 8px; }
+.db-prose { white-space: pre-wrap; word-break: break-word; }
+.db-prose + .db-prose { margin-top: 6px; }
+.db-code {
+  margin: 8px 0;
+  padding: 9px 11px;
+  overflow: auto;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.db-error-text {
+  margin-top: 9px;
+  padding: 7px 10px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-state-error-tertiary, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.db-actions { display: flex; align-items: center; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+/* Card actions are real buttons: an outline pill reads as clickable where bare
+   text on the card background reads as a label. Text color stays the secondary
+   ink the card already uses. */
+.db-actions .db-btn {
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  background: var(--dsw-alias-button-ghost-active-fill, var(--dsw-alias-bg-overlay));
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  line-height: 18px;
+  transition: border-color .16s ease, background .16s ease, color .16s ease;
+}
+.db-actions .db-btn:hover {
+  border-color: var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-button-ghost-active-hover, var(--dsw-alias-bg-overlay));
+  color: var(--dsw-alias-label-primary);
+}
+.db-actions .db-btn.is-quiet { color: var(--dsw-alias-label-tertiary); }
+.db-actions .db-btn.is-quiet:hover { color: var(--dsw-alias-label-primary); }
+.db-actions .db-btn.is-primary {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-primary);
+  color: #fff;
+}
+.db-actions .db-btn.is-primary:hover { color: #fff; }
+.db-actions .db-btn.is-danger:hover {
+  border-color: var(--dsw-alias-state-error-secondary, var(--dsw-alias-border-l4));
+  background: var(--dsw-alias-state-error-tertiary, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-state-error-primary);
+}
+/* Fork confirmation: a small bubble pinned to the fork button. It is portaled
+   to <body> because the feed clips anything positioned past a card's edge, and
+   it carries an arrow so it stays attached to the button it belongs to. */
+.db-fork-wrap { display: inline-flex; }
+.db-actions .db-btn.is-open { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-primary); }
+.db-confirm {
+  position: fixed;
+  z-index: 60;
+  box-sizing: border-box;
+  width: 272px;
+  max-width: calc(100vw - 24px);
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  /* A solid surface, not the translucent menu fill the pickers use: this bubble
+     is small and carries a warning, so text behind it must not read through. */
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, .16));
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 1.55;
+  animation: db-popup-in .14s cubic-bezier(.2,.7,.3,1) both;
+}
+.db-confirm-arrow {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  background: var(--dsw-alias-bg-layer-1);
+  transform: rotate(45deg);
+}
+.db-confirm.is-above .db-confirm-arrow {
+  bottom: -5px;
+  border-right: 1px solid var(--dsw-alias-border-l2);
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+.db-confirm.is-below .db-confirm-arrow {
+  top: -5px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+  border-left: 1px solid var(--dsw-alias-border-l2);
+}
+.db-confirm-text { display: flex; flex-direction: column; gap: 3px; }
+.db-confirm-warn { color: var(--dsw-alias-state-error-primary); font-weight: 600; }
+.db-confirm-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 10px; }
+.db-confirm-btn {
+  padding: 3px 10px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, color .16s ease;
+}
+.db-confirm-btn:hover {
+  border-color: var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.db-confirm-btn.is-primary { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-state-business-primary); color: #fff; }
+.db-confirm-btn.is-danger { border-color: var(--dsw-alias-state-error-primary); background: var(--dsw-alias-state-error-primary); color: #fff; }
+.db-confirm-btn.is-go { border-color: var(--dsw-alias-state-success-primary); background: var(--dsw-alias-state-success-primary); color: #fff; font-weight: 500; }
+.db-confirm-btn.is-primary:hover { background: var(--dsw-alias-state-business-primary); color: #fff; filter: brightness(1.06); }
+.db-confirm-btn.is-danger:hover { background: var(--dsw-alias-state-error-primary); color: #fff; filter: brightness(1.06); }
+.db-confirm-btn.is-go:hover { background: var(--dsw-alias-state-success-primary); color: #fff; filter: brightness(1.06); }
+.db-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.db-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-btn:disabled { opacity: .45; cursor: default; }
+.db-btn.is-primary {
+  background: var(--dsw-alias-state-business-primary);
+  border-color: var(--dsw-alias-state-business-primary);
+  color: #fff;
+}
+.db-btn.is-primary:hover { filter: brightness(1.05); color: #fff; }
+.db-btn.is-danger:hover { color: var(--dsw-alias-state-error-primary); }
+.db-btn.is-quiet { color: var(--dsw-alias-label-tertiary); }
+.db-reply { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.db-ta {
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+  color: inherit;
+  font: inherit;
+  line-height: 1.55;
+  padding: 7px 10px;
+  outline: none;
+}
+.db-ta:focus { border-color: var(--dsw-alias-state-business-primary); }
+.db-composer-wrap { position: relative; flex: none; }
+.db-toast {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 10px);
+  z-index: 25;
+  max-width: min(560px, calc(100% - 40px));
+  padding: 7px 13px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-toast-bg, var(--dsw-alias-bg-layer-1));
+  color: var(--dsw-alias-toast-label, var(--dsw-alias-label-primary));
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.16));
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+  animation: db-toast-in .2s cubic-bezier(.2,.7,.3,1) both;
+}
+@keyframes db-toast-in {
+  from { opacity: 0; transform: translate(-50%, 8px) }
+  to { opacity: 1; transform: translate(-50%, 0) }
+}
+.db-toast { transform: translateX(-50%); }
+/* The return control rides the composer card's own box: the same side clearance
+   and dock inset the input card uses, so the pill lines up with the card's inner
+   axis instead of sitting flush against the column edge. */
+.db-return-dock {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 2 * var(--dsh-composer-dock-inset, 8px));
+  max-width: calc(var(--dsh-composer-card-max-width, 952px) - 2 * var(--dsh-composer-dock-inset, 8px));
+  margin: 0 auto;
+  padding: 0 0 4px;
+}
+.db-return-error {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 11px;
+}
+.db-return-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 11px 4px 7px;
+  border: 1px solid var(--dsw-alias-state-business-primary);
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-primary);
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .24);
+}
+.db-return-btn:hover {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-primary);
+  color: #fff;
+  filter: brightness(1.08);
+}
+.db-composer { border-top: 1px solid var(--dsw-alias-border-l1); padding: 11px 28px 16px; background: var(--dsw-alias-bg-base); }
+.db-composer-box {
+  position: relative;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  padding: 8px 11px 6px;
+}
+.db-composer-box:focus-within { border-color: var(--dsw-alias-state-business-primary); }
+.db-composer-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 7px; }
+.db-target { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; margin-bottom: 4px; font-size: 11.5px; }
+.db-target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 4px 1px 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-tertiary, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-state-business-primary);
+}
+.db-target-chip.is-session { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }
+.db-target-chip button {
+  flex: none;
+  border: none;
+  background: none;
+  padding: 0 2px;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.1;
+  opacity: .55;
+}
+.db-target-chip button:hover { opacity: 1; }
+.db-target-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-target-session { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-target-wrap { position: relative; display: inline-flex; }
+.db-composer-ta {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 42px;
+  max-height: 180px;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.55;
+  padding: 2px 0;
+}
+.db-composer-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+/* Attach circle: the Session composer's own control — 28px, selector fill,
+   primary glyph — so the row opens the way the composer above it does. */
+.db-add {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-specific-selector);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+.db-add:hover { background: var(--dsw-alias-interactive-bg-hover-solid, var(--dsw-alias-bg-overlay)); }
+.db-controls { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.db-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 300px;
+  padding: 2px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color .16s ease;
+}
+.db-control.is-disabled { cursor: default; }
+.db-control:hover { border-color: var(--dsw-alias-border-l3); }
+.db-control:focus-within { border-color: var(--dsw-alias-state-business-primary); }
+.db-control svg { flex: none; opacity: .8; }
+.db-control-label { flex: none; color: var(--dsw-alias-label-tertiary); }
+/* The value is a real button so the popup has one keyboard anchor; it is the
+   trigger for the picker, never a native <select>. */
+.db-control-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 176px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+}
+.db-control.is-wide .db-control-btn { max-width: 236px; }
+.db-control-btn:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; }
+.db-control-btn:disabled .db-control-caret { opacity: .4; }
+.db-control-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-control-caret { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 9px; line-height: 1; }
+/* Picker popup: fixed and portaled to <body>, because the composer's own box
+   clips anything absolutely positioned past its edge. Its height is capped so
+   one long catalog scrolls inside the card instead of running off screen. */
+.db-popup {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  min-width: 240px;
+  max-width: min(360px, calc(100vw - 24px));
+  max-height: min(400px, calc(100vh - 24px));
+  padding: 4px;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1));
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, .16));
+  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  animation: db-popup-in .14s cubic-bezier(.2,.7,.3,1) both;
+}
+.db-popup.is-wide { width: min(380px, calc(100vw - 24px)); }
+@keyframes db-popup-in { from { opacity: 0; transform: translateY(4px) } to { opacity: 1; transform: none } }
+.db-popup-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  margin: 2px 2px 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-tertiary);
+}
+.db-popup-search:focus-within { border-color: var(--dsw-alias-state-business-primary); }
+.db-popup-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+}
+.db-popup-search button {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-popup-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.db-popup-group {
+  padding: 6px 8px 3px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: .02em;
+}
+.db-popup-empty { padding: 10px 8px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; text-align: center; }
+.db-popup-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 7px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-popup-row:hover:not(:disabled), .db-popup-row:focus-visible, .db-popup-row.is-active { background: var(--dsw-alias-interactive-bg-hover); }
+.db-popup-row:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; }
+.db-popup-check { flex: none; width: 12px; color: var(--dsw-alias-state-business-primary); font-size: 11px; }
+.db-popup-main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 1px; }
+.db-popup-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-popup-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-popup-meta { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-popup-hint { flex: none; padding: 4px 8px 2px; border-top: 1px solid var(--dsw-alias-border-l1); margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-modes { display: inline-flex; padding: 2px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-base); border: 1px solid var(--dsw-alias-border-l2); }
+.db-mode {
+  padding: 2px 9px;
+  border: none;
+  border-radius: var(--dsw-radius-xs, 3px);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-mode.is-active { background: var(--dsw-alias-button-ghost-active-fill, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-label-primary); }
+.db-hint { flex: 1; min-width: 120px; color: var(--dsw-alias-label-tertiary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-hint.is-warn { color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary)); }
+.db-mention {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: 320px;
+  max-height: 320px;
+  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1));
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0,0,0,.16));
+  z-index: 30;
+}
+.db-mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-mention-item.is-active, .db-mention-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.db-mention-empty { padding: 10px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.db-mention-foot { padding: 5px 8px 2px; color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size: 10.5px; border-top: 1px solid var(--dsw-alias-border-l1); margin-top: 3px; }
+.db-mention-crumb { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 5px; padding: 4px 8px; margin-bottom: 2px; border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-mention-up { display: inline-flex; align-items: center; justify-content: center; flex: none; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }
+.db-mention-up:hover { color: var(--dsw-alias-label-primary); }
+.db-mention-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.db-mention-section {
+  padding: 5px 8px 3px;
+  color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary));
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+.db-mention-item.is-session { align-items: flex-start; }
+.db-mention-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.db-mention-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-mention-sub { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-mention-meta { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; flex: none; }
+.db-mention-ctx { color: var(--dsw-alias-label-secondary); }
+.db-mention-glyph { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 14px; color: var(--dsw-alias-label-tertiary); }
+.db-mention-glyph.is-slash { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 600; }
+.db-mention-item.is-command .db-mention-title,
+.db-mention-item.is-skill .db-mention-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+.db-mention-hint { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px; border-radius: 3px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }
+.db-mention-tag { flex: none; padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 3px; color: var(--dsw-alias-label-tertiary); font-size: 9.5px; }
+.db-picker {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: 380px;
+  max-height: 320px;
+  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1));
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0,0,0,.16));
+  z-index: 30;
+}
+.db-picker-target {
+  display: flex;
+  flex-direction: column;
+  left: 0;
+  right: auto;
+  width: 420px;
+  max-width: calc(100vw - 32px);
+  max-height: 380px;
+  padding: 0;
+  overflow: hidden;
+}
+.db-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  margin: 6px 6px 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-tertiary);
+}
+.db-picker-search:focus-within { border-color: var(--dsw-alias-state-business-primary); }
+.db-picker-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+}
+.db-picker-search button {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-picker-note {
+  flex: none;
+  padding: 0 10px 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10.5px;
+}
+.db-picker-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 4px 4px;
+}
+.db-picker-more {
+  flex: none;
+  margin: 0 6px 6px;
+  padding: 5px 8px;
+  border: 1px dashed var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-picker-more:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-target-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 320px;
+  padding: 3px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-target-btn:hover { border-color: var(--dsw-alias-border-l3); }
+/* Handoff rides the target row: a pill next to the workspace chip, sized and
+   padded like it, so "which session this comes from" reads in one line. */
+.db-handoff-wrap { position: relative; display: inline-flex; min-width: 0; max-width: 100%; }
+.db-handoff-chip {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 300px;
+  padding: 1px 4px 1px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-secondary);
+}
+.db-handoff-chip:hover { color: var(--dsw-alias-label-primary); }
+.db-handoff-chip.is-off { border: 1px dashed var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-tertiary); }
+.db-handoff-chip.is-off:hover { border-color: var(--dsw-alias-border-l3); color: var(--dsw-alias-label-secondary); }
+.db-handoff-chip.is-error { border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
+.db-handoff-chip.is-busy { opacity: .75; }
+.db-handoff-chip svg { flex: none; }
+.db-handoff-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 260px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.db-handoff-x {
+  flex: none;
+  padding: 0 2px 0 3px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  opacity: .55;
+  cursor: pointer;
+}
+.db-handoff-x:hover { opacity: 1; color: var(--dsw-alias-state-error-primary); }
+.db-handoff-act {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 0 3px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  opacity: .6;
+  cursor: pointer;
+}
+.db-handoff-act:hover { opacity: 1; color: var(--dsw-alias-label-primary); }
+.db-handoff-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-handoff-menu { left: 0; right: auto; width: 380px; max-height: 360px; }
+.db-handoff-preview { width: min(720px, 100%); max-height: min(84vh, 760px); }
+.db-handoff-preview-text {
+  flex: 1;
+  min-height: 320px;
+  margin: 0;
+  padding: 12px 16px;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+.db-handoff-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-handoff-item:hover, .db-handoff-item.is-active { background: var(--dsw-alias-interactive-bg-hover); }
+.db-handoff-item.is-active .db-mention-title { color: var(--dsw-alias-state-business-primary); }
+.db-target-btn-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.db-target-btn-meta { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; flex: none; }
+.db-caret { color: var(--dsw-alias-label-tertiary); font-size: 9px; flex: none; }
+.db-badge.is-quiet { color: var(--dsw-alias-label-tertiary); border-color: var(--dsw-alias-border-l1); max-width: 200px; }
+.db-pending {
+  margin-top: 9px;
+  padding: 9px 11px;
+  border: 1px solid var(--dsw-alias-state-warn-secondary, var(--dsw-alias-border-l2));
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-state-warn-tertiary, var(--dsw-alias-bg-base));
+}
+.db-pending-head { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary)); font-size: 11.5px; font-weight: 600; }
+.db-pending-head .db-spacer { flex: 1; }
+.db-pending-count { font-weight: 500; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-pending-title { margin-top: 5px; font-size: 12.5px; color: var(--dsw-alias-label-primary); word-break: break-word; }
+.db-pending-text { margin-top: 3px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; }
+.db-pending-note { margin-top: 5px; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.db-pending-q + .db-pending-q { margin-top: 9px; }
+.db-pending-detail {
+  margin-top: 5px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 7px 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+}
+.db-pending-detail.is-clamped { max-height: 78px; overflow: hidden; }
+.db-pending-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.db-pending.is-quiet { background: transparent; border-style: dashed; }
+.db-q { margin-top: 4px; }
+.db-q-head { display: flex; align-items: center; gap: 8px; min-height: 18px; }
+.db-q-progress { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; word-spacing: -2px; }
+.db-q-header { color: var(--dsw-alias-label-tertiary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-q-question { margin-top: 4px; font-size: 13px; color: var(--dsw-alias-label-primary); white-space: pre-wrap; word-break: break-word; }
+.db-q-detail {
+  margin-top: 6px;
+  max-height: 200px;
+  overflow: auto;
+  padding: 7px 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.db-q-detail.is-clamped { max-height: 84px; overflow: hidden; }
+.db-q-options { display: flex; flex-direction: column; gap: 1px; margin-top: 7px; }
+.db-q-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px 8px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-q-option:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.db-q-option.is-active { background: var(--dsw-alias-interactive-bg-hover); }
+.db-q-index {
+  display: grid;
+  place-items: center;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  border-radius: var(--dsw-radius-xs, 3px);
+  background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base));
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+.db-q-option.is-active .db-q-index { background: var(--dsw-alias-state-business-primary); color: #fff; }
+.db-q-label { flex: 1; min-width: 0; word-break: break-word; }
+.db-q-desc { display: block; margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; white-space: pre-wrap; }
+.db-q-custom {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 7px;
+  padding: 7px 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.db-q-custom:focus { border-color: var(--dsw-alias-state-business-primary); }
+.db-q-pager { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
+.db-attach-rail { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+.db-attach {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 3px 6px 3px 4px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+}
+.db-attach-thumb { width: 24px; height: 24px; object-fit: cover; border-radius: var(--dsw-radius-xs, 3px); flex: none; }
+.db-attach-glyph { flex: none; opacity: .7; margin: 0 2px; }
+.db-attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-attach-size { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; flex: none; }
+.db-attach-remove {
+  flex: none;
+  padding: 0 2px;
+  border: none;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-attach-remove:hover { color: var(--dsw-alias-state-error-primary); }
+.db-attach-btn { padding: 4px 7px; }
+.db-attach-summary { display: flex; align-items: center; gap: 6px; margin-top: 7px; flex-wrap: wrap; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.db-attach-label { flex: none; }
+.db-attach-summary .db-attach-name { max-width: 160px; }
+.db-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: default;
+}
+.db-attach-chip.is-image { cursor: zoom-in; }
+.db-attach-chip:hover { border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-attach-chip .db-attach-name { max-width: 140px; }
+.db-preview {
+  position: fixed;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 340px;
+  padding: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-prominent, 0 10px 30px rgba(0, 0, 0, .2));
+  pointer-events: none;
+  animation: db-preview-in .14s ease both;
+}
+@keyframes db-preview-in { from { opacity: 0; transform: translateY(3px) } to { opacity: 1; transform: none } }
+.db-preview.is-above { translate: 0 -100%; }
+.db-preview img {
+  display: block;
+  max-width: 324px;
+  max-height: 220px;
+  border-radius: var(--dsw-radius-xs, 3px);
+  object-fit: contain;
+  background: var(--dsw-alias-bg-base);
+}
+.db-preview-meta { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-preview.is-empty { max-width: 260px; gap: 5px; padding: 9px 11px; }
+.db-preview-note { color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 1.55; }
+.db-preview-meta .db-preview-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary); }
+.db-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-tertiary);
+  text-align: center;
+  padding: 40px 20px;
+}
+.db-empty strong { color: var(--dsw-alias-label-secondary); font-size: 14px; font-weight: 600; }
+.db-empty.is-inline { padding: 22px 0; gap: 2px; font-size: 12px; }
+/* Bottom-right overview: counts on top, live machine readings below. */
+/* Docked under the feed, right-aligned: a floating panel here would sit on top
+   of the card's own bottom-right actions, which is exactly where 停止本轮 lives. */
+/* The dock shares the composer's own card width axis, so the overview's right
+   edge lands on the task composer's right edge instead of on the feed's. The
+   extra side clearance keeps the dock's padding from re-insetting the card
+   inside that axis. */
+.db-overview-dock {
+  display: flex;
+  justify-content: center;
+  flex: none;
+  padding: 0 10px 10px;
+  box-sizing: border-box;
+}
+.db-overview-dock > * {
+  width: min(calc(var(--dsh-composer-card-max-width, 952px) + 2 * var(--dsh-composer-side-clearance, 16px)), 100%);
+  max-width: 100%;
+  display: flex;
+  justify-content: flex-end;
+}
+.db-overview {
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: 100%;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-prominent, 0 10px 30px rgba(0, 0, 0, .18));
+  overflow: hidden;
+  animation: db-overview-in .18s cubic-bezier(.2,.7,.3,1) both;
+}
+@keyframes db-overview-in { from { opacity: 0; transform: translateY(6px) } to { opacity: 1; transform: none } }
+.db-overview.is-collapsed { width: auto; max-width: 100%; }
+.db-overview-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.db-overview-head:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.db-overview-head:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.db-overview-head strong { font-size: 12px; font-weight: 500; white-space: nowrap; }
+.db-overview-head .db-zone-count { line-height: 15px; }
+.db-overview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 6px 12px 10px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.db-chart { display: flex; align-items: flex-end; gap: 10px; height: 62px; flex: none; }
+.db-chart-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 3px; height: 100%; min-width: 0; }
+.db-chart-value { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); line-height: 1; }
+.db-chart-bar {
+  width: 100%;
+  max-width: 40px;
+  min-height: 4px;
+  border-radius: 4px 4px 2px 2px;
+  transition: height .3s cubic-bezier(.2,.7,.3,1);
+}
+.db-chart-label { max-width: 100%; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.db-settings {
+  position: absolute;
+  top: 58px;
+  right: 28px;
+  width: 396px;
+  max-height: calc(100% - 88px);
+  overflow: auto;
+  padding: 0;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-prominent, 0 10px 30px rgba(0,0,0,.18));
+  z-index: 40;
+  animation: db-settings-in .18s cubic-bezier(.2,.7,.3,1) both;
+}
+@keyframes db-settings-in {
+  from { opacity: 0; transform: translateY(-6px) scale(.99) }
+  to { opacity: 1; transform: none }
+}
+.db-settings-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 14px 11px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.db-settings-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-overlay);
+  color: var(--dsw-alias-label-secondary);
+}
+.db-settings-titles { display: flex; flex-direction: column; min-width: 0; }
+.db-settings-titles strong { font-size: 13px; font-weight: 500; }
+.db-settings-titles span { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-settings-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-left: auto;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-settings-close:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-settings-body { display: flex; flex-direction: column; gap: 13px; padding: 13px 14px 14px; }
+.db-settings-note { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 1.5; }
+.db-field { display: flex; flex-direction: column; gap: 6px; }
+.db-field-label { color: var(--dsw-alias-label-secondary); font-size: 11.5px; font-weight: 500; }
+.db-field-label small { margin-left: 5px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; font-weight: 400; }
+.db-field input[type=number], .db-field select, .db-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  outline: none;
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.db-field select { cursor: pointer; }
+.db-field input[type=number]:hover, .db-field select:hover, .db-field textarea:hover { border-color: var(--dsw-alias-border-l3); }
+.db-field input[type=number]:focus, .db-field select:focus, .db-field textarea:focus {
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 3px var(--dsw-alias-state-business-tertiary, transparent);
+}
+.db-field textarea {
+  min-height: 108px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+.db-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-base);
+  align-self: flex-start;
+}
+.db-seg button {
+  padding: 3px 13px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background .16s ease, color .16s ease;
+}
+.db-seg button:hover { color: var(--dsw-alias-label-primary); }
+.db-seg button.is-active { background: var(--dsw-alias-state-business-primary); color: #fff; }
+.db-settings-foot {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.db-icon { display: inline-flex; align-items: center; justify-content: center; position: relative; }
+.db-icon-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 2px var(--dsw-alias-bg-base);
+}
+.db-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  background: var(--dsw-alias-bg-mask-3, rgba(0, 0, 0, 0.42));
+  animation: db-mask-in .18s ease both;
+}
+.db-modal-mask.is-closing { animation: db-mask-out .16s ease both; }
+.db-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(860px, 100%);
+  max-height: min(78vh, 720px);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.28));
+  overflow: hidden;
+  animation: db-dialog-in .2s cubic-bezier(.2,.7,.3,1) both;
+}
+.db-modal-mask.is-closing .db-modal { animation: db-dialog-out .16s ease both; }
+.db-modal-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.db-modal-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-primary);
+}
+.db-modal-titles { display: flex; flex-direction: column; min-width: 0; }
+.db-modal-titles strong { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-modal-titles span { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-modal-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-modal-close:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-modal-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 10px 16px 0;
+  padding: 5px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-tertiary);
+}
+.db-modal-search:focus-within { border-color: var(--dsw-alias-state-business-primary); }
+.db-modal-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12.5px; }
+.db-modal-search button { border: 0; background: none; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 14px; line-height: 1; padding: 0 2px; cursor: pointer; }
+.db-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  gap: 8px;
+  min-height: 120px;
+  padding: 12px 16px;
+  overflow: auto;
+}
+.db-modal-empty { grid-column: 1 / -1; padding: 40px 0; text-align: center; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.db-thumb {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+  color: inherit;
+  transition: border-color .15s ease, transform .15s ease, box-shadow .15s ease;
+}
+.db-thumb:hover { border-color: var(--dsw-alias-state-business-primary); transform: translateY(-1px); box-shadow: var(--dsw-elevation-soft); }
+.db-thumb-open {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.db-thumb-open:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.db-thumb-restore {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 16px;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, color .15s ease;
+}
+.db-thumb-restore:hover {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.db-thumb-top { padding-right: 56px; display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-thumb-title { font-size: 12.5px; font-weight: 500; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.db-thumb-snippet { color: var(--dsw-alias-label-tertiary); font-size: 11px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.db-modal-foot { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-top: 1px solid var(--dsw-alias-border-l1); color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+@keyframes db-mask-in { from { opacity: 0 } to { opacity: 1 } }
+@keyframes db-mask-out { from { opacity: 1 } to { opacity: 0 } }
+@keyframes db-dialog-in { from { opacity: 0; transform: translateY(10px) scale(.985) } to { opacity: 1; transform: none } }
+@keyframes db-dialog-out { from { opacity: 1; transform: none } to { opacity: 0; transform: translateY(6px) scale(.99) } }
+@media (max-width: 1180px) {
+  .db-zone-note { display: none; }
+}
+@media (max-width: 860px) {
+  .db-zone, .db-folders { padding-left: 16px; padding-right: 16px; }
+  .db-head, .db-feed, .db-composer, .db-feedzone > .db-zone-head { padding-left: 16px; padding-right: 16px; }
+  .db-search { width: 132px; }
+  .db-settings { right: 16px; width: calc(100% - 32px); }
+  .db-overview-dock { padding: 0 10px 8px; }
+  .db-overview { width: 100%; max-width: 320px; }
+  .db-modal-mask { padding: 12px; }
+  .db-modal { max-height: 86vh; }
+  .db-modal-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+}
+`
+
+/**
+ * Install the panel's stylesheet, replacing an older copy in place.
+ *
+ * A client-plugin reload re-runs `apply()` in the same document; returning
+ * early on the existing tag would leave the previous version's CSS paired with
+ * the new markup, which is exactly how new elements end up unstyled until a
+ * full page refresh.
+ */
+function installStyles(): void {
+  if (typeof document === 'undefined') return
+  const existing = document.querySelector<HTMLStyleElement>('style[data-dsh-plugin="dsh-dispatch-board"]')
+  if (existing) {
+    if (existing.textContent !== CSS) existing.textContent = CSS
+    return
+  }
+  const style = document.createElement('style')
+  style.dataset.dshPlugin = 'dsh-dispatch-board'
+  style.textContent = CSS
+  document.head.appendChild(style)
+}
+
+// ---------------------------------------------------------------------------
+// UI helpers
+// ---------------------------------------------------------------------------
+
+function statusLabel(status: Status, t: Locale): string {
+  switch (status) {
+    case 'queued': return t('queued')
+    case 'running': return t('running')
+    case 'needs-input': return t('needsInput')
+    case 'done': return t('done')
+    case 'failed': return t('failed')
+    case 'stopped': return t('stopped')
+  }
+}
+
+function statusClass(status: Status): string {
+  switch (status) {
+    case 'running': return 'is-running'
+    case 'needs-input': return 'is-warn'
+    case 'done': return 'is-ok'
+    case 'failed': return 'is-error'
+    default: return ''
+  }
+}
+
+/** Localized chrome the Markdown renderer needs for code fences and footnotes. */
+interface MarkdownLabels {
+  code: {
+    copyLabel: string
+    copiedLabel: string
+    toolbarLabels: { codeLabel: string; wrapLabel: string; unwrapLabel: string }
+  }
+  footnotes: string
+}
+
+/** Rewrites one authored image destination to a displayable URL. */
+interface MarkdownPathImages {
+  /** @param value - the destination exactly as written in the Markdown source. */
+  resolve(value: string): string | undefined
+}
+
+interface MarkdownTextProps {
+  text: string
+  labels: MarkdownLabels
+  pathImages?: MarkdownPathImages
+}
+
+type MarkdownTextComponent = React.ComponentType<MarkdownTextProps>
+
+/**
+ * The shell's Markdown renderer, when this deployment exposes the platform
+ * module. Without it the card keeps the plain-text fallback below.
+ */
+const MarkdownText: MarkdownTextComponent | null = (() => {
+  try {
+    const primitives = require('@deepseek-ai/dsh-client-ui-primitives') as { MarkdownText?: MarkdownTextComponent }
+    return primitives.MarkdownText ?? null
+  } catch {
+    return null // No primitives entry in the module table; the reply still renders as text.
+  }
+})()
+
+/**
+ * Address an authored local image through the Host's authenticated file route,
+ * matching how the native chat resolves absolute Markdown image paths.
+ * @param value - authored destination; query and fragment suffixes are ignored.
+ * @returns a displayable URL, or undefined for unsupported transports and paths.
+ */
+function localImageUrl(value: string): string | undefined {
+  let path: string
+  try { path = decodeURIComponent(value.split(/[?#]/u)[0] ?? '') }
+  catch { return undefined } // Malformed URL escapes cannot identify a file.
+  const base = document.baseURI
+  if ((!/^https?:/u.test(base) && !base.startsWith('dsh-app://app/'))
+    || (!path.startsWith('/') && !/^[A-Za-z]:[/\\]/u.test(path))
+    || /^[/\\]{2}/u.test(path)
+    || /[\u0000-\u001f\u007f]/u.test(path)) return undefined
+  return new URL(`api/file?path=${encodeURIComponent(path)}`, base).href
+}
+
+const PATH_IMAGES: MarkdownPathImages = { resolve: localImageUrl }
+
+/**
+ * Build the renderer's chrome copy for one locale revision.
+ * @param t - panel locale lookup.
+ * @returns labels for code-fence controls and footnotes.
+ */
+function markdownLabels(t: Locale): MarkdownLabels {
+  return {
+    code: {
+      copyLabel: t('mdCopy'),
+      copiedLabel: t('mdCopied'),
+      toolbarLabels: { codeLabel: t('mdCode'), wrapLabel: t('mdWrap'), unwrapLabel: t('mdUnwrap') },
+    },
+    footnotes: t('mdFootnotes'),
+  }
+}
+
+/**
+ * Render the turn's final assistant text.
+ *
+ * The native chat renders this text as GFM Markdown; the card reuses the
+ * shell's renderer when it is available so headings, lists, tables, code and
+ * absolute-path images look the same here. A shell without the platform module
+ * falls back to plain text with fenced code blocks.
+ */
+function ReportBody({ text, t }: { text: string; t: Locale }) {
+  const labels = useMemo(() => markdownLabels(t), [t])
+  if (MarkdownText !== null) {
+    return (
+      <div className="db-report-body db-report-md">
+        <MarkdownText text={text} labels={labels} pathImages={PATH_IMAGES} />
+      </div>
+    )
+  }
+  const parts = String(text).split('```')
+  return (
+    <div className="db-report-body">
+      {parts.map((part, index) => index % 2 === 1
+        ? <pre key={index} className="db-code">{part.replace(/^[A-Za-z0-9_+-]*\n/, '')}</pre>
+        : (part.trim().length > 0 ? <div key={index} className="db-prose">{part}</div> : null))}
+    </div>
+  )
+}
+
+function ContextMeter({ session, t, compact }: { session: SessionRow | undefined; t: Locale; compact?: boolean }) {
+  const context = contextOf(session)
+  if (!context) {
+    return <span className="db-ctx" title={t('ctxLabel')}>{compact ? null : `${t('ctxLabel')} —`}</span>
+  }
+  const tone = contextTone(context.percent)
+  return (
+    <span className="db-ctx" title={`${t('ctxLabel')} ${context.percent}% (${Math.round(context.used / 1000)}k / ${Math.round(context.window / 1000)}k)`}>
+      {compact ? null : <span className="db-ctx-mini"><span className="db-ctxfill" style={{ width: `${context.percent}%`, background: tone }} /></span>}
+      <span style={{ color: tone }}>{context.percent}%</span>
+    </span>
+  )
+}
+
+/** Subscribe to a Session pending-interaction object without trusting its shape. */
+function usePendingState(pending: any): any {
+  const subscribe = useMemo(
+    () => (listener: () => void) => {
+      try {
+        return typeof pending?.subscribe === 'function' ? pending.subscribe(listener) : () => {}
+      } catch {
+        return () => {}
+      }
+    },
+    [pending],
+  )
+  const read = useMemo(
+    () => () => {
+      try {
+        return typeof pending?.getSnapshot === 'function' ? pending.getSnapshot() : null
+      } catch {
+        return null
+      }
+    },
+    [pending],
+  )
+  return useSyncExternalStore(subscribe, read, read)
+}
+
+/** One choice row of the session question card: numbered, or checkboxed when multi-select. */
+function QuestionOption(props: {
+  index: number
+  label: string
+  description?: string
+  active: boolean
+  multi: boolean
+  onClick: () => void
+}) {
+  const { index, label, description, active, multi, onClick } = props
+  return (
+    <button
+      type="button"
+      className={`db-q-option${active ? ' is-active' : ''}`}
+      aria-pressed={active}
+      onClick={onClick}
+    >
+      <span className="db-q-index" aria-hidden>{multi ? (active ? '✓' : '') : index + 1}</span>
+      <span className="db-q-label">
+        {label}
+        {description ? <span className="db-q-desc">{description}</span> : null}
+      </span>
+    </button>
+  )
+}
+
+/**
+ * Pending question batch, one question at a time.
+ *
+ * The Session composer asks its questions one per card with the same numbered
+ * option rows and a 上一题/下一题 pager; a batch spread out at once in the
+ * dispatch card would answer the same protocol in a different shape, so this
+ * mirrors that card and submits the whole batch only from the last question.
+ */
+function QuestionSteps(props: { thread: Thread; pending: any; board: Board; t: Locale }) {
+  const { thread, pending, board, t } = props
+  const questions: any[] = Array.isArray(pending?.questions) ? pending.questions : []
+  const [index, setIndex] = useState(0)
+  const [selected, setSelected] = useState<Record<string, string[]>>({})
+  const [custom, setCustom] = useState<Record<string, string>>({})
+  const [openDetail, setOpenDetail] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const total = questions.length
+  const current = questions[Math.min(index, Math.max(0, total - 1))]
+  if (current === undefined) return null
+
+  const active = selected[current.id] ?? []
+  const multi = current?.multiSelect === true
+  const options: any[] = Array.isArray(current?.options) ? current.options : []
+  const detail = typeof current?.detail === 'string' ? current.detail : ''
+  const answered = (question: any): boolean =>
+    (selected[question?.id]?.length ?? 0) > 0 || (custom[question?.id] ?? '').trim().length > 0
+  const allAnswered = total > 0 && questions.every(answered)
+
+  const pick = (label: string): void => {
+    setSelected((previous) => {
+      const picks = previous[current.id] ?? []
+      const next = multi
+        ? (picks.includes(label) ? picks.filter(item => item !== label) : [...picks, label])
+        : [label]
+      return { ...previous, [current.id]: next }
+    })
+  }
+
+  const submit = (): void => {
+    if (!allAnswered || busy) return
+    const batch = questions.map((question) => {
+      const text = (custom[question.id] ?? '').trim()
+      const picks = selected[question.id] ?? []
+      return { id: String(question.id), selected: picks, ...(text.length > 0 ? { custom: text } : {}) }
+    })
+    setBusy(true)
+    void board.answerQuestion(thread, pending, batch).finally(() => { setBusy(false) })
+  }
+
+  const last = index >= total - 1
+
+  return (
+    <div className="db-q">
+      <div className="db-q-head">
+        {total > 1 ? <span className="db-q-progress">{t('stepProgress', { index: index + 1, total })}</span> : null}
+        {current.header ? <span className="db-q-header">{current.header}</span> : null}
+      </div>
+      <div className="db-q-question">{current.question}</div>
+      {detail.length > 0 ? (
+        <>
+          <div className={`db-q-detail${openDetail ? '' : ' is-clamped'}`}>{detail}</div>
+          {detail.length > 260 ? (
+            <button className="db-task-toggle" onClick={() => setOpenDetail(value => !value)}>
+              {openDetail ? t('collapse') : t('expand')}
+            </button>
+          ) : null}
+        </>
+      ) : null}
+      {options.length > 0 ? (
+        <div className="db-q-options">
+          {options.map((option, optionIndex) => (
+            <QuestionOption
+              key={String(option?.label)}
+              index={optionIndex}
+              label={String(option?.label ?? '')}
+              {...typeof option?.description === 'string' ? { description: option.description } : {}}
+              active={active.includes(option?.label)}
+              multi={multi}
+              onClick={() => pick(String(option?.label))}
+            />
+          ))}
+        </div>
+      ) : null}
+      <input
+        className="db-q-custom"
+        value={custom[current.id] ?? ''}
+        placeholder={t('answerCustom')}
+        onChange={event => setCustom(previous => ({ ...previous, [current.id]: event.target.value }))}
+        onKeyDown={(event) => { if (event.key === 'Enter' && last) submit() }}
+      />
+      <div className="db-q-pager">
+        {index > 0 ? (
+          <button className="db-btn" onClick={() => setIndex(value => Math.max(0, value - 1))}>{t('stepPrev')}</button>
+        ) : null}
+        <span className="db-spacer" />
+        <button className="db-btn is-quiet" onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}>
+          {t('answerOpen')}
+        </button>
+        {last ? (
+          <button className="db-btn is-primary" disabled={!allAnswered || busy} onClick={submit}>{t('answerSubmit')}</button>
+        ) : (
+          <button className="db-btn is-primary" disabled={!answered(current)} onClick={() => setIndex(value => value + 1)}>
+            {t('stepNext')}
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The pending approval or question of one thread, answerable in place.
+ *
+ * Answering settles the same forwarded request the Session composer shows, so
+ * the card and the Session never disagree: whichever surface answers first
+ * clears both.
+ */
+function PendingBlock(props: { thread: Thread; pending: any; board: Board; t: Locale }) {
+  const { thread, pending, board, t } = props
+  const snapshot = usePendingState(pending)
+  const kind = typeof pending?.kind === 'string' ? pending.kind : ''
+  const remaining = snapshot?.countdown?.remainingMs
+  const countdown = typeof remaining === 'number' ? t('pendingCountdown', { time: countdownText(remaining) }) : null
+  const openSession = (): void => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }
+
+  if (kind === 'approval') {
+    const answerable = pending?.answerable !== false
+    const reason = pendingReasonOf(pending, board.ctx)
+    return (
+      <div className="db-pending">
+        <div className="db-pending-head">
+          <span className="db-dot is-warn" />
+          <span>{t('needsApproval')}</span>
+          <span className="db-spacer" />
+          {countdown ? <span className="db-pending-count">{countdown}</span> : null}
+        </div>
+        <div className="db-pending-title">{t('approvalTitle', { tool: String(pending?.toolName ?? '—') })}</div>
+        {reason ? <div className="db-pending-text">{reason}</div> : null}
+        <div className="db-pending-actions">
+          <button className="db-btn is-primary" disabled={!answerable} onClick={() => { void board.answerApproval(thread, pending, 'allowed-once') }}>
+            {t('allowOnce')}
+          </button>
+          <button className="db-btn is-danger" disabled={!answerable} onClick={() => { void board.answerApproval(thread, pending, 'rejected') }}>
+            {t('reject')}
+          </button>
+          <span className="db-spacer" />
+          <button className="db-btn is-quiet" onClick={openSession}>{t('answerOpen')}</button>
+        </div>
+      </div>
+    )
+  }
+
+  if (kind === 'question' || kind === 'plan-review') {
+    return (
+      <div className="db-pending">
+        <div className="db-pending-head">
+          <span className="db-dot is-warn" />
+          <span>{t('needsAnswer')}</span>
+          <span className="db-spacer" />
+          {countdown ? <span className="db-pending-count">{countdown}</span> : null}
+        </div>
+        <QuestionSteps key={String(pending?.key ?? 'question')} thread={thread} pending={pending} board={board} t={t} />
+      </div>
+    )
+  }
+
+  return (
+    <div className="db-pending">
+      <div className="db-pending-head">
+        <span className="db-dot is-warn" />
+        <span>{t('needsInput')}</span>
+        <span className="db-spacer" />
+        {countdown ? <span className="db-pending-count">{countdown}</span> : null}
+      </div>
+      <div className="db-pending-note">{t('pendingWaiting')}</div>
+      <div className="db-pending-actions">
+        <button className="db-btn" onClick={openSession}>{t('answerOpen')}</button>
+      </div>
+    </div>
+  )
+}
+
+/** Model glyph: the rotating cube the shell uses for model selection. */
+function ModelGlyph({ size = 11 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Z" />
+      <path d="m4 7.5 8 4.5 8-4.5M12 12v9" />
+    </svg>
+  )
+}
+
+/** Permission glyph: the shield the permission presets use. */
+function ShieldGlyph({ size = 11 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 3 5 6v5c0 4.5 3 7.6 7 10 4-2.4 7-5.5 7-10V6Z" />
+      <path d="m9 11.5 2 2 4-4" />
+    </svg>
+  )
+}
+
+/** Reasoning-effort glyph: a gauge, the shell's own effort affordance. */
+function EffortGlyph({ size = 11 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M4 18a8 8 0 1 1 16 0" />
+      <path d="m12 14 3.5-3.5" />
+      <circle cx="12" cy="14" r="1.1" fill="currentColor" stroke="none" />
+    </svg>
+  )
+}
+
+/** Agent-mode glyph: a small figure, the shell's Agent affordance. */
+function AgentGlyph({ size = 11 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <circle cx="12" cy="8" r="3.2" />
+      <path d="M5.5 20a6.5 6.5 0 0 1 13 0" />
+    </svg>
+  )
+}
+
+/**
+ * Rank models by a search query: prefix hits first, then the strongest
+ * in-order character alignment, then catalog order.
+ *
+ * The same rule as the shell's `/model` popup (`rankByName`), so a query means
+ * the same thing in both places. The provider group is a second key: typing
+ * `deepseek/acct` finds `deepseek-account/...` because the route path matches.
+ * @param items - models in catalog order.
+ * @param rawQuery - what the user typed into the picker's search field.
+ * @returns matching models, best first; the input itself for an empty query.
+ */
+function rankModels(items: ModelChoice[], rawQuery: string): ModelChoice[] {
+  const query = rawQuery.trim().toLowerCase()
+  if (query.length === 0) return items
+  const score = (name: string): number | undefined => {
+    const noMatch = Number.NEGATIVE_INFINITY
+    let previous = Array<number>(name.length).fill(noMatch)
+    for (let index = 0; index < name.length; index++) {
+      const boundary = index === 0 || name.charAt(index - 1) === '-' || name.charAt(index - 1) === '_' ? 8 : 0
+      if (name.charAt(index) === query.charAt(0)) previous[index] = 1 + boundary - index
+    }
+    for (let queryIndex = 1; queryIndex < query.length; queryIndex++) {
+      const current = Array<number>(name.length).fill(noMatch)
+      let left = noMatch
+      let leftLeft = noMatch
+      let bestGapped = noMatch
+      for (const [index, prior] of previous.entries()) {
+        if (leftLeft !== noMatch) bestGapped = Math.max(bestGapped, leftLeft + index - 2)
+        if (name.charAt(index) === query.charAt(queryIndex)) {
+          const boundary = index === 0 || name.charAt(index - 1) === '-' || name.charAt(index - 1) === '_' ? 8 : 0
+          const bonus = 1 + boundary
+          let next = noMatch
+          if (left !== noMatch) next = left + bonus + 4
+          if (bestGapped !== noMatch) next = Math.max(next, bestGapped + bonus + 1 - index)
+          current[index] = next
+        }
+        leftLeft = left
+        left = prior
+      }
+      previous = current
+    }
+    let best = noMatch
+    for (const value of previous) best = Math.max(best, value)
+    return best === noMatch ? undefined : best
+  }
+  return items
+    .map((item, index) => {
+      const keys = [item.name.toLowerCase(), item.path.toLowerCase()]
+      let prefix = false
+      let best: number | undefined
+      for (const key of keys) {
+        const keyScore = score(key)
+        if (keyScore === undefined) continue
+        prefix ||= key.startsWith(query)
+        best = best === undefined ? keyScore : Math.max(best, keyScore)
+      }
+      return { item, index, prefix, best }
+    })
+    .filter(entry => entry.best !== undefined)
+    .sort((left, right) => Number(right.prefix) - Number(left.prefix) || (right.best ?? 0) - (left.best ?? 0) || left.index - right.index)
+    .map(entry => entry.item)
+}
+
+/**
+ * A picker popup laid over the composer's control row.
+ *
+ * It keeps its own box instead of the browser's native `<select>` menu: the
+ * native list is drawn by the operating system, grows without a useful height
+ * cap, and cannot be searched. Rows are `role=option` inside one `listbox`;
+ * groups are painted as separators rather than ARIA groups so arrow keys can
+ * walk the whole list linearly.
+ *
+ * The whole pill is the click target: its glyph, label, and value all read as
+ * one control, so a click on any of them toggles the popup. The value stays a
+ * real button for the keyboard and for the accessible name.
+ */
+function ControlPicker(props: {
+  t: Locale
+  label: string
+  glyph: React.ReactNode
+  /** Text on the trigger: the current value, or the "keep" caption. */
+  value: string
+  /** Hover text explaining the trigger when the value alone would mislead. */
+  hint?: string
+  /** Wider popup for grouped model rows with a provider column. */
+  wide?: boolean
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  /** Whether the trigger stays interactive (the attempt is not in flight). */
+  disabled?: boolean
+  /** Hide the leading label and keep it only as the trigger's accessible name. */
+  hideLabel?: boolean
+  children: (close: () => void) => React.ReactNode
+}) {
+  const { t, label, glyph, value, hint, wide, open, onOpenChange, disabled, hideLabel, children } = props
+  const root = useRef<HTMLSpanElement | null>(null)
+  const popup = useRef<HTMLDivElement | null>(null)
+  const [position, setPosition] = useState<{ left: number; top?: number; bottom?: number; maxHeight: number } | undefined>(undefined)
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (event: MouseEvent): void => {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      // The popup is portaled to <body>, so it is outside the trigger's subtree.
+      if (root.current?.contains(target) === true) return
+      if (popup.current?.contains(target) === true) return
+      onOpenChange(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => { document.removeEventListener('mousedown', onDown) }
+  }, [open, onOpenChange])
+
+  // A closed popup forgets where it was: on the next open the first frame must
+  // not paint at the previous trigger's position before the re-measure.
+  useEffect(() => {
+    if (open) return
+    setPosition(undefined)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const triggerRect = (): DOMRect | null => root.current?.getBoundingClientRect() ?? null
+    const measure = (): void => {
+      const anchor = triggerRect()
+      if (anchor === null) return
+      const box = popup.current?.getBoundingClientRect() ?? null
+      const next = placePopup(anchor, box === null ? null : { width: box.width })
+      if (next === undefined) return
+      setPosition(current => current?.left === next.left && current.top === next.top
+        && current.bottom === next.bottom && current.maxHeight === next.maxHeight
+        ? current
+        : next)
+    }
+    // The trigger can move under the popup without a scroll or resize event:
+    // the composer grows as the user types, and the panel scrolls its feed.
+    let initial: number | null = window.requestAnimationFrame(() => {
+      initial = null
+      measure()
+    })
+    window.addEventListener('scroll', measure, true)
+    window.addEventListener('resize', measure)
+    return () => {
+      if (initial !== null) window.cancelAnimationFrame(initial)
+      window.removeEventListener('scroll', measure, true)
+      window.removeEventListener('resize', measure)
+    }
+  }, [open])
+
+  return (
+    <span
+      className={`db-control${wide === true ? ' is-wide' : ''}${disabled === true ? ' is-disabled' : ''}`}
+      ref={root}
+      onClick={() => {
+        if (disabled === true) return
+        onOpenChange(!open)
+      }}
+    >
+      {glyph}
+      {hideLabel === true ? null : <span className="db-control-label">{label}</span>}
+      <button
+        type="button"
+        className="db-control-btn"
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={hint ?? value}
+        disabled={disabled === true}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') onOpenChange(false)
+        }}
+      >
+        <span className="db-control-value">{value}</span>
+        <span className="db-control-caret" aria-hidden>▾</span>
+      </button>
+      {open && runtimeCreatePortal !== null ? runtimeCreatePortal(
+        <div
+          className={`db-popup${wide === true ? ' is-wide' : ''}`}
+          ref={popup}
+          role="listbox"
+          aria-label={label}
+          style={position === undefined
+            ? { left: 0, top: 0, visibility: 'hidden' as const }
+            : {
+              left: position.left,
+              ...(position.top === undefined ? {} : { top: position.top }),
+              ...(position.bottom === undefined ? {} : { bottom: position.bottom }),
+              maxHeight: position.maxHeight,
+            }}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape') return
+            event.preventDefault()
+            onOpenChange(false)
+            root.current?.querySelector<HTMLButtonElement>('.db-control-btn')?.focus()
+          }}
+        >
+          {children(() => onOpenChange(false))}
+          <div className="db-popup-hint">{t('pickerEsc')}</div>
+        </div>,
+        document.body,
+      ) : null}
+    </span>
+  )
+}
+
+/** One row of a picker popup: a check slot, the main copy, and trailing meta. */
+function PickerOption(props: {
+  active: boolean
+  title: string
+  meta?: string
+  description?: string
+  onPick: () => void
+  onFocus?: () => void
+}) {
+  const { active, title, meta, description, onPick, onFocus } = props
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={active}
+      className={`db-popup-row${active ? ' is-active' : ''}`}
+      title={description ?? title}
+      onFocus={onFocus}
+      onClick={onPick}
+    >
+      <span className="db-popup-check" aria-hidden>{active ? '✓' : ''}</span>
+      <span className="db-popup-main">
+        <span className="db-popup-title">{title}</span>
+        {description ? <span className="db-popup-sub">{description}</span> : null}
+      </span>
+      {meta ? <span className="db-popup-meta">{meta}</span> : null}
+    </button>
+  )
+}
+
+/**
+ * Model selection a target will actually run.
+ *
+ * The Session's durable fold wins (`next`, then the last route a request used);
+ * a Session that never chose one, and any dispatch without a target Session,
+ * falls back to the deployment default. This is display state for the pickers
+ * only — submitting it would rewrite a Session that already had the value.
+ * @param sessions - live Session list snapshot.
+ * @param sessionId - continuation target, absent for a new dispatch.
+ * @param fallback - deployment default from the model catalog.
+ * @returns the effective selection, or null before either source is known.
+ */
+function effectiveSelectionOf(
+  sessions: SessionList,
+  sessionId: string | undefined,
+  fallback: ModelSelectionValue | null,
+): ModelSelectionValue | null {
+  if (sessionId !== undefined) {
+    const stored = sessions.byId[sessionId]?.projectionValues?.modelSelection
+    const selected = stored?.next ?? stored?.lastUsed ?? null
+    if (selected !== null) return selected
+  }
+  return fallback
+}
+
+/**
+ * Permission preset a target will actually run.
+ *
+ * The Session's durable `permissions` projection owns a continuation; a new
+ * dispatch takes the catalog's own default. Display state only: submitting the
+ * shown value would rewrite a Session that already had it.
+ * @param sessions - live Session list snapshot.
+ * @param sessionId - continuation target, absent for a new dispatch.
+ * @returns the preset value, or null when the row has not carried it.
+ */
+function permissionOf(sessions: SessionList, sessionId: string | undefined): string | null {
+  if (sessionId === undefined) return null
+  const current = sessions.byId[sessionId]?.projectionValues?.permissions?.currentValue
+  return typeof current === 'string' && current.length > 0 ? current : null
+}
+
+/**
+ * Agent preset a continuation target recorded.
+ *
+ * A continuation keeps the composition its Session started with, so the
+ * disabled picker names that preset instead of describing the inheritance.
+ * @param sessions - live Session list snapshot.
+ * @param sessionId - continuation target, absent for a new dispatch.
+ * @returns the preset id, or null when the Session recorded none.
+ */
+function agentPresetOf(sessions: SessionList, sessionId: string | undefined): string | null {
+  if (sessionId === undefined) return null
+  const recorded = sessions.byId[sessionId]?.projectionValues?.agentPreset
+  return typeof recorded === 'string' && recorded.length > 0 ? recorded : null
+}
+
+/**
+ * Model, reasoning effort, and permission pickers for one dispatch.
+ *
+ * The model control never shows a "keep current" placeholder: it names the
+ * model the target will run — the Session's recorded selection when one exists,
+ * otherwise the deployment default. Reasoning effort follows the same value, so
+ * a Session already on "high" reads "high" instead of "default". Both stay
+ * display-only until the user picks a row: an untouched control submits no
+ * model, and an effort pick without a prior model pick anchors the shown model
+ * so the level can be applied to it.
+ *
+ * The model picker opens straight into the searchable catalog: there is no
+ * intermediate "model / effort" menu. Reasoning effort is its own control. It
+ * follows the chosen model, resets to the provider default whenever the model
+ * changes, and stays disabled when the shown model declares no efforts.
+ *
+ * Permission follows the same rule: the control names the preset the target
+ * will run — the Session's current preset when continuing, the catalog default
+ * for a new Session — instead of a "keep current" placeholder. An untouched
+ * control still submits no permission, so a Session that already has that
+ * preset is not rewritten. The row renders nothing when the deployment exposes
+ * neither a catalog nor permission presets, so a profile without those domains
+ * keeps the composer it had.
+ */
+function DispatchPickers(props: {
+  t: Locale
+  models: ModelChoice[] | null
+  permissions: PermissionChoice[] | null
+  model: string
+  effort: string
+  permission: string
+  /** Effective selection of the target Session, or the deployment default; display only. */
+  current?: ModelSelectionValue | null
+  /** Permission the target Session runs; absent for a new dispatch. */
+  currentPermission?: string | null
+  /** Preset a new Session starts with, from the catalog. */
+  permissionDefault?: string
+  onModel: (value: string) => void
+  onEffort: (value: string) => void
+  onPermission: (value: string) => void
+  /** One-shot open from `/model` or `/permission`; the nonce re-fires the request. */
+  request?: { kind: 'model' | 'permission'; nonce: number } | null
+  /** The dispatch or reply this row belongs to is in flight. */
+  busy?: boolean
+}) {
+  const { t, models, permissions, model, effort, permission, current = null, currentPermission = null, permissionDefault = '', onModel, onEffort, onPermission, request = null, busy } = props
+  const [open, setOpen] = useState<'' | 'model' | 'effort' | 'permission'>('')
+  const [query, setQuery] = useState('')
+  const search = useRef<HTMLInputElement | null>(null)
+
+  const chosen = useMemo(() => (models ?? []).find(item => item.value === model), [models, model])
+  const currentChoice = useMemo(() => current === null
+    ? undefined
+    : (models ?? []).find(item => item.value === `${current.provider}/${current.model}`), [models, current])
+  // What the control displays: an explicit pick wins, then the target's
+  // recorded route, then the deployment default.
+  const shown = chosen ?? currentChoice
+  const shownValue = shown?.value ?? (model.length > 0 ? model : current === null ? '' : `${current.provider}/${current.model}`)
+  const modelValue = shown?.name
+    ?? (shownValue.length > 0 ? shownValue : t('modelDefault'))
+  // The effort in effect for the shown model. An explicit pick wins; otherwise
+  // the effort is the target's recorded level, then the model's own default.
+  const effortId = chosen !== undefined
+    ? (effort.length > 0 ? effort : chosen.defaultEffort)
+    : (current?.reasoningEffort ?? currentChoice?.defaultEffort)
+  const shownEffort = shown?.efforts?.find(level => level.id === effortId)
+  const reasoning = (shown?.efforts?.length ?? 0) > 0
+  // A recorded level its catalog no longer advertises still names itself rather
+  // than reading as the provider default.
+  const effortValue = shownEffort?.name
+    ?? (effortId !== undefined && effortId.length > 0 ? effortId : t('effortProviderDefault'))
+  const effortHint = shown === undefined
+    ? t('effortNeedsModel')
+    : reasoning ? effortValue : t('effortUnavailable')
+  // The preset this dispatch will actually run: an explicit pick wins, then the
+  // target Session's own preset, then the catalog default for a new Session.
+  const permissionBase = currentPermission ?? permissionDefault
+  const permissionId = permission !== '' ? permission : permissionBase
+  const permissionValue = (permissions ?? []).find(item => item.value === permissionId)?.name
+    ?? (permissionId.length > 0 ? permissionId : '')
+
+  const groups = useMemo(() => {
+    const ranked = rankModels(models ?? [], query)
+    const out: { provider: string; items: ModelChoice[] }[] = []
+    for (const item of ranked) {
+      const last = out[out.length - 1]
+      if (last !== undefined && last.provider === item.providerId) last.items.push(item)
+      else out.push({ provider: item.providerId, items: [item] })
+    }
+    return out
+  }, [models, query])
+
+  useEffect(() => { setQuery('') }, [open])
+
+  // `/model` and `/permission` open the same picker a click would; the nonce
+  // makes a repeated request reopen a menu the user closed.
+  useEffect(() => {
+    if (request !== null) setOpen(request.kind)
+  }, [request?.nonce])
+
+  // A focus trap would be wrong here: the popup sits inside a composer whose
+  // own handlers own Enter and Escape. Search takes the keyboard when the model
+  // list opens; the shorter effort and permission lists keep it on their rows.
+  useEffect(() => {
+    if (open !== 'model') return
+    search.current?.focus()
+  }, [open])
+
+  if ((models?.length ?? 0) === 0 && (permissions?.length ?? 0) === 0) return null
+
+  /**
+   * Switch which picker is open, keeping at most one popup on screen.
+   *
+   * The row can sit in an overlay that collapses while one of its children
+   * holds focus — a card's reply box does. Focusing the trigger before a
+   * different popup opens keeps that box from unmounting itself mid-click, so
+   * the popup the user just asked for stays up.
+   * @param next - the picker to open, or an empty string to close them.
+   */
+  const root = useRef<HTMLSpanElement | null>(null)
+  const switchTo = (next: '' | 'model' | 'effort' | 'permission'): void => {
+    if (next !== '' && next !== open) root.current?.querySelector<HTMLButtonElement>('.db-control-btn')?.focus()
+    setOpen(next)
+  }
+
+  // Like the native model menu, a model that declares its own default effort
+  // lists only the concrete levels (the default one is checked); a model with
+  // efforts but no default keeps an explicit "Default" row to reset to.
+  const effortRows: { id: string; name: string; description?: string }[] = reasoning
+    ? [
+        ...(shown?.defaultEffort === undefined
+          ? [{ id: '', name: t('effortProviderDefault'), description: t('effortProviderDefaultHint') }]
+          : []),
+        ...(shown?.efforts ?? []).map(level => ({
+          id: level.id,
+          name: level.name,
+          ...(level.description === undefined ? {} : { description: level.description }),
+        })),
+      ]
+    : []
+
+  return (
+    <span className="db-controls" ref={root}>
+      {models !== null && models.length > 0 ? (
+        <ControlPicker
+          t={t}
+          label={t('modelPick')}
+          glyph={<ModelGlyph />}
+          value={modelValue}
+          wide
+          open={open === 'model'}
+          onOpenChange={(next) => { switchTo(next ? 'model' : '') }}
+          disabled={busy}
+        >
+          {(close) => (
+            <>
+              <div className="db-popup-search">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+                  <circle cx="11" cy="11" r="6.5" />
+                  <path d="m16 16 4.5 4.5" />
+                </svg>
+                <input
+                  ref={search}
+                  value={query}
+                  placeholder={t('modelSearch')}
+                  aria-label={t('modelSearch')}
+                  onChange={event => setQuery(event.target.value)}
+                />
+                {query.length > 0 ? (
+                  <button type="button" aria-label={t('searchClear')} onClick={() => { setQuery(''); search.current?.focus() }}>×</button>
+                ) : null}
+              </div>
+              <div className="db-popup-list">
+                {groups.length === 0 ? <div className="db-popup-empty">{t('modelSearchEmpty')}</div> : null}
+                {groups.map(group => (
+                  <div key={group.provider}>
+                    <div className="db-popup-group">{group.items[0]?.provider ?? group.provider}</div>
+                    {group.items.map(item => (
+                      <PickerOption
+                        key={item.value}
+                        active={item.value === shownValue}
+                        title={item.name}
+                        meta={(item.efforts?.length ?? 0) > 0 ? t('modelHasEffort') : undefined}
+                        onPick={() => { onModel(item.value); close() }}
+                      />
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </ControlPicker>
+      ) : null}
+
+      {models !== null && models.length > 0 ? (
+        <ControlPicker
+          t={t}
+          label={t('effortPick')}
+          glyph={<EffortGlyph />}
+          value={effortValue}
+          hint={effortHint}
+          open={open === 'effort'}
+          onOpenChange={(next) => { switchTo(next ? 'effort' : '') }}
+          disabled={busy || !reasoning}
+        >
+          {(close) => (
+            <div className="db-popup-list">
+              {effortRows.length === 0 ? <div className="db-popup-empty">{t('effortUnavailable')}</div> : null}
+              {effortRows.map(level => (
+                <PickerOption
+                  key={level.id === '' ? 'provider-default' : level.id}
+                  active={level.id === (effortId ?? '')}
+                  title={level.name}
+                  {...(level.description === undefined ? {} : { description: level.description })}
+                  onPick={() => {
+                    // An effort alone cannot be applied: selectModel takes a
+                    // route. Anchor the shown model first, then the level.
+                    if (chosen === undefined && shown !== undefined) onModel(shown.value)
+                    onEffort(level.id)
+                    close()
+                  }}
+                />
+              ))}
+            </div>
+          )}
+        </ControlPicker>
+      ) : null}
+
+      {permissions !== null && permissions.length > 0 ? (
+        <ControlPicker
+          t={t}
+          label={t('permissionPick')}
+          glyph={<ShieldGlyph />}
+          value={permissionValue}
+          open={open === 'permission'}
+          onOpenChange={(next) => { switchTo(next ? 'permission' : '') }}
+          disabled={busy}
+        >
+          {(close) => (
+            <div className="db-popup-list">
+              {permissions.map(item => (
+                <PickerOption
+                  key={item.value}
+                  active={item.value === permissionId}
+                  title={item.name}
+                  {...(item.description === undefined ? {} : { description: item.description })}
+                  onPick={() => {
+                    // Picking the preset the target already runs means "change
+                    // nothing": leaving the control untouched submits no
+                    // `/permission` at all.
+                    onPermission(item.value === permissionBase ? '' : item.value)
+                    close()
+                  }}
+                />
+              ))}
+            </div>
+          )}
+        </ControlPicker>
+      ) : null}
+    </span>
+  )
+}
+
+/**
+ * Agent-mode picker for the next dispatch.
+ *
+ * An Agent preset fixes the composition a Session starts with, so the choice
+ * only exists before that Session's first turn. Continuing or forking keeps the
+ * Session's own composition; the control stays visible but disabled and names
+ * the preset that Session recorded, instead of offering a pick the Host would
+ * ignore.
+ *
+ * The trigger names what will run rather than a "default" placeholder: the
+ * preset the roster marks as default, or the continuation target's own preset.
+ * The popup has no separate default row — the default preset's own row is the
+ * one that represents it, and picking it submits no explicit preset.
+ *
+ * The control is present even when the roster is empty or still loading: a new
+ * session always runs some mode, and hiding the picker made "why can't I see
+ * Agent mode?" indistinguishable from a load failure. The popup states that no
+ * alternatives are available.
+ */
+function AgentPicker(props: {
+  t: Locale
+  agents: AgentChoice[] | null
+  value: string
+  mode: Mode
+  /** Preset a continuation target recorded; absent for a new dispatch. */
+  current?: string | null
+  onChange: (value: string) => void
+  /** Refetch the roster when the picker opens; an early empty read is not final. */
+  onRefresh?: () => void
+}) {
+  const { t, agents, value, mode, current = null, onChange, onRefresh } = props
+  const [open, setOpen] = useState(false)
+  const enabled = mode === 'new'
+  useEffect(() => {
+    if (!enabled) setOpen(false)
+  }, [enabled])
+  const list = agents ?? []
+  const picked = list.find(item => item.id === value)
+  const defaultPreset = list.find(item => item.isDefault === true)
+  const currentPreset = current === null ? undefined : list.find(item => item.id === current)
+  const shown = enabled
+    ? (picked?.name ?? defaultPreset?.name ?? t('agentDefault'))
+    : (currentPreset?.name ?? (current ?? t('agentFollowSession')))
+  const hint = enabled
+    ? (picked === undefined ? t('agentDefaultHint') : picked.description ?? picked.name)
+    : (currentPreset?.description ?? t('agentFollowHint'))
+  return (
+    <ControlPicker
+      t={t}
+      label={t('agentPick')}
+      glyph={<AgentGlyph />}
+      value={shown}
+      hint={hint}
+      open={open && enabled}
+      onOpenChange={(next) => {
+        if (!enabled) return
+        if (next) onRefresh?.()
+        setOpen(next)
+      }}
+      disabled={!enabled}
+    >
+      {(close) => (
+        <div className="db-popup-list">
+          {list.length === 0 ? <div className="db-popup-empty">{t('agentEmpty')}</div> : null}
+          {list.map(item => {
+            // The default preset is what an unnamed dispatch runs: selecting it
+            // submits no preset instead of naming the same composition twice.
+            const fallback = item.isDefault === true
+            return (
+              <PickerOption
+                key={item.id}
+                active={fallback ? value === '' || value === item.id : item.id === value}
+                title={item.name}
+                meta={fallback ? t('agentDefaultMeta') : undefined}
+                {...(item.description === undefined ? {} : { description: item.description })}
+                onPick={() => { onChange(fallback ? '' : item.id); close() }}
+              />
+            )
+          })}
+        </div>
+      )}
+    </ControlPicker>
+  )
+}
+
+/**
+ * Staged attachments for one composer: paste, drop, and an explicit picker.
+ *
+ * Images become inline image parts later; everything else keeps its bytes and
+ * is staged through the Session upload service once the dispatch has a Session.
+ * @param board - engine reporting unreadable or oversized files to the user.
+ * @param t - locale lookup for those reports.
+ * @returns the staged list and the handlers a composer wires to its box.
+ */
+function useAttachmentDraft(board: Board, t: Locale) {
+  const [attachments, setAttachments] = useState<OutgoingAttachment[]>([])
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  const addFiles = async (files: ArrayLike<File>): Promise<void> => {
+    const incoming = Array.from(files)
+    if (incoming.length === 0) return
+    const added: OutgoingAttachment[] = []
+    for (const file of incoming) {
+      const mediaType = (file.type || '').toLowerCase()
+      if (IMAGE_MEDIA_TYPES.includes(mediaType)) {
+        if (file.size > MAX_INLINE_IMAGE_BYTES) {
+          board.setError(t('attachTooLarge', { name: file.name || 'image', size: bytesText(file.size), limit: bytesText(MAX_INLINE_IMAGE_BYTES) }))
+          continue
+        }
+        try {
+          const data = await readImageBase64(file)
+          if (data.length === 0) continue
+          const thumb = await makeThumbnail(file)
+          added.push({
+            id: newId(), kind: 'image', name: file.name || 'screenshot.png', bytes: file.size, mediaType, data,
+            ...(thumb === undefined ? {} : { thumb }),
+          })
+        } catch (error: any) {
+          board.setError(t('attachFailed', { message: errorMessage(error) }))
+        }
+        continue
+      }
+      added.push({ id: newId(), kind: 'file', name: file.name || 'file', bytes: file.size, blob: file })
+    }
+    if (added.length > 0) setAttachments(previous => [...previous, ...added])
+  }
+
+  return {
+    attachments,
+    addFiles,
+    remove: (id: string) => setAttachments(previous => previous.filter(item => item.id !== id)),
+    clear: () => setAttachments([]),
+    pick: () => inputRef.current?.click(),
+    inputRef,
+    /** Paste handler: a screenshot on the clipboard becomes an image part. */
+    onPaste: (event: React.ClipboardEvent) => {
+      const files = event.clipboardData?.files
+      if (files && files.length > 0) {
+        event.preventDefault()
+        void addFiles(files)
+      }
+    },
+    onDrop: (event: React.DragEvent) => {
+      const files = event.dataTransfer?.files
+      if (files && files.length > 0) {
+        event.preventDefault()
+        void addFiles(files)
+      }
+    },
+  }
+}
+
+/** Staged attachments of one composer, above its text field. */
+function AttachmentTray(props: { items: readonly OutgoingAttachment[]; t: Locale; onRemove: (id: string) => void }) {
+  const { items, t, onRemove } = props
+  if (items.length === 0) return null
+  return (
+    <div className="db-attach-rail">
+      {items.map(attachment => (
+        <span className={`db-attach${attachment.kind === 'image' ? ' is-image' : ''}`} key={attachment.id} title={`${attachment.name} · ${bytesText(attachment.bytes)}`}>
+          {attachment.kind === 'image' && attachment.data
+            ? <img className="db-attach-thumb" src={`data:${attachment.mediaType ?? 'image/png'};base64,${attachment.data}`} alt="" />
+            : (
+              <svg className="db-attach-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+                <path d="M14 3v5h5" />
+              </svg>
+            )}
+          <span className="db-attach-name">{attachment.name}</span>
+          <span className="db-attach-size">{bytesText(attachment.bytes)}</span>
+          <button className="db-attach-remove" aria-label={t('attachRemove')} onClick={() => onRemove(attachment.id)}>×</button>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/** Round attach control: the Session composer's own + circle and its hidden file picker. */
+function AttachButton(props: { t: Locale; onPick: () => void; inputRef: React.MutableRefObject<HTMLInputElement | null>; onFiles: (files: ArrayLike<File>) => void }) {
+  const { t, onPick, inputRef, onFiles } = props
+  return (
+    <>
+      <button type="button" className="db-add" title={t('attachHint')} aria-label={t('attachAdd')} onClick={onPick}>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden>
+          <path d="M8 2V14" />
+          <path d="M2 8H14" />
+        </svg>
+      </button>
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(event) => {
+          const files = event.target.files
+          if (files) void onFiles(files)
+          event.target.value = ''
+        }}
+      />
+    </>
+  )
+}
+
+/** Folder glyph shared by the folder strip and its dialog. */
+function FolderGlyph({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M3 7a2 2 0 0 1 2-2h3.6a2 2 0 0 1 1.5.7L11.8 7H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+    </svg>
+  )
+}
+
+/** Compact fuzzy-search field used by every zone header. */
+function SearchBox(props: { value: string; placeholder: string; clearLabel: string; onChange: (value: string) => void }) {
+  const { value, placeholder, clearLabel, onChange } = props
+  return (
+    <span className="db-search">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+        <circle cx="11" cy="11" r="6.5" />
+        <path d="m16 16 4.5 4.5" />
+      </svg>
+      <input
+        value={value}
+        placeholder={placeholder}
+        aria-label={placeholder}
+        onChange={event => onChange(event.target.value)}
+        onKeyDown={(event) => { if (event.key === 'Escape' && value.length > 0) onChange('') }}
+      />
+      {value.length > 0 ? <button type="button" aria-label={clearLabel} onClick={() => onChange('')}>×</button> : null}
+    </span>
+  )
+}
+
+/** Workspace cards glyph: the same layered squares the section shows. */
+function WorkspaceGlyph({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="3.5" y="3.5" width="7" height="7" rx="1.6" />
+      <rect x="13.5" y="3.5" width="7" height="7" rx="1.6" />
+      <rect x="3.5" y="13.5" width="7" height="7" rx="1.6" />
+      <rect x="13.5" y="13.5" width="7" height="7" rx="1.6" />
+    </svg>
+  )
+}
+
+/** Feed glyph: the ordered rows of the task list. */
+function TasksGlyph({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M4 6.5h16M4 12h16M4 17.5h10" />
+    </svg>
+  )
+}
+
+/**
+ * Header shared by the three zones: toggle, glyph, title, count, then whatever
+ * controls the zone puts at its right edge.
+ *
+ * A zone that cannot collapse renders the same geometry as static text, so the
+ * sections share one axis and one height.
+ */
+function ZoneHead(props: {
+  title: string
+  count: number
+  glyph: React.ReactNode
+  collapsed?: boolean
+  onToggle?: () => void
+  note?: string
+  children?: React.ReactNode
+}) {
+  const { title, count, glyph, collapsed, onToggle, note, children } = props
+  const content = (
+    <>
+      {onToggle ? (
+        <svg className={`db-chevron${collapsed ? ' is-collapsed' : ''}`} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      ) : null}
+      <span className="db-zone-glyph" aria-hidden>{glyph}</span>
+      <span className="db-zone-title">{title}</span>
+      <span className="db-zone-count">{count}</span>
+    </>
+  )
+  return (
+    <div className="db-zone-head">
+      {onToggle ? (
+        <button type="button" className="db-zone-toggle" aria-expanded={!collapsed} onClick={onToggle}>{content}</button>
+      ) : (
+        <span className="db-zone-static">{content}</span>
+      )}
+      <span className="db-spacer" />
+      {note ? <span className="db-zone-note">{note}</span> : null}
+      {children}
+    </div>
+  )
+}
+
+/**
+ * Workspace cards above the feed: one card per workspace, click to target it.
+ *
+ * The section collapses to its header and remembers that choice; only the
+ * composer consumes the selection, so the feed keeps showing every workspace.
+ * A workspace with a running task wears a red ring that travels around its
+ * edge, so "where is work happening" is visible without reading any card.
+ */
+function WorkspaceZone(props: {
+  t: Locale
+  workspaces: WorkspaceRow[]
+  sessions: SessionList
+  statuses: Map<string, any>
+  collapsed: boolean
+  selectedId: string | null
+  query: string
+  onQuery: (value: string) => void
+  onToggle: () => void
+  onSelect: (workspaceId: string | null) => void
+}) {
+  const { t, workspaces, sessions, statuses, collapsed, selectedId, query, onQuery, onToggle, onSelect } = props
+  const folded = query.trim()
+  const visible = useMemo(() => {
+    if (folded.length === 0) return workspaces
+    const needle = folded.toLowerCase()
+    // Every card shares the home-directory prefix, so the path is matched as a
+    // literal fragment; only the workspace name is fuzzy.
+    return workspaces
+      .map(workspace => ({ workspace, score: fuzzyScore(workspaceLabel(workspace), folded) }))
+      .filter(entry => entry.score >= 0 || entry.workspace.path.toLowerCase().includes(needle))
+      .sort((left, right) => right.score - left.score)
+      .map(entry => entry.workspace)
+  }, [workspaces, folded])
+  return (
+    <section className={`db-zone${collapsed ? ' is-collapsed' : ''}`}>
+      <ZoneHead
+        title={t('workspacesZone')}
+        count={workspaces.length}
+        glyph={<WorkspaceGlyph />}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        note={t('workspacePickHint')}
+      >
+        <SearchBox value={query} placeholder={t('workspaceSearch')} clearLabel={t('searchClear')} onChange={onQuery} />
+      </ZoneHead>
+      <div className="db-zone-body">
+        <div className="db-zone-inner">
+          {workspaces.length === 0 ? (
+            <div className="db-ws-empty">{t('emptyWorkspaces')}</div>
+          ) : visible.length === 0 ? (
+            <div className="db-ws-empty">{t('searchEmptyWorkspaces')}</div>
+          ) : (
+            <div className="db-ws-grid">
+              {visible.map((workspace) => {
+                const rows = workspace.sessionIds.map(id => sessions.byId[id]).filter(row => row && !row.blank)
+                const running = rows.filter(row => row.running).length
+                const waiting = rows.filter(row => statuses?.get(row.id)?.pendingInteraction).length
+                const maxPercent = rows.reduce((max, row) => {
+                  const context = contextOf(row)
+                  return context ? Math.max(max, context.percent) : max
+                }, 0)
+                const label = workspaceLabel(workspace)
+                const selected = workspace.workspaceId === selectedId
+                return (
+                  <button
+                    key={workspace.workspaceId}
+                    type="button"
+                    className={`db-ws-card${selected ? ' is-selected' : ''}${running > 0 ? ' is-busy' : ''}`}
+                    aria-pressed={selected}
+                    title={workspace.path}
+                    onClick={() => onSelect(selected ? null : workspace.workspaceId)}
+                  >
+                    <span className="db-ws-head">
+                      <span className="db-ws-avatar" aria-hidden>{workspaceInitial(label)}</span>
+                      <span className="db-ws-name">{label}</span>
+                      <span className="db-spacer" />
+                      {running > 0 ? (
+                        <span className="db-ws-live"><span className="db-dot is-running" />{running}</span>
+                      ) : null}
+                      {selected ? <span className="db-ws-check" aria-hidden>✓</span> : null}
+                    </span>
+                    <span className="db-ws-path">{workspace.path}</span>
+                    <span className="db-ws-foot">
+                      <span>{t('workspaceSessions', { n: rows.length })}</span>
+                      {waiting > 0 ? <span className="db-ws-wait">{t('railPending', { n: waiting })}</span> : null}
+                      <span className="db-spacer" />
+                      <span className="db-ctx-mini" aria-hidden>
+                        <span className="db-ctxfill" style={{ width: `${maxPercent}%`, background: contextTone(maxPercent) }} />
+                      </span>
+                      <span>{maxPercent > 0 ? `${maxPercent}%` : '—'}</span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  )
+}
+
+/**
+ * Folders of filed tasks, one per workspace that has at least one.
+ *
+ * The strip is collapsible and searchable like the workspace zone above it: a
+ * long-running board accumulates filed folders, and finding one by name is
+ * faster than scanning the row.
+ */
+function FolderStrip(props: {
+  t: Locale
+  folders: FolderGroup[]
+  collapsed: boolean
+  query: string
+  onQuery: (value: string) => void
+  onToggle: () => void
+  onOpen: (workspaceId: string) => void
+}) {
+  const { t, folders, collapsed, query, onQuery, onToggle, onOpen } = props
+  const total = folders.reduce((sum, folder) => sum + folder.threads.length, 0)
+  const folded = query.trim()
+  const visible = useMemo(() => {
+    if (folded.length === 0) return folders
+    const needle = folded.toLowerCase()
+    return folders
+      .map(folder => ({ folder, score: fuzzyScore(folder.title, folded) }))
+      .filter(entry => entry.score >= 0 || entry.folder.path.toLowerCase().includes(needle))
+      .sort((left, right) => right.score - left.score)
+      .map(entry => entry.folder)
+  }, [folders, folded])
+  return (
+    <section className={`db-zone db-folders${collapsed ? ' is-collapsed' : ''}`}>
+      <ZoneHead
+        title={t('filedZone')}
+        count={total}
+        glyph={<FolderGlyph />}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        note={t('filedHint')}
+      >
+        <SearchBox value={query} placeholder={t('filedSearch')} clearLabel={t('searchClear')} onChange={onQuery} />
+      </ZoneHead>
+      <div className="db-zone-body">
+        <div className="db-zone-inner">
+          {visible.length === 0 ? (
+            <div className="db-ws-empty">{t('searchEmptyFiled')}</div>
+          ) : (
+            <div className="db-folder-row">
+              {visible.map(folder => (
+                <button
+                  key={folder.workspaceId}
+                  type="button"
+                  className="db-folder"
+                  title={folder.path || folder.title}
+                  onClick={() => onOpen(folder.workspaceId)}
+                >
+                  <FolderGlyph size={16} />
+                  <span className="db-folder-main">
+                    <span className="db-folder-name">{folder.title}</span>
+                    <span className="db-folder-sub">{relativeTime(folder.lastAt, t)}</span>
+                  </span>
+                  <span className="db-folder-count" key={String(folder.threads.length)}>{folder.threads.length}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  )
+}
+
+/**
+ * Dialog listing the filed tasks of one workspace.
+ *
+ * The search box fuzzy-matches the original prompt, the grid pages 20 cards at
+ * a time, and picking a card hands its workspace and session back to the
+ * composer in continue mode.
+ */
+function FolderDialog(props: {
+  t: Locale
+  folder: FolderGroup
+  closing: boolean
+  onClose: () => void
+  onPick: (thread: Thread) => void
+  onRestore: (thread: Thread) => void
+}) {
+  const { t, folder, closing, onClose, onPick, onRestore } = props
+  const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+
+  useEffect(() => { setPage(1) }, [query])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const matched = useMemo(() => {
+    const trimmed = query.trim()
+    if (trimmed.length === 0) return folder.threads
+    return folder.threads
+      .map(thread => ({ thread, score: fuzzyScore(thread.task, trimmed) }))
+      .filter(entry => entry.score >= 0)
+      .sort((left, right) => right.score - left.score || (right.thread.filedAt ?? 0) - (left.thread.filedAt ?? 0))
+      .map(entry => entry.thread)
+  }, [folder.threads, query])
+
+  const pages = Math.max(1, Math.ceil(matched.length / FOLDER_PAGE_SIZE))
+  const current = Math.min(page, pages)
+  const items = matched.slice((current - 1) * FOLDER_PAGE_SIZE, current * FOLDER_PAGE_SIZE)
+
+  return (
+    <div
+      className={`db-modal-mask${closing ? ' is-closing' : ''}`}
+      onMouseDown={onClose}
+    >
+      <div
+        className="db-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={folder.title}
+        onMouseDown={event => event.stopPropagation()}
+      >
+        <header className="db-modal-head">
+          <span className="db-modal-icon" aria-hidden><FolderGlyph size={16} /></span>
+          <span className="db-modal-titles">
+            <strong>{folder.title}</strong>
+            <span>
+              {query.trim().length > 0
+                ? t('folderSummary', { n: folder.threads.length, matched: matched.length })
+                : t('folderCount', { n: folder.threads.length })}
+            </span>
+          </span>
+          <span className="db-spacer" />
+          <button type="button" className="db-modal-close" aria-label={t('close')} onClick={onClose}>×</button>
+        </header>
+
+        <div className="db-modal-search">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+            <circle cx="11" cy="11" r="6.5" />
+            <path d="m16 16 4.5 4.5" />
+          </svg>
+          <input
+            autoFocus
+            value={query}
+            placeholder={t('folderSearch')}
+            aria-label={t('folderSearch')}
+            onChange={event => setQuery(event.target.value)}
+          />
+          {query.length > 0 ? <button type="button" aria-label={t('searchClear')} onClick={() => setQuery('')}>×</button> : null}
+        </div>
+
+        <div className="db-modal-grid">
+          {items.length === 0 ? (
+            <div className="db-modal-empty">{t('folderSearchEmpty')}</div>
+          ) : items.map(thread => (
+            <div className="db-thumb" key={thread.id}>
+              <button
+                type="button"
+                className="db-thumb-open"
+                title={thread.task}
+                onClick={() => onPick(thread)}
+              >
+                <span className="db-thumb-top">
+                  <span className={`db-dot ${statusClass(thread.status)}`} aria-hidden />
+                  <span>{statusLabel(thread.status, t)}</span>
+                  <span className="db-spacer" />
+                  <span>{relativeTime(thread.filedAt ?? thread.updatedAt, t)}</span>
+                </span>
+                <span className="db-thumb-title">{thread.title}</span>
+                <span className="db-thumb-snippet">{firstLine(thread.report ? reportSnippet(thread.report) : thread.task, 140)}</span>
+              </button>
+              <button
+                type="button"
+                className="db-thumb-restore"
+                title={t('restoreHint')}
+                onClick={() => onRestore(thread)}
+              >
+                {t('restore')}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <footer className="db-modal-foot">
+          <span>{t('pageOf', { page: current, total: pages })}</span>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" disabled={current <= 1} onClick={() => setPage(current - 1)}>{t('pagePrev')}</button>
+          <button type="button" className="db-btn" disabled={current >= pages} onClick={() => setPage(current + 1)}>{t('pageNext')}</button>
+        </footer>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * One attachment name in a card, with a hover preview for images.
+ *
+ * The ledger keeps a downscaled copy of every image the dispatch carried, so
+ * hovering the name shows what was actually sent instead of a file name the
+ * user has to remember. Non-images and thumbnails dropped by the storage
+ * budget keep the plain name and title.
+ */
+function AttachmentChip(props: { attachment: AttachmentSummary; t: Locale }) {
+  const { attachment, t } = props
+  const [anchor, setAnchor] = useState<{ left: number; top: number; above: boolean } | null>(null)
+  const isImage = attachment.kind === 'image'
+  const hasThumb = isImage && typeof attachment.thumb === 'string'
+
+  useEffect(() => {
+    if (!anchor) return undefined
+    const close = (): void => setAnchor(null)
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') close() }
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('resize', close)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('resize', close)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [anchor])
+
+  const open = (element: HTMLElement | null): void => {
+    if (!element || !isImage) return
+    const rect = element.getBoundingClientRect()
+    const width = 340
+    const left = Math.min(Math.max(12, rect.left - 12), Math.max(12, window.innerWidth - width - 12))
+    const above = rect.top > 250
+    setAnchor({ left, top: above ? rect.top - 8 : rect.bottom + 8, above })
+  }
+
+  return (
+    <>
+      <span
+        className={`db-attach-chip${isImage ? ' is-image' : ''}`}
+        title={`${attachment.name} · ${bytesText(attachment.bytes)}`}
+        role={isImage ? 'img' : undefined}
+        aria-label={isImage ? `${attachment.name} · ${bytesText(attachment.bytes)}` : undefined}
+        onMouseEnter={event => open(event.currentTarget)}
+        onMouseLeave={() => setAnchor(null)}
+      >
+        {attachment.kind === 'image' ? (
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <circle cx="9" cy="10" r="1.6" />
+            <path d="m4 17 5-5 4 4 3-3 4 4" />
+          </svg>
+        ) : (
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+            <path d="M14 3v5h5" />
+          </svg>
+        )}
+        <span className="db-attach-name">{attachment.name}</span>
+      </span>
+      {anchor && isImage ? (
+        <span
+          className={`db-preview${anchor.above ? ' is-above' : ''}${hasThumb ? '' : ' is-empty'}`}
+          style={{ left: anchor.left, top: anchor.top }}
+          role="tooltip"
+        >
+          {hasThumb ? <img src={attachment.thumb} alt={attachment.name} /> : null}
+          <span className="db-preview-meta">
+            <span className="db-preview-name">{attachment.name}</span>
+            <span>{bytesText(attachment.bytes)}</span>
+          </span>
+          {hasThumb ? null : (
+            <span className="db-preview-note">
+              {t('previewMissing')}
+              <br />
+              {t('previewMissingHint')}
+            </span>
+          )}
+        </span>
+      ) : null}
+    </>
+  )
+}
+
+/**
+ * Confirmation bubble for the fork action, anchored to its button.
+ *
+ * A fork copies the whole history, so the bubble escalates once the source
+ * Session is past the composer's own "start a new session" threshold: it then
+ * says so in red and offers handing off into a new Session as the recommended
+ * action, next to the red confirm and the plain cancel.
+ */
+function ForkConfirm(props: {
+  t: Locale
+  anchor: React.RefObject<HTMLButtonElement | null>
+  title: string
+  percent: number | null
+  over: boolean
+  onCancel: () => void
+  onFork: () => void
+  onNew: () => void
+}) {
+  const { t, anchor, title, percent, over, onCancel, onFork, onNew } = props
+  const box = useRef<HTMLDivElement | null>(null)
+  const cancel = useRef<HTMLButtonElement | null>(null)
+  const [position, setPosition] = useState<{ left: number; top?: number; bottom?: number; arrow: number } | undefined>(undefined)
+
+  // The bubble is portalled to <body>, so Tab from the trigger would leave the
+  // panel entirely. Focus opens on the safe action: Enter cancels, Tab reaches
+  // the fork and handoff buttons. It waits for the first placement, because the
+  // pre-measure frame paints with `visibility: hidden`, where focus is a no-op.
+  const focused = useRef(false)
+  useEffect(() => {
+    if (position === undefined || focused.current) return
+    focused.current = true
+    cancel.current?.focus({ preventScroll: true })
+  }, [position])
+
+  useEffect(() => {
+    const measure = (): void => {
+      const trigger = anchor.current?.getBoundingClientRect()
+      if (trigger === undefined) return
+      const popup = box.current?.getBoundingClientRect()
+      const placed = placePopup(trigger, popup === undefined ? null : { width: popup.width })
+      if (placed === undefined) return
+      // The arrow follows the button even when the bubble has been pushed off
+      // the trigger to stay inside the viewport.
+      const width = popup?.width ?? 0
+      const arrow = Math.round(Math.min(Math.max(trigger.left + trigger.width / 2 - placed.left, 14), Math.max(14, width - 14)))
+      setPosition(current => current !== undefined
+        && current.left === placed.left
+        && current.top === placed.top
+        && current.bottom === placed.bottom
+        && current.arrow === arrow
+        ? current
+        : {
+          left: placed.left,
+          ...(placed.top === undefined ? {} : { top: placed.top }),
+          ...(placed.bottom === undefined ? {} : { bottom: placed.bottom }),
+          arrow,
+        })
+    }
+    const frame = window.requestAnimationFrame(measure)
+    window.addEventListener('scroll', measure, true)
+    window.addEventListener('resize', measure)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      window.removeEventListener('scroll', measure, true)
+      window.removeEventListener('resize', measure)
+    }
+  }, [anchor])
+
+  useEffect(() => {
+    const onDown = (event: MouseEvent): void => {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      // The popup is portaled, so its own clicks are outside the trigger's subtree.
+      if (box.current?.contains(target) === true) return
+      // The trigger toggles the bubble itself; treating its click as an outside
+      // click would close it and let the toggle reopen it in the same gesture.
+      if (anchor.current?.contains(target) === true) return
+      onCancel()
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      onCancel()
+      anchor.current?.focus()
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [anchor, onCancel])
+
+  if (runtimeCreatePortal === null) return null
+  return runtimeCreatePortal(
+    <div
+      className={`db-confirm${position?.top === undefined ? ' is-above' : ' is-below'}`}
+      ref={box}
+      role="dialog"
+      aria-label={over ? t('forkConfirmAdvice') : t('forkConfirmAsk', { title })}
+      style={position === undefined
+        ? { left: 0, top: 0, visibility: 'hidden' as const }
+        : {
+          left: position.left,
+          ...(position.top === undefined ? {} : { top: position.top }),
+          ...(position.bottom === undefined ? {} : { bottom: position.bottom }),
+        }}
+    >
+      <span className="db-confirm-arrow" style={{ left: position?.arrow ?? 16 }} aria-hidden />
+      <div className="db-confirm-text">
+        {over ? (
+          <>
+            <span>{t('forkConfirmContext', { percent: percent ?? 0 })}</span>
+            <strong className="db-confirm-warn">{t('forkConfirmAdvice')}</strong>
+          </>
+        ) : <span>{t('forkConfirmAsk', { title })}</span>}
+      </div>
+      <div className="db-confirm-actions">
+        <button type="button" className="db-confirm-btn" ref={cancel} onClick={onCancel}>{t('confirmCancel')}</button>
+        {over ? (
+          <>
+            <button type="button" className="db-confirm-btn is-danger" onClick={onFork}>{t('forkConfirmFork')}</button>
+            <button type="button" className="db-confirm-btn is-go" onClick={onNew}>{t('forkConfirmNew')}</button>
+          </>
+        ) : (
+          <button type="button" className="db-confirm-btn is-primary" onClick={onFork}>{t('forkConfirmFork')}</button>
+        )}
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+function ThreadCard(props: {
+  thread: Thread
+  sessions: SessionList
+  board: Board
+  t: Locale
+  models: ModelChoice[] | null
+  modelDefault: ModelSelectionValue | null
+  permissions: PermissionChoice[] | null
+  permissionDefault: string
+  /** Context percentage above which the fork bubble recommends a handoff instead. */
+  suggestNewAbove: number
+  onSelectWorkspace: (workspaceId: string) => void
+  /** Load this card's setup and Session brief into the composer. */
+  onReuse: (thread: Thread) => void
+}) {
+  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, onSelectWorkspace, onReuse } = props
+  const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined
+  const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault)
+  const replyPermissionCurrent = permissionOf(sessions, thread.sessionId)
+  // Only the thread that owns its Session's request renders answer controls; a
+  // finished card in the same workspace must not offer them.
+  const pending = board.pendingFor(thread)
+  const elsewhere = board.pendingElsewhere(thread)
+  const elsewhereOwner = elsewhere ? board.ownerOf(thread.sessionId) : undefined
+  const draft = useAttachmentDraft(board, t)
+  const [replying, setReplying] = useState(false)
+  const [replyText, setReplyText] = useState('')
+  const [replyModel, setReplyModel] = useState('')
+  const [replyEffort, setReplyEffort] = useState('')
+  const [replyPermission, setReplyPermission] = useState('')
+  const [replySending, setReplySending] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [reportOpen, setReportOpen] = useState(true)
+  const [filing, setFiling] = useState(false)
+  const [forkAsk, setForkAsk] = useState(false)
+  const forkTrigger = useRef<HTMLButtonElement | null>(null)
+  const context = contextOf(session)
+  const longTask = thread.task.length > 260 || thread.task.split('\n').length > 4
+  const running = thread.status === 'running' || thread.status === 'queued'
+  const canReply = Boolean(thread.sessionId) && !running && pending === undefined
+  /** A fork copies the history the card's Session already holds. */
+  const forkOverBudget = context !== null && context.percent >= suggestNewAbove
+  const sessionTitle = realSessionTitle(session) ?? thread.sessionTitle
+  const continued = thread.mode !== 'new'
+  const title = thread.title
+
+  // The reply box names the Session's own model; load its fold when the list
+  // summary has not carried it yet, so the control does not fall back to the
+  // deployment default for a Session that chose another route.
+  useEffect(() => {
+    if (replying) board.ensureProjections(thread.sessionId)
+  }, [board, replying, thread.sessionId])
+
+  const sendReply = async (): Promise<void> => {
+    const text = replyText.trim()
+    if (replySending || (text.length === 0 && draft.attachments.length === 0)) return
+    const attachments = draft.attachments
+    const controls = { model: replyModel, effort: replyEffort, permission: replyPermission }
+    setReplySending(true)
+    setReplyText('')
+    setReplyModel('')
+    setReplyEffort('')
+    setReplyPermission('')
+    draft.clear()
+    try {
+      // The reply box stays open until the Session accepted the prompt, so a
+      // rejected model or permission leaves the picked controls in place.
+      await board.reply(thread, text, attachments, controls)
+      setReplying(false)
+    } finally {
+      setReplySending(false)
+    }
+  }
+
+  const fileable = board.canFile(thread)
+  const fileAway = (): void => {
+    if (filing) return
+    if (!fileable) {
+      board.notify(t('fileBlocked'))
+      return
+    }
+    setFiling(true)
+    // Let the card play its hide animation before the feed drops it.
+    window.setTimeout(() => board.file(thread), 200)
+  }
+
+  return (
+    <article className={`db-card${filing ? ' is-filing' : ''}`} data-status={thread.status}>
+      <div className="db-card-head">
+        <button className="db-badge is-workspace" title={thread.workspaceTitle} onClick={() => onSelectWorkspace(thread.workspaceId)}>
+          {thread.workspaceTitle}
+        </button>
+        <span className="db-card-title" title={title}>{title}</span>
+        {continued && sessionTitle ? (
+          <button
+            className="db-badge is-quiet is-session-link"
+            title={t('openSessionFromTag')}
+            onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}
+          >
+            {t('sessionTag', { title: sessionTitle })}
+          </button>
+        ) : null}
+        <span className="db-spacer" />
+        {context ? <ContextMeter session={session} t={t} /> : null}
+        <span className="db-status"><span className={`db-dot ${statusClass(thread.status)}`} />{statusLabel(thread.status, t)}</span>
+        <span className="db-time">{relativeTime(thread.updatedAt, t)}</span>
+        {!thread.filed ? (
+          <button
+            className={`db-file-btn${fileable ? '' : ' is-locked'}`}
+            title={fileable ? t('fileAwayHint', { title: thread.workspaceTitle }) : t('fileBlocked')}
+            aria-label={t('fileAway')}
+            disabled={filing}
+            onClick={fileAway}
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <rect x="3" y="4" width="18" height="4" rx="1" />
+              <path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
+              <path d="M10 13h4" />
+            </svg>
+            {t('fileAway')}
+          </button>
+        ) : null}
+      </div>
+
+      <div className={`db-task${longTask && !expanded ? ' is-clamped' : ''}`}>{thread.task}</div>
+      {longTask ? (
+        <button className="db-task-toggle" onClick={() => setExpanded(value => !value)}>
+          {expanded ? t('collapse') : t('expand')}
+        </button>
+      ) : null}
+
+      {running ? (
+        <div className="db-progress">
+          <span className="db-spinner" />
+          <span>{thread.status === 'queued' ? t('queuedHint') : `${t('runningHint')} · ${elapsedText(thread.startedAt)}`}</span>
+        </div>
+      ) : null}
+
+      {thread.attachments && thread.attachments.length > 0 ? (
+        <div className="db-attach-summary">
+          <span className="db-attach-label">{t('attachmentsLabel', { n: thread.attachments.length })}</span>
+          {thread.attachments.map((attachment, itemIndex) => (
+            <AttachmentChip key={`${attachment.name}-${itemIndex}`} attachment={attachment} t={t} />
+          ))}
+        </div>
+      ) : null}
+
+      {pending !== undefined ? (
+        <PendingBlock thread={thread} pending={pending} board={board} t={t} />
+      ) : elsewhere ? (
+        <div className="db-pending is-quiet">
+          <div className="db-pending-head">
+            <span className="db-dot is-warn" />
+            <span>{t('needsInput')}</span>
+          </div>
+          <div className="db-pending-note">
+            {elsewhereOwner ? t('pendingElsewhere', { title: elsewhereOwner.title }) : t('pendingWaiting')}
+          </div>
+          <div className="db-pending-actions">
+            <button className="db-btn" onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}>
+              {t('answerOpen')}
+            </button>
+          </div>
+        </div>
+      ) : thread.status === 'needs-input' ? (
+        <div className="db-progress">
+          <span className="db-dot is-warn" />
+          <span>{t('needsInputHint')}</span>
+        </div>
+      ) : null}
+
+      {thread.report ? (
+        <div className={`db-report${reportOpen ? '' : ' is-collapsed'}`}>
+          <button
+            type="button"
+            className="db-report-head"
+            aria-expanded={reportOpen}
+            title={reportOpen ? t('collapse') : t('expand')}
+            onClick={() => setReportOpen(value => !value)}
+          >
+            <strong>@你</strong>
+            <span>{t('report')}</span>
+            <svg className={`db-chevron${reportOpen ? '' : ' is-collapsed'}`} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </button>
+          <div className="db-report-wrap">
+            <div className="db-report-inner">
+              <ReportBody text={thread.report} t={t} />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {thread.error ? <div className="db-error-text">{thread.error}</div> : null}
+
+      <div className="db-actions">
+        {thread.sessionId ? (
+          <button className="db-btn" onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}>
+            {t('openSession')}
+          </button>
+        ) : null}
+        {canReply ? <button className="db-btn" onClick={() => setReplying(value => !value)}>{t('continueFrom')}</button> : null}
+        {thread.status === 'failed' || thread.status === 'stopped' ? (
+          <button className="db-btn" onClick={() => board.retry(thread)}>{t('retry')}</button>
+        ) : null}
+        {thread.sessionId ? (
+          <button className="db-btn" title={t('reuseSetupHint')} onClick={() => onReuse(thread)}>{t('reuseSetup')}</button>
+        ) : null}
+        {thread.sessionId ? (
+          <span className="db-fork-wrap">
+            <button
+              ref={forkTrigger}
+              className={`db-btn${forkAsk ? ' is-open' : ''}`}
+              aria-haspopup="dialog"
+              aria-expanded={forkAsk}
+              onClick={() => {
+                // Without a portal there is nowhere to put the bubble; forking
+                // straight away beats a button that opens nothing.
+                if (runtimeCreatePortal === null) {
+                  board.redispatch(thread, 'fork')
+                  return
+                }
+                setForkAsk(value => !value)
+              }}
+            >
+              {t('forkFrom')}
+            </button>
+            {forkAsk ? (
+              <ForkConfirm
+                t={t}
+                anchor={forkTrigger}
+                title={sessionTitle ?? title}
+                percent={context?.percent ?? null}
+                over={forkOverBudget}
+                onCancel={() => {
+                  setForkAsk(false)
+                  forkTrigger.current?.focus()
+                }}
+                onFork={() => {
+                  setForkAsk(false)
+                  board.redispatch(thread, 'fork')
+                }}
+                onNew={() => {
+                  setForkAsk(false)
+                  void board.handoffNew(thread)
+                }}
+              />
+            ) : null}
+          </span>
+        ) : null}
+        {running || thread.status === 'needs-input' ? (
+          <>
+            <span className="db-spacer" />
+            <button className="db-stop-btn" title={t('stopTurnHint')} onClick={() => board.stop(thread)}>
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>
+              {t('stopTurn')}
+            </button>
+          </>
+        ) : null}
+      </div>
+
+      {replying ? (
+        <div className="db-reply" onDragOver={event => event.preventDefault()} onDrop={draft.onDrop}>
+          <textarea
+            className="db-ta"
+            rows={3}
+            value={replyText}
+            placeholder={t('replyPlaceholder')}
+            onChange={event => setReplyText(event.target.value)}
+            onPaste={draft.onPaste}
+            onKeyDown={event => {
+              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                event.preventDefault()
+                sendReply()
+              }
+            }}
+          />
+          <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
+          <div className="db-actions" style={{ marginTop: 0 }}>
+            <AttachButton t={t} onPick={draft.pick} inputRef={draft.inputRef} onFiles={draft.addFiles} />
+            <DispatchPickers
+              t={t}
+              models={models}
+              permissions={permissions}
+              model={replyModel}
+              effort={replyEffort}
+              permission={replyPermission}
+              current={replyCurrent}
+              currentPermission={replyPermissionCurrent}
+              permissionDefault={permissionDefault}
+              onModel={value => { setReplyModel(value); setReplyEffort('') }}
+              onEffort={setReplyEffort}
+              onPermission={setReplyPermission}
+            />
+            <button className="db-btn is-primary" disabled={replySending || (replyText.trim().length === 0 && draft.attachments.length === 0)} onClick={sendReply}>{t('reply')}</button>
+            <button className="db-btn" onClick={() => { setReplying(false); setReplyText(''); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear() }}>{t('close')}</button>
+          </div>
+        </div>
+      ) : null}
+    </article>
+  )
+}
+
+/**
+ * Board settings, opened from the panel header.
+ *
+ * Everything here is local to this browser. The popover closes on an outside
+ * press or Escape, like every other menu in the shell, instead of staying open
+ * until its own × is found.
+ */
+function SettingsPopover(props: { t: Locale; board: Board; onClose: () => void }) {
+  const { t, board, onClose } = props
+  const settings = board.getSettings()
+  const ref = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const onDown = (event: MouseEvent): void => {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      if (ref.current?.contains(target)) return
+      // The trigger owns its own toggle; closing here would reopen immediately.
+      if (target instanceof Element && target.closest('[data-db="settings-trigger"]')) return
+      onClose()
+    }
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') onClose() }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  return (
+    <div className="db-settings" role="dialog" aria-label={t('settings')} ref={ref}>
+      <header className="db-settings-head">
+        <span className="db-settings-icon" aria-hidden>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="3.2" />
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.08a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.08A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.08A1.7 1.7 0 0 0 10 3.04V3a2 2 0 1 1 4 0v.08A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.08a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.08a1.7 1.7 0 0 0-1.52 1Z" />
+          </svg>
+        </span>
+        <span className="db-settings-titles">
+          <strong>{t('settings')}</strong>
+          <span>{t('settingsHint')}</span>
+        </span>
+        <button type="button" className="db-settings-close" aria-label={t('close')} onClick={onClose}>×</button>
+      </header>
+
+      <div className="db-settings-body">
+        <div className="db-field">
+          <span className="db-field-label">{t('settingsDefaultMode')}</span>
+          <div className="db-seg" role="group" aria-label={t('settingsDefaultMode')}>
+            {(['new', 'continue', 'fork'] as Mode[]).map(candidate => (
+              <button
+                key={candidate}
+                type="button"
+                aria-pressed={settings.defaultMode === candidate}
+                className={settings.defaultMode === candidate ? 'is-active' : ''}
+                onClick={() => board.updateSettings({ defaultMode: candidate })}
+              >
+                {candidate === 'new' ? t('modeNew') : candidate === 'continue' ? t('modeContinue') : t('modeFork')}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="db-field">
+          <span className="db-field-label">{t('settingsThreshold')}</span>
+          <input
+            key={`threshold-${settings.suggestNewAbove}`}
+            type="number" min={50} max={95} step={5} defaultValue={settings.suggestNewAbove}
+            onBlur={event => board.updateSettings({ suggestNewAbove: Number(event.target.value) })}
+          />
+        </div>
+
+        <div className="db-field">
+          <span className="db-field-label">{t('settingsMaxHandoff')}</span>
+          <input
+            key={`handoff-${settings.maxHandoffChars}`}
+            type="number" min={500} max={8000} step={500} defaultValue={settings.maxHandoffChars}
+            onBlur={event => board.updateSettings({ maxHandoffChars: Number(event.target.value) })}
+          />
+        </div>
+      </div>
+
+      <footer className="db-settings-foot">
+        <button className="db-btn" onClick={() => board.resetSettings()}>{t('settingsReset')}</button>
+        <button className="db-btn is-primary" onClick={onClose}>{t('close')}</button>
+      </footer>
+    </div>
+  )
+}
+
+function TriggerRow(props: { item: TriggerItem; active: boolean; index: number; t: Locale; onPick: (item: TriggerItem) => void }) {
+  const { item, active, index, t, onPick } = props
+  if (item.kind === 'file') {
+    const slash = item.path.lastIndexOf('/')
+    const name = slash >= 0 ? item.path.slice(slash + 1) : item.path
+    const parent = slash >= 0 ? item.path.slice(0, slash) : ''
+    const directory = item.fileKind === 'directory'
+    return (
+      <button
+        className={`db-mention-item is-file${active ? ' is-active' : ''}`}
+        role="option"
+        aria-selected={active}
+        data-index={index}
+        onMouseDown={event => { event.preventDefault(); onPick(item) }}
+      >
+        <span className="db-mention-glyph" aria-hidden>
+          {directory ? (
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+            </svg>
+          ) : (
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+              <path d="M14 3v5h5" />
+            </svg>
+          )}
+        </span>
+        <span className="db-mention-main">
+          <span className="db-mention-title">{directory ? `${name}/` : name}</span>
+          {item.path !== `${name}${directory ? '/' : ''}`
+            ? <span className="db-mention-sub">{directory ? `${item.path}/` : item.path}</span>
+            : null}
+        </span>
+      </button>
+    )
+  }
+  if (item.kind === 'command' || item.kind === 'skill') {
+    const command = item.kind === 'command' ? item : null
+    return (
+      <button
+        className={`db-mention-item is-${item.kind}${active ? ' is-active' : ''}`}
+        role="option"
+        aria-selected={active}
+        data-index={index}
+        onMouseDown={event => { event.preventDefault(); onPick(item) }}
+      >
+        <span className="db-mention-glyph is-slash" aria-hidden>/</span>
+        <span className="db-mention-main">
+          <span className="db-mention-title">{item.name}</span>
+          {item.description ? <span className="db-mention-sub">{item.description}</span> : null}
+        </span>
+        <span className="db-mention-meta">
+          {command?.hint ? <span className="db-mention-hint">{command.hint}</span> : null}
+          {item.kind === 'skill' && !item.modelInvocable
+            ? <span className="db-mention-tag">{t('mentionSkillUserOnly')}</span>
+            : null}
+        </span>
+      </button>
+    )
+  }
+  const session = item.kind === 'session' ? item : null
+  const workspace = item.kind === 'workspace' ? item : null
+  return (
+    <button
+      className={`db-mention-item${item.kind === 'session' ? ' is-session' : ''}${active ? ' is-active' : ''}`}
+      role="option"
+      aria-selected={active}
+      data-index={index}
+      onMouseDown={event => { event.preventDefault(); onPick(item) }}
+    >
+      <span className="db-mention-main">
+        <span className="db-mention-title">{session ? session.title : workspace?.title}</span>
+        <span className="db-mention-sub">{session ? session.workspaceTitle : workspace?.path}</span>
+      </span>
+      <span className="db-mention-meta">
+        {session ? (
+          <>
+            {session.running ? <span className="db-dot is-running" /> : null}
+            <span>{relativeTime(session.lastActiveAt, t)}</span>
+            {session.percent !== null ? <span className="db-mention-ctx">{session.percent}%</span> : null}
+          </>
+        ) : (
+          <>
+            {workspace && workspace.runningCount > 0 ? <span className="db-dot is-running" /> : null}
+            <span>{t('workspaceSessions', { n: workspace?.sessionCount ?? 0 })}</span>
+          </>
+        )}
+      </span>
+    </button>
+  )
+}
+
+function TriggerMenu(props: {
+  t: Locale
+  kind: TriggerKind
+  items: TriggerItem[]
+  index: number
+  loading: boolean
+  /** Current `@` directory scope, shown above the file rows. */
+  drillPath?: string
+  /** Ascend one directory from {@link drillPath}. */
+  onUp?: () => void
+  /** Empty-state copy when the trigger has no rows; a missing workspace names itself. */
+  empty?: string
+  onPick: (item: TriggerItem) => void
+}) {
+  const { t, kind, items, index, loading, drillPath, onUp, empty, onPick } = props
+  const listRef = useRef<HTMLDivElement | null>(null)
+  // The dropdown is a fixed-height scroller; the active row must stay visible
+  // when the keyboard walks past the fold, without scrolling the page.
+  useEffect(() => {
+    const box = listRef.current
+    if (box === null) return
+    const row = box.querySelector<HTMLElement>(`[data-index="${index}"]`)
+    if (row === null) return
+    const boxRect = box.getBoundingClientRect()
+    const rowRect = row.getBoundingClientRect()
+    if (rowRect.top < boxRect.top) box.scrollTop -= boxRect.top - rowRect.top
+    else if (rowRect.bottom > boxRect.bottom) box.scrollTop += rowRect.bottom - boxRect.bottom
+  }, [index, items.length])
+  if (items.length === 0) {
+    const fallback = loading
+      ? t('mentionLoading')
+      : empty ?? (kind === '@' ? t('mentionNoFiles') : kind === '/' ? t('mentionNoCommands') : t('mentionEmpty'))
+    return <div className="db-mention"><div className="db-mention-empty">{fallback}</div></div>
+  }
+  const rows: React.ReactNode[] = []
+  let lastKind: TriggerItem['kind'] | null = null
+  const sectionOf = (item: TriggerItem): string => {
+    switch (item.kind) {
+      case 'session': return t('mentionSessions')
+      case 'workspace': return t('mentionWorkspaces')
+      case 'file': return t('mentionFiles')
+      case 'command': return t('mentionCommands')
+      case 'skill': return t('mentionSkills')
+      default: return ''
+    }
+  }
+  items.forEach((item, itemIndex) => {
+    if (item.kind !== lastKind) {
+      rows.push(
+        <div className="db-mention-section" key={`section-${item.kind}`}>{sectionOf(item)}</div>,
+      )
+      lastKind = item.kind
+    }
+    const key = item.kind === 'session' ? `s-${item.id}`
+      : item.kind === 'workspace' ? `w-${item.workspaceId}`
+        : item.kind === 'file' ? `f-${item.path}`
+          : item.kind === 'command' ? `c-${item.name}`
+            : `k-${item.name}`
+    rows.push(
+      <TriggerRow
+        key={key}
+        item={item}
+        active={itemIndex === index}
+        index={itemIndex}
+        t={t}
+        onPick={onPick}
+      />,
+    )
+  })
+  return (
+    <div className="db-mention" role="listbox" ref={listRef}>
+      {kind === '@' && drillPath ? (
+        <div className="db-mention-crumb">
+          {onUp ? (
+            <button
+              type="button"
+              className="db-mention-up"
+              title={t('mentionUp')}
+              aria-label={t('mentionUp')}
+              onMouseDown={event => { event.preventDefault(); onUp() }}
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="m12 19V5" /><path d="m5 12 7-7 7 7" />
+              </svg>
+            </button>
+          ) : null}
+          <span className="db-mention-path">@{drillPath}</span>
+        </div>
+      ) : null}
+      {rows}
+      <div className="db-mention-foot">{t('mentionHint')}</div>
+    </div>
+  )
+}
+
+/**
+ * Sessions of the selected workspace, offered as an explicit continuation target.
+ *
+ * The list is every non-blank Session of that workspace, newest first; it
+ * reveals 20 rows per batch so a long history stays scrolling instead of
+ * freezing, and the header names how many sessions exist versus how many are
+ * hidden because they never received a prompt.
+ */
+function TargetPicker(props: {
+  t: Locale
+  rows: SessionRow[]
+  /** Every Session attached to the workspace, including the hidden blank ones. */
+  totalSessions: number
+  selectedId: string
+  auto: SessionRow | null
+  onPick: (sessionId: string) => void
+  onClose: () => void
+}) {
+  const { t, rows, totalSessions, selectedId, auto, onPick, onClose } = props
+  const [query, setQuery] = useState('')
+  const [visible, setVisible] = useState(TARGET_PAGE_SIZE)
+
+  useEffect(() => { setVisible(TARGET_PAGE_SIZE) }, [query, rows])
+
+  const trimmed = query.trim()
+  const filtered = useMemo(() => {
+    if (trimmed.length === 0) return rows
+    const needle = trimmed.toLowerCase()
+    return rows.filter(row => row.displayTitle.toLowerCase().includes(needle))
+  }, [rows, trimmed])
+
+  const shown = filtered.slice(0, visible)
+  const remaining = filtered.length - shown.length
+  const hidden = Math.max(0, totalSessions - rows.length)
+
+  const note = trimmed.length > 0
+    ? t('targetMatched', { n: filtered.length, total: rows.length })
+    : hidden > 0
+      ? `${t('targetCount', { n: rows.length })} · ${t('targetHidden', { n: hidden })}`
+      : t('targetCount', { n: rows.length })
+
+  const revealMore = (): void => {
+    if (remaining <= 0) return
+    setVisible(value => value + TARGET_PAGE_SIZE)
+  }
+
+  const row = (session: SessionRow) => {
+    const rowContext = contextOf(session)
+    return (
+      <button
+        key={session.id}
+        className={`db-mention-item is-session${selectedId === session.id ? ' is-active' : ''}`}
+        role="option"
+        aria-selected={selectedId === session.id}
+        onMouseDown={event => { event.preventDefault(); onPick(session.id); onClose() }}
+      >
+        <span className="db-mention-main">
+          <span className="db-mention-title">{session.displayTitle}</span>
+          <span className="db-mention-sub">{relativeTime(lastActiveOf(session), t)}</span>
+        </span>
+        <span className="db-mention-meta">
+          {session.running ? <span className="db-dot is-running" /> : null}
+          {rowContext ? <span className="db-mention-ctx">{rowContext.percent}%</span> : null}
+        </span>
+      </button>
+    )
+  }
+
+  return (
+    <div className="db-picker db-picker-target" role="listbox" aria-label={t('targetPick')}>
+      <div className="db-picker-search" onMouseDown={event => event.stopPropagation()}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+          <circle cx="11" cy="11" r="6.5" />
+          <path d="m16 16 4.5 4.5" />
+        </svg>
+        <input
+          autoFocus
+          value={query}
+          placeholder={t('targetSearch')}
+          aria-label={t('targetSearch')}
+          onChange={event => setQuery(event.target.value)}
+          onMouseDown={event => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              onClose()
+              return
+            }
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              const first = filtered[0]
+              if (first) { onPick(first.id); onClose() }
+            }
+          }}
+        />
+        {query.length > 0 ? (
+          <button type="button" aria-label={t('targetSearchClear')} onMouseDown={event => event.preventDefault()} onClick={() => setQuery('')}>×</button>
+        ) : null}
+      </div>
+      <div className="db-picker-note">{note}</div>
+      <div
+        className="db-picker-list"
+        onScroll={(event) => {
+          const element = event.currentTarget
+          if (remaining > 0 && element.scrollTop + element.clientHeight >= element.scrollHeight - 32) revealMore()
+        }}
+      >
+        {trimmed.length === 0 ? (
+          <button
+            className={`db-mention-item${selectedId === '' ? ' is-active' : ''}`}
+            role="option"
+            aria-selected={selectedId === ''}
+            onMouseDown={event => { event.preventDefault(); onPick(''); onClose() }}
+          >
+            <span className="db-mention-main">
+              <span className="db-mention-title">
+                {auto ? t('targetAuto', { title: auto.displayTitle }) : t('targetAutoEmpty')}
+              </span>
+              <span className="db-mention-sub">{t('autoSession')}</span>
+            </span>
+          </button>
+        ) : null}
+        <div className="db-mention-section">{t('mentionSessions')}</div>
+        {rows.length === 0 ? <div className="db-mention-empty">{t('noTarget')}</div> : null}
+        {rows.length > 0 && filtered.length === 0 ? <div className="db-mention-empty">{t('targetSearchEmpty')}</div> : null}
+        {shown.map(row)}
+      </div>
+      {remaining > 0 ? (
+        <button type="button" className="db-picker-more" onMouseDown={event => event.preventDefault()} onClick={revealMore}>
+          {t('targetMore', { n: remaining })}
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
+/** One Session offered as a handoff source, with the labels the picker shows. */
+interface HandoffSource {
+  sessionId: string
+  title: string
+  workspaceTitle: string
+  /** Workspace root, used to rebase file references in the brief. */
+  workspacePath: string
+  /** Last activity, used for ordering and the row subtitle. */
+  at: number
+  /** Context pressure percentage when the shell publishes it. */
+  percent: number | null
+}
+
+/**
+ * Readiness of the brief attached to one dispatch.
+ *
+ * `loading` and `error` are both live states, not decoration: a dispatch whose
+ * brief is not `ready` cannot be sent, so a failed read never degrades into a
+ * silent "new session without the context the user asked for".
+ */
+type HandoffState =
+  | { status: 'idle' }
+  | { status: 'loading'; source: HandoffSource }
+  | { status: 'ready'; source: HandoffSource; text: string }
+  | { status: 'error'; source: HandoffSource; message: string }
+
+/**
+ * Sessions a new session can start from, across every workspace.
+ *
+ * The list is searchable over the session title and its workspace, and pages
+ * rows in batches so a long history stays scrollable. A handoff is only ever
+ * built from the session the user picks here; there is no implicit default.
+ */
+function HandoffPicker(props: {
+  t: Locale
+  choice: string
+  sources: HandoffSource[]
+  onPick: (sessionId: string) => void
+  onClose: () => void
+}) {
+  const { t, choice, sources, onPick, onClose } = props
+  const [query, setQuery] = useState('')
+  const [visible, setVisible] = useState(TARGET_PAGE_SIZE)
+
+  useEffect(() => { setVisible(TARGET_PAGE_SIZE) }, [query, sources])
+
+  const trimmed = query.trim().toLowerCase()
+  const filtered = useMemo(() => {
+    if (trimmed.length === 0) return sources
+    return sources.filter(source => `${source.title} ${source.workspaceTitle}`.toLowerCase().includes(trimmed))
+  }, [sources, trimmed])
+
+  const shown = filtered.slice(0, visible)
+  const remaining = filtered.length - shown.length
+  const note = trimmed.length > 0
+    ? t('handoffMatched', { n: filtered.length, total: sources.length })
+    : t('handoffCount', { n: sources.length })
+
+  const row = (
+    key: string,
+    title: string,
+    subtitle: string | null,
+    active: boolean,
+    pick: () => void,
+  ) => (
+    <button
+      key={key}
+      type="button"
+      className={`db-handoff-item${active ? ' is-active' : ''}`}
+      role="option"
+      aria-selected={active}
+      onMouseDown={event => { event.preventDefault(); pick() }}
+    >
+      <span className="db-mention-main">
+        <span className="db-mention-title">{title}</span>
+        {subtitle ? <span className="db-mention-sub">{subtitle}</span> : null}
+      </span>
+    </button>
+  )
+
+  return (
+    <div className="db-picker db-picker-target db-handoff-menu" role="listbox" aria-label={t('handoffPick')}>
+      <div className="db-picker-search" onMouseDown={event => event.stopPropagation()}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+          <circle cx="11" cy="11" r="6.5" />
+          <path d="m16 16 4.5 4.5" />
+        </svg>
+        <input
+          autoFocus
+          value={query}
+          placeholder={t('handoffSearch')}
+          aria-label={t('handoffSearch')}
+          onChange={event => setQuery(event.target.value)}
+          onMouseDown={event => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              // Escape dismisses the picker; it must not re-pick the current
+              // source, which would rebuild — and discard edits to — the brief.
+              onClose()
+              return
+            }
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              const first = filtered[0]
+              if (first) onPick(first.sessionId)
+            }
+          }}
+        />
+        {query.length > 0 ? (
+          <button type="button" aria-label={t('searchClear')} onMouseDown={event => event.preventDefault()} onClick={() => setQuery('')}>×</button>
+        ) : null}
+      </div>
+      <div className="db-picker-note">{note}</div>
+      <div
+        className="db-picker-list"
+        onScroll={(event) => {
+          const element = event.currentTarget
+          if (remaining > 0 && element.scrollTop + element.clientHeight >= element.scrollHeight - 32) {
+            setVisible(value => value + TARGET_PAGE_SIZE)
+          }
+        }}
+      >
+        {sources.length === 0 ? <div className="db-mention-empty">{t('handoffEmpty')}</div> : null}
+        {sources.length > 0 && filtered.length === 0 ? <div className="db-mention-empty">{t('handoffSearchEmpty')}</div> : null}
+        {shown.map(source => row(
+          source.sessionId,
+          source.title,
+          `${t('handoffMeta', { workspace: source.workspaceTitle, time: relativeTime(source.at, t) })}${source.percent === null ? '' : ` · ${source.percent}%`}`,
+          choice === source.sessionId,
+          () => onPick(source.sessionId),
+        ))}
+      </div>
+      {remaining > 0 ? (
+        <button type="button" className="db-picker-more" onMouseDown={event => event.preventDefault()} onClick={() => setVisible(value => value + TARGET_PAGE_SIZE)}>
+          {t('targetMore', { n: remaining })}
+        </button>
+      ) : null}
+      <div className="db-mention-foot">{t('handoffMenuHint')}</div>
+    </div>
+  )
+}
+
+function Composer(props: {
+  t: Locale
+  board: Board
+  workspaces: WorkspaceRow[]
+  sessions: SessionList
+  settings: Settings
+  models: ModelChoice[] | null
+  /** Deployment default model for a dispatch with no target Session yet. */
+  modelDefault: ModelSelectionValue | null
+  permissions: PermissionChoice[] | null
+  permissionDefault: string
+  agents: AgentChoice[] | null
+  workspaceId: string | null
+  onWorkspace: (workspaceId: string | null) => void
+  /** A card the user picked: what to target and a fresh nonce per pick. */
+  prefill: ComposerPrefill | null
+}) {
+  const { t, board, workspaces, sessions, settings, models, modelDefault, permissions, permissionDefault, agents, workspaceId, onWorkspace, prefill } = props
+  const [text, setText] = useState('')
+  const [mode, setMode] = useState<Mode>(settings.defaultMode)
+  const [targetSessionId, setTargetSessionId] = useState('')
+  const [trigger, setTrigger] = useState<TriggerState | null>(null)
+  const [triggerIndex, setTriggerIndex] = useState(0)
+  /** `@` candidates; the workspace-scoped query owns the list. */
+  const [fileItems, setFileItems] = useState<FileItem[]>([])
+  /** `/` candidates; one catalog load serves every query until the target changes. */
+  const [commandItems, setCommandItems] = useState<CommandItem[]>([])
+  const [skillItems, setSkillItems] = useState<SkillItem[]>([])
+  const [triggerLoading, setTriggerLoading] = useState(false)
+  /** One-shot request to open a panel control from `/model`, `/file`, or `/permission`. */
+  const [pickerRequest, setPickerRequest] = useState<{ kind: 'model' | 'permission'; nonce: number } | null>(null)
+  // Opening the board always starts with no handoff: a new session attaches a
+  // brief only after the user picks one for this dispatch.
+  const [handoff, setHandoff] = useState<HandoffState>({ status: 'idle' })
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const handoffRequest = useRef(0)
+  const [modelChoice, setModelChoice] = useState('')
+  const [modelEffort, setModelEffort] = useState('')
+  const [permissionChoice, setPermissionChoice] = useState('')
+  const [agentChoice, setAgentChoice] = useState('')
+  const [sending, setSending] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [handoffOpen, setHandoffOpen] = useState(false)
+  const draft = useAttachmentDraft(board, t)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const lastWorkspace = useRef(workspaceId)
+
+  const workspace = workspaces.find(item => item.workspaceId === workspaceId)
+
+  useEffect(() => {
+    // The workspace list arrives after the panel mounts; a remembered target
+    // must not be dropped before it has had a chance to appear.
+    if (workspaceId && !workspace && workspaces.length > 0) onWorkspace(null)
+  }, [workspaceId, workspace, workspaces.length, onWorkspace])
+
+  useEffect(() => {
+    if (!pickerOpen && !handoffOpen) return undefined
+    const close = (): void => { setPickerOpen(false); setHandoffOpen(false) }
+    document.addEventListener('mousedown', close)
+    return () => document.removeEventListener('mousedown', close)
+  }, [pickerOpen, handoffOpen])
+
+  // A file reference is relative to the workspace it was picked in; after a
+  // workspace change the old `@…` token would address a different tree (or no
+  // workspace at all), so the composer drops the token and keeps the prose.
+  useEffect(() => {
+    const previous = lastWorkspace.current
+    lastWorkspace.current = workspaceId
+    if (previous === null || previous === workspaceId) return
+    setText(value => stripAtMentions(value))
+    setTrigger(null)
+    setTriggerIndex(0)
+    setFileItems([])
+    setCommandItems([])
+    setSkillItems([])
+  }, [workspaceId])
+
+  /** Every non-blank Session with its workspace, newest activity first. */
+  const allSessions = useMemo(() => {
+    const entries: { row: SessionRow; workspace: WorkspaceRow }[] = []
+    for (const owner of workspaces) {
+      for (const id of owner.sessionIds) {
+        const row = sessions.byId[id]
+        if (!row || row.blank) continue
+        entries.push({ row, workspace: owner })
+      }
+    }
+    entries.sort((left, right) => lastActiveOf(right.row) - lastActiveOf(left.row))
+    return entries
+  }, [workspaces, sessions])
+
+  /** Every continuable Session of the workspace; the picker pages the long tail. */
+  const sessionRows = useMemo(() => {
+    const ids = workspace?.sessionIds ?? []
+    return ids
+      .map(id => sessions.byId[id])
+      .filter(Boolean)
+      .filter(row => !row.blank)
+      .sort((a, b) => lastActiveOf(b) - lastActiveOf(a))
+  }, [workspace, sessions])
+
+  const autoTarget = sessionRows.find(row => !row.running) ?? sessionRows[0] ?? null
+  const target = targetSessionId ? (sessions.byId[targetSessionId] ?? null) : autoTarget
+  const targetContext = contextOf(target)
+  // New dispatches have no Session yet, so the deployment default stands in for
+  // "what it will run"; continuation targets report their own recorded route.
+  const currentModel = effectiveSelectionOf(sessions, mode === 'new' ? undefined : target?.id, modelDefault)
+  const currentPermission = permissionOf(sessions, mode === 'new' ? undefined : target?.id)
+  const currentAgent = agentPresetOf(sessions, mode === 'new' ? undefined : target?.id)
+  const projectionChecked = useRef(new Set<string>())
+  useEffect(() => {
+    const sessionId = mode === 'new' ? undefined : target?.id
+    if (!sessionId || projectionChecked.current.has(sessionId)) return
+    projectionChecked.current.add(sessionId)
+    board.ensureProjections(sessionId)
+  }, [board, mode, target?.id])
+  // A brief exists only after the user picks a source session for this
+  // dispatch: there is no automatic source and no default one.
+  const handoffOn = handoff.status !== 'idle'
+  const handoffReady = handoff.status === 'ready'
+  const handoffSources = useMemo<HandoffSource[]>(() => allSessions.map(entry => ({
+    sessionId: entry.row.id,
+    title: entry.row.displayTitle,
+    workspaceTitle: entry.workspace.title,
+    workspacePath: entry.workspace.path,
+    at: lastActiveOf(entry.row),
+    percent: contextOf(entry.row)?.percent ?? null,
+  })), [allSessions])
+
+  /**
+   * Build the brief for one picked source Session.
+   *
+   * The read is bounded and read-only, and a newer pick supersedes an older one
+   * by request token, so a slow read can never overwrite the current choice.
+   * @param source - Session whose work the new Session continues.
+   */
+  const loadHandoff = async (source: HandoffSource): Promise<void> => {
+    const token = handoffRequest.current + 1
+    handoffRequest.current = token
+    setHandoff({ status: 'loading', source })
+    try {
+      const read = await board.readSessionEvents(source.sessionId)
+      if (handoffRequest.current !== token) return
+      const text = buildHandoffBrief({
+        sessionId: source.sessionId,
+        title: source.title,
+        workspaceTitle: source.workspaceTitle,
+        when: relativeTime(source.at, t),
+        events: read.events,
+        workspacePath: source.workspacePath,
+        budget: settings.maxHandoffChars,
+        partial: read.partial,
+      })
+      if (text.length === 0) throw new Error(t('handoffEmptySession'))
+      setHandoff({ status: 'ready', source, text })
+    } catch (error: any) {
+      if (handoffRequest.current !== token) return
+      setHandoff({ status: 'error', source, message: errorMessage(error) })
+    }
+  }
+
+  /** Apply one handoff pick, or clear it when the picker reported no choice. */
+  const pickHandoff = (sessionId: string): void => {
+    setHandoffOpen(false)
+    // Re-picking the session already attached must not rebuild the brief: that
+    // would throw away whatever the user edited in the preview.
+    if (handoff.status === 'ready' && handoff.source.sessionId === sessionId) return
+    const source = sessionId === 'none' ? undefined : handoffSources.find(item => item.sessionId === sessionId)
+    if (!source) {
+      handoffRequest.current += 1
+      setHandoff({ status: 'idle' })
+      return
+    }
+    void loadHandoff(source)
+  }
+
+  /** Drop the picked brief; a dispatch then carries the user's text alone. */
+  const clearHandoff = (): void => {
+    handoffRequest.current += 1
+    setHandoff({ status: 'idle' })
+    setHandoffOpen(false)
+    setPreviewOpen(false)
+  }
+
+  /**
+   * The handoff card of one Session, listed or not.
+   *
+   * A card can name a Session the composer's own full list does not carry (the
+   * Session list hides blank rows and is scoped to workspaces the panel sees),
+   * and the reuse action still has to attach it, so this falls back to the
+   * Session row and the workspace that owns it.
+   * @param sessionId - Session the new dispatch starts from.
+   * @returns the source, or undefined when that Session is gone.
+   */
+  const handoffSourceOf = (sessionId: string): HandoffSource | undefined => {
+    const listed = handoffSources.find(item => item.sessionId === sessionId)
+    if (listed !== undefined) return listed
+    const row = sessions.byId[sessionId]
+    if (row === undefined) return undefined
+    const owner = workspaces.find(item => item.sessionIds.includes(sessionId))
+    return {
+      sessionId,
+      title: row.displayTitle,
+      workspaceTitle: owner === undefined ? '' : workspaceLabel(owner),
+      workspacePath: owner?.path ?? '',
+      at: lastActiveOf(row),
+      percent: contextOf(row)?.percent ?? null,
+    }
+  }
+
+  // A card request loads this composer: a filed card continues its Session, and
+  // a reuse request starts a new dispatch from the card's own Session instead.
+  useEffect(() => {
+    if (!prefill) return
+    onWorkspace(prefill.workspaceId)
+    setHandoffOpen(false)
+    setPickerOpen(false)
+    if (prefill.kind === 'continue') {
+      setTargetSessionId(prefill.sessionId)
+      setMode('continue')
+    } else {
+      // The card's Session is not the target: it is what the new Session starts
+      // from, so its recorded setup moves into the controls and its brief into
+      // the handoff, leaving the typed task empty for the user to write.
+      setTargetSessionId('')
+      setMode('new')
+      const model = effectiveSelectionOf(sessions, prefill.sessionId, modelDefault)
+      setModelChoice(model === null ? '' : `${model.provider}/${model.model}`)
+      setModelEffort(model?.reasoningEffort ?? '')
+      setPermissionChoice(permissionOf(sessions, prefill.sessionId) ?? '')
+      setAgentChoice(prefill.agentPreset ?? agentPresetOf(sessions, prefill.sessionId) ?? '')
+      const source = handoffSourceOf(prefill.sessionId)
+      if (source === undefined) {
+        handoffRequest.current += 1
+        setHandoff({ status: 'idle' })
+      } else {
+        void loadHandoff(source)
+      }
+    }
+    window.requestAnimationFrame(() => { textareaRef.current?.focus() })
+  }, [prefill?.nonce])
+
+  const hashItems = useMemo<MentionItem[]>(() => {
+    if (!trigger || trigger.kind !== '#') return []
+    const query = trigger.query.trim().toLowerCase()
+    const match = (haystack: string): boolean => query.length === 0 || haystack.toLowerCase().includes(query)
+    const sessionItems = allSessions
+      .filter(entry => match(`${entry.row.displayTitle} ${entry.workspace.title}`))
+      .sort((left, right) => {
+        // Sessions of the workspace already in play stay on top; recency orders the rest.
+        const leftOwn = left.workspace.workspaceId === workspaceId ? 0 : 1
+        const rightOwn = right.workspace.workspaceId === workspaceId ? 0 : 1
+        if (leftOwn !== rightOwn) return leftOwn - rightOwn
+        return lastActiveOf(right.row) - lastActiveOf(left.row)
+      })
+      .slice(0, 5)
+      .map((entry): MentionItem => ({
+        kind: 'session',
+        id: entry.row.id,
+        title: entry.row.displayTitle,
+        workspaceId: entry.workspace.workspaceId,
+        workspaceTitle: entry.workspace.title,
+        lastActiveAt: lastActiveOf(entry.row),
+        percent: contextOf(entry.row)?.percent ?? null,
+        running: entry.row.running,
+      }))
+    const workspaceItems = workspaces
+      .filter(item => match(`${item.title} ${item.path}`))
+      .map((item): MentionItem => {
+        const rows = item.sessionIds.map(id => sessions.byId[id]).filter(Boolean)
+        return {
+          kind: 'workspace',
+          workspaceId: item.workspaceId,
+          title: workspaceLabel(item),
+          path: item.path,
+          sessionCount: rows.length,
+          runningCount: rows.filter(row => row.running).length,
+          lastActiveAt: rows.reduce((max, row) => Math.max(max, lastActiveOf(row)), 0),
+        }
+      })
+      .sort((left, right) => right.lastActiveAt - left.lastActiveAt)
+      .slice(0, 6)
+    // Workspaces head the list: searching a workspace name almost always means
+    // "start something here", and a new dispatch only needs the workspace.
+    return [...workspaceItems, ...sessionItems]
+  }, [trigger, allSessions, workspaces, sessions, workspaceId])
+
+  // File candidates are a workspace query: no workspace means an empty list,
+  // never a query against someone else's cwd.
+  useEffect(() => {
+    if (!trigger || trigger.kind !== '@') return undefined
+    if (!workspaceId) {
+      setFileItems([])
+      setTriggerLoading(false)
+      return undefined
+    }
+    const controller = new AbortController()
+    setTriggerLoading(true)
+    const timer = window.setTimeout(() => {
+      void board.loadFileReferences(workspaceId, trigger.query, trigger.quoted === true, controller.signal)
+        .then(items => {
+          if (!controller.signal.aborted) setFileItems(items)
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setTriggerLoading(false)
+        })
+    }, 100)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [trigger?.kind, trigger?.query, trigger?.quoted, workspaceId, board])
+
+  // Host commands and skills load once per open/target. The query filters this
+  // list locally, exactly like the native '/' menu.
+  const commandTargetId = mode === 'new' ? '' : (targetSessionId || autoTarget?.id || '')
+  useEffect(() => {
+    if (!trigger || trigger.kind !== '/') return undefined
+    if (!workspaceId || (mode !== 'new' && commandTargetId.length === 0)) {
+      setCommandItems([])
+      setSkillItems([])
+      setTriggerLoading(false)
+      return undefined
+    }
+    const controller = new AbortController()
+    setTriggerLoading(true)
+    void board.loadCommandsAndSkills(workspaceId, commandTargetId.length > 0 ? commandTargetId : null, controller.signal)
+      .then(loaded => {
+        if (controller.signal.aborted) return
+        setCommandItems(loaded.commands)
+        setSkillItems(loaded.skills)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setTriggerLoading(false)
+      })
+    return () => controller.abort()
+  }, [trigger?.kind, workspaceId, mode, commandTargetId, board])
+
+  const triggerItems = useMemo<TriggerItem[]>(() => {
+    if (!trigger) return []
+    if (trigger.kind === '#') return hashItems
+    const query = trigger.query.trim().toLowerCase()
+    const match = (haystack: string): boolean => query.length === 0 || haystack.toLowerCase().includes(query)
+    if (trigger.kind === '@') {
+      return fileItems.filter(item => match(item.path))
+    }
+    const client: CommandItem[] = [
+      { kind: 'command', name: 'model', description: t('commandModelHint'), attachments: false },
+      { kind: 'command', name: 'file', description: t('commandFileHint'), attachments: false },
+    ].filter(item => match(`${item.name} ${item.description ?? ''}`))
+    const commands = commandItems
+      .filter(item => match(`${item.name} ${item.description ?? ''}`))
+      .map((item): CommandItem => item)
+    const skills = skillItems
+      .filter(item => match(`${item.name} ${item.description ?? ''}`))
+      .map((item): SkillItem => item)
+    return [...client, ...commands, ...skills]
+  }, [trigger, hashItems, fileItems, commandItems, skillItems, t])
+
+  /** Open a `/model` or `/permission` panel control, or explain why it is absent. */
+  const openPanelPicker = (kind: 'model' | 'permission'): void => {
+    if (kind === 'model' && (models?.length ?? 0) === 0) {
+      board.notify(t('modelUnavailable'))
+      return
+    }
+    if (kind === 'permission' && (permissions?.length ?? 0) === 0) {
+      board.notify(t('permissionUnavailable'))
+      return
+    }
+    setPickerRequest({ kind, nonce: Date.now() })
+  }
+
+  /** Directory currently scoped by the `@` token, ending with `/`. */
+  const drillPath = trigger?.kind === '@' && trigger.query.includes('/')
+    ? trigger.query.slice(0, trigger.query.lastIndexOf('/') + 1)
+    : undefined
+
+  // A shrinking candidate list must not leave the keyboard on a vanished row.
+  useEffect(() => {
+    setTriggerIndex(index => Math.min(index, Math.max(0, triggerItems.length - 1)))
+  }, [triggerItems.length])
+
+  /** Walk one directory up while keeping the file menu open. */
+  const drillUp = (): void => {
+    if (!trigger || trigger.kind !== '@' || drillPath === undefined) return
+    const trimmed = drillPath.replace(/\/+$/u, '')
+    const slash = trimmed.lastIndexOf('/')
+    const parent = slash >= 0 ? trimmed.slice(0, slash + 1) : ''
+    const insertion = parent.length > 0 ? (trigger.quoted ? `@"${parent}` : `@${parent}`) : '@'
+    const next = text.slice(0, trigger.start) + insertion + text.slice(trigger.caret)
+    setText(next)
+    setTrigger({
+      kind: '@',
+      start: trigger.start,
+      caret: trigger.start + insertion.length,
+      query: parent,
+      quoted: trigger.quoted === true,
+    })
+    setTriggerIndex(0)
+    window.requestAnimationFrame(() => {
+      const element = textareaRef.current
+      if (!element) return
+      element.focus()
+      element.setSelectionRange(trigger.start + insertion.length, trigger.start + insertion.length)
+    })
+  }
+
+  const pickTrigger = async (picked: TriggerItem): Promise<void> => {
+    if (!trigger) return
+    const start = trigger.start
+    const caret = trigger.caret
+    const close = (): void => { setTrigger(null); setTriggerIndex(0) }
+    const replace = (insertion: string): string => {
+      const next = text.slice(0, start) + insertion + text.slice(caret)
+      setText(next)
+      close()
+      window.requestAnimationFrame(() => {
+        const element = textareaRef.current
+        if (!element) return
+        element.focus()
+        const position = start + insertion.length
+        element.setSelectionRange(position, position)
+      })
+      return next
+    }
+    if (picked.kind === 'file') {
+      const mentionText = fileMentionText(picked.path, picked.fileKind, trigger.quoted === true)
+      if (mentionText === undefined) return
+      if (picked.fileKind === 'directory') {
+        // A directory is a scope, not a reference: keep the menu open and
+        // replace the token with `@dir/` so the next pass lists its children.
+        const next = text.slice(0, start) + mentionText + text.slice(caret)
+        setText(next)
+        setTrigger({
+          kind: '@',
+          start,
+          caret: start + mentionText.length,
+          query: `${picked.path}/`,
+          quoted: mentionText.startsWith('@"'),
+        })
+        setTriggerIndex(0)
+        window.requestAnimationFrame(() => {
+          const element = textareaRef.current
+          if (!element) return
+          element.focus()
+          element.setSelectionRange(start + mentionText.length, start + mentionText.length)
+        })
+        return
+      }
+      replace(mentionText)
+      return
+    }
+    if (picked.kind === 'skill') {
+      replace(`/${picked.name} `)
+      return
+    }
+    if (picked.kind === 'command') {
+      const sessionId = await board.commandSessionId(
+        workspace?.workspaceId ?? null,
+        mode === 'new' ? null : (targetSessionId || autoTarget?.id || null),
+      )
+      // Client-side commands open the panel's own control; they never create a
+      // card and never travel to the Host as text.
+      if (picked.name === 'model') {
+        replace('')
+        openPanelPicker('model')
+        return
+      }
+      if (picked.name === 'file') {
+        replace('')
+        draft.pick()
+        return
+      }
+      if (picked.name === 'permission') {
+        replace('')
+        openPanelPicker('permission')
+        return
+      }
+      if (picked.attachments === false && draft.attachments.length > 0) {
+        board.notify(t('commandAttachmentsUnsupported'))
+        return
+      }
+      // A command without an argument keeps the menu as its launcher: it runs
+      // now and reports through the toast instead of entering the task feed.
+      if (picked.hint === undefined) {
+        if (!sessionId) {
+          board.notify(t('commandNeedsWorkspace'))
+          return
+        }
+        const next = replace('')
+        try {
+          const result = await board.executeCommand(sessionId, `/${picked.name}`, draft.attachments)
+          if (result.length > 0) board.notify(result)
+          if (next.trim().length === 0) draft.clear()
+        } catch (error: any) {
+          board.notify(errorMessage(error))
+        }
+        return
+      }
+      replace(`/${picked.name} `)
+      return
+    }
+    // `#` still chooses the dispatch target.
+    const next = text.slice(0, start) + text.slice(caret)
+    setText(next)
+    close()
+    if (picked.kind === 'session') {
+      // A Session already names its workspace, and picking it means continue.
+      onWorkspace(picked.workspaceId)
+      setTargetSessionId(picked.id)
+      setMode('continue')
+    } else {
+      // A workspace alone has no session to continue, so it defaults to a new one.
+      onWorkspace(picked.workspaceId)
+      setTargetSessionId('')
+      setMode('new')
+    }
+    window.requestAnimationFrame(() => {
+      const element = textareaRef.current
+      if (!element) return
+      element.focus()
+      element.setSelectionRange(start, start)
+    })
+  }
+
+  /**
+   * Drop only the Session binding.
+   *
+   * The workspace stays: removing a continuation target leaves a new session as
+   * the only thing left to dispatch, and the handoff control returns to its
+   * untouched "选择交接" state.
+   */
+  const clearSession = (): void => {
+    setTargetSessionId('')
+    setMode('new')
+    clearHandoff()
+  }
+
+  /** Drop the workspace and everything it carried; the typed task stays. */
+  const clearWorkspace = (): void => {
+    onWorkspace(null)
+    setTargetSessionId('')
+    setMode('new')
+    clearHandoff()
+  }
+
+  const send = async (): Promise<void> => {
+    const task = text.trim()
+    if (sending || !workspace) return
+    if (task.length === 0 && draft.attachments.length === 0) return
+    const attachments = draft.attachments
+    setSending(true)
+    try {
+      if (task.startsWith('/')) {
+        // A typed command line (not only a menu pick) resolves against the
+        // same catalogs. Unknown names and skills fall through as prompts.
+        let commands = commandItems
+        let skills = skillItems
+        if (commands.length === 0 && skills.length === 0) {
+          const loaded = await board.loadCommandsAndSkills(
+            workspace.workspaceId,
+            mode === 'new' ? null : (targetSessionId || autoTarget?.id || null),
+          )
+          commands = loaded.commands
+          skills = loaded.skills
+        }
+        const first = task.slice(1).split(/\s+/u)[0] ?? ''
+        const command = commands.find(item => item.name === first)
+        if (command !== undefined) {
+          const args = task.slice(1 + first.length).trim()
+          if (first === 'model') {
+            setText('')
+            setTrigger(null)
+            openPanelPicker('model')
+            return
+          }
+          if (first === 'file') {
+            setText('')
+            setTrigger(null)
+            draft.pick()
+            return
+          }
+          if (first === 'permission' && args.length === 0) {
+            setText('')
+            setTrigger(null)
+            openPanelPicker('permission')
+            return
+          }
+          if (!command.attachments && attachments.length > 0) {
+            board.notify(t('commandAttachmentsUnsupported'))
+            return
+          }
+          const sessionId = await board.commandSessionId(
+            workspace.workspaceId,
+            mode === 'new' ? null : (targetSessionId || autoTarget?.id || null),
+          )
+          if (!sessionId) {
+            board.notify(t('commandNeedsWorkspace'))
+            return
+          }
+          try {
+            const result = await board.executeCommand(sessionId, task, attachments)
+            if (result.length > 0) board.notify(result)
+            setText('')
+            setTrigger(null)
+            draft.clear()
+          } catch (error: any) {
+            board.notify(errorMessage(error))
+          }
+          return
+        }
+        // A known skill is a prompt (the Host loads the skill body); an unknown
+        // `/foo` also stays a prompt, matching the native composer.
+      }
+      // Until the dispatch has created its Session there is no turn to attach
+      // model or permission to; those land on the Session right after creation.
+      await board.dispatch({
+        workspaceId: workspace.workspaceId,
+        workspaceTitle: workspaceLabel(workspace),
+        task: task.length > 0 ? task : '请看附件。',
+        mode,
+        sessionId: mode === 'new' ? undefined : (targetSessionId || autoTarget?.id),
+        ...(mode === 'new' ? { reuseSessionId: board.draftSessionIdFor(workspace.workspaceId) } : {}),
+        ...(mode === 'new' && handoffReady ? { handoff: { text: handoff.text } } : {}),
+        ...(mode === 'new' && agentChoice.length > 0 ? { agentPreset: agentChoice } : {}),
+        attachments,
+        controls: { model: modelChoice, effort: modelEffort, permission: permissionChoice },
+      })
+      // The task is on the Host now; the card owns its progress. Clear the
+      // draft so the text, pasted images, and the brief cannot be sent twice:
+      // the next dispatch starts from no handoff unless the user picks one.
+      setText('')
+      setTrigger(null)
+      draft.clear()
+      clearHandoff()
+    } catch {
+      // `run` already failed the card; keeping the draft lets the user retry
+      // without retyping or re-attaching.
+    } finally {
+      setSending(false)
+    }
+  }
+
+  // A picked-but-unready brief blocks the send instead of quietly dropping the
+  // context the user asked for; removing the handoff is the explicit way out.
+  const handoffBlocked = mode === 'new' && handoffOn && !handoffReady
+  const handoffLabel = handoff.status === 'idle'
+    ? t('handoffPick')
+    : handoff.status === 'loading'
+      ? t('handoffGenerating')
+      : handoff.status === 'error'
+        ? t('handoffFailed')
+        : t('handoffChip', { title: handoff.source.title })
+  const handoffHint = handoff.status === 'idle'
+    ? t('handoffNone')
+    : handoff.status === 'loading'
+      ? t('handoffGeneratingHint', { title: handoff.source.title })
+      : handoff.status === 'error'
+        ? t('handoffFailedHint', { message: handoff.message })
+        : t('handoffChip', { title: handoff.source.title })
+  const canSend = Boolean(workspace)
+    && !sending
+    && !handoffBlocked
+    && (text.trim().length > 0 || draft.attachments.length > 0)
+    && (mode === 'new' || Boolean(targetSessionId || autoTarget))
+
+  let hint = ''
+  let warn = false
+  if (!workspace) {
+    hint = t('noWorkspace')
+  } else if (handoffBlocked) {
+    // An unready brief names its own reason here; the chip shows the same state
+    // and owns the retry, so the bar only explains why send is unavailable.
+    hint = handoff.status === 'error'
+      ? t('handoffFailedHint', { message: handoff.message })
+      : t('handoffNeedReady')
+    warn = true
+  } else if (mode === 'new') {
+    hint = ''
+  } else if (!target) {
+    hint = t('noTarget')
+    warn = true
+  } else if (targetContext !== null && targetContext.percent >= settings.suggestNewAbove) {
+    // Naming the target is the control's own tooltip; the bar only speaks up
+    // when that choice is risky enough to suggest a new session instead.
+    hint = t('suggestNew', { percent: targetContext.percent })
+    warn = true
+  }
+
+  return (
+    <div className="db-composer">
+      <div className="db-composer-box" onDragOver={event => event.preventDefault()} onDrop={draft.onDrop}>
+        {/* The mode decides what the dispatch does and the Agent preset only
+            exists for a new session, so both head the box; the target chips and
+            the task follow, and the control row keeps only what tunes the run. */}
+        <div className="db-composer-head">
+          <div className="db-modes" role="tablist">
+            {(['new', 'continue', 'fork'] as Mode[]).map(candidate => (
+              <button
+                key={candidate}
+                role="tab"
+                aria-selected={mode === candidate}
+                className={`db-mode${mode === candidate ? ' is-active' : ''}`}
+                onClick={() => setMode(candidate)}
+              >
+                {candidate === 'new' ? t('modeNew') : candidate === 'continue' ? t('modeContinue') : t('modeFork')}
+              </button>
+            ))}
+          </div>
+          <span className="db-spacer" />
+          <AgentPicker
+            t={t}
+            agents={agents}
+            value={agentChoice}
+            mode={mode}
+            current={currentAgent}
+            onChange={setAgentChoice}
+            onRefresh={() => board.refreshAgents()}
+          />
+        </div>
+        {workspace ? (
+          <span className="db-target">
+            <span className="db-target-chip">
+              <span className="db-target-label" title={workspace.path}>#{workspaceLabel(workspace)}</span>
+              <button
+                type="button"
+                aria-label={t('clearWorkspace')}
+                title={t('clearWorkspace')}
+                onClick={clearWorkspace}
+              >
+                ×
+              </button>
+            </span>
+            {mode !== 'new' && target ? (
+              <span className="db-target-chip is-session">
+                <span className="db-target-session" title={target.displayTitle}>「{target.displayTitle}」</span>
+                <button
+                  type="button"
+                  aria-label={t('clearSession')}
+                  title={t('clearSession')}
+                  onClick={clearSession}
+                >
+                  ×
+                </button>
+              </span>
+            ) : null}
+            {/* The brief a new session starts from is part of what the dispatch
+                is made of, so it rides the target row beside the workspace
+                chip; 续接/分叉 have the session chip there instead. */}
+            {mode === 'new' ? (
+              <span className="db-handoff-wrap" onMouseDown={event => event.stopPropagation()}>
+                <span className={`db-handoff-chip${handoffOn ? '' : ' is-off'}${handoff.status === 'error' ? ' is-error' : ''}${handoff.status === 'loading' ? ' is-busy' : ''}`}>
+                  <button
+                    type="button"
+                    className="db-handoff-btn"
+                    aria-label={t('handoffPick')}
+                    aria-expanded={handoffOpen}
+                    title={handoffHint}
+                    onClick={event => { event.stopPropagation(); setHandoffOpen(value => !value) }}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <path d="M4 6h9a3 3 0 0 1 3 3v9" />
+                      <path d="m13 15 3 3 3-3" />
+                    </svg>
+                    <span className="db-handoff-title">{handoffLabel}</span>
+                    <span className="db-caret">▾</span>
+                  </button>
+                  {handoff.status === 'ready' ? (
+                    <button
+                      type="button"
+                      className="db-handoff-act"
+                      aria-label={t('handoffPreview')}
+                      title={t('handoffPreview')}
+                      onClick={event => { event.stopPropagation(); setPreviewOpen(true) }}
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                        <path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12Z" />
+                        <circle cx="12" cy="12" r="2.6" />
+                      </svg>
+                    </button>
+                  ) : null}
+                  {handoff.status === 'error' ? (
+                    <button
+                      type="button"
+                      className="db-handoff-act"
+                      aria-label={t('handoffRetry')}
+                      title={t('handoffRetry')}
+                      onClick={event => { event.stopPropagation(); void loadHandoff(handoff.source) }}
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                        <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+                        <path d="M20 5v6h-6" />
+                      </svg>
+                    </button>
+                  ) : null}
+                  {handoffOn ? (
+                    <button
+                      type="button"
+                      className="db-handoff-x"
+                      aria-label={t('handoffClear')}
+                      title={t('handoffClear')}
+                      onClick={event => { event.stopPropagation(); clearHandoff() }}
+                    >
+                      ×
+                    </button>
+                  ) : null}
+                </span>
+                {handoffOpen ? (
+                  <span onMouseDown={event => event.stopPropagation()}>
+                    <HandoffPicker
+                      t={t}
+                      choice={handoffOn ? handoff.source.sessionId : 'none'}
+                      sources={handoffSources}
+                      onPick={pickHandoff}
+                      onClose={() => setHandoffOpen(false)}
+                    />
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
+          </span>
+        ) : null}
+        <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
+        <textarea
+          ref={textareaRef}
+          className="db-composer-ta"
+          rows={2}
+          value={text}
+          placeholder={t('composerPlaceholder')}
+          onPaste={draft.onPaste}
+          onChange={event => {
+            const value = event.target.value
+            setText(value)
+            // An IME composition owns the keystrokes; opening a candidate menu
+            // on a half-composed character is the native composer's own rule.
+            if ((event.nativeEvent as InputEvent).isComposing) {
+              setTrigger(null)
+              setTriggerIndex(0)
+              return
+            }
+            const caret = event.target.selectionStart ?? value.length
+            setTrigger(findTrigger(value, caret))
+            setTriggerIndex(0)
+          }}
+          onKeyDown={event => {
+            if (trigger) {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                setTriggerIndex(index => Math.min(triggerItems.length - 1, index + 1))
+                return
+              }
+              if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                setTriggerIndex(index => Math.max(0, index - 1))
+                return
+              }
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                const picked = triggerItems[triggerIndex]
+                if (picked) void pickTrigger(picked)
+                return
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                setTrigger(null)
+                return
+              }
+            }
+            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+              event.preventDefault()
+              send()
+            }
+          }}
+        />
+        {trigger ? (
+          <TriggerMenu
+            t={t}
+            kind={trigger.kind}
+            items={triggerItems}
+            index={triggerIndex}
+            loading={triggerLoading}
+            drillPath={trigger.kind === '@' ? drillPath : undefined}
+            onUp={trigger.kind === '@' && drillPath !== undefined ? drillUp : undefined}
+            empty={!workspace && trigger.kind !== '#' ? t('mentionNoWorkspace') : undefined}
+            onPick={item => { void pickTrigger(item) }}
+          />
+        ) : null}
+        <div className="db-composer-bar">
+          {/* The attach control opens the row where the mode tabs used to sit,
+              as the same + circle the Session composer puts beside its task. */}
+          <AttachButton t={t} onPick={draft.pick} inputRef={draft.inputRef} onFiles={draft.addFiles} />
+
+          <DispatchPickers
+            t={t}
+            models={models}
+            permissions={permissions}
+            model={modelChoice}
+            effort={modelEffort}
+            permission={permissionChoice}
+            current={currentModel}
+            currentPermission={currentPermission}
+            permissionDefault={permissionDefault}
+            request={pickerRequest}
+            onModel={(value) => { setModelChoice(value); setModelEffort('') }}
+            onEffort={setModelEffort}
+            onPermission={setPermissionChoice}
+          />
+
+          {/* Until a workspace is picked there is nothing to continue, so the
+              control stays out of the bar instead of opening an empty picker. */}
+          {!workspace ? null : mode !== 'new' ? (
+            <span className="db-target-wrap" onMouseDown={event => event.stopPropagation()}>
+              <button
+                className="db-target-btn"
+                aria-label={t('targetPick')}
+                title={target === null
+                  ? t('targetPick')
+                  : mode === 'fork'
+                    ? t('targetHintFork', { title: target.displayTitle })
+                    : t('targetHintContinue', { title: target.displayTitle, time: relativeTime(lastActiveOf(target), t) })}
+                onClick={event => { event.stopPropagation(); setPickerOpen(value => !value) }}
+              >
+                <span className="db-target-btn-title">{target ? target.displayTitle : t('noTarget')}</span>
+                {target ? (
+                  <span className="db-target-btn-meta">
+                    {relativeTime(lastActiveOf(target), t)}{targetContext ? ` · ${targetContext.percent}%` : ''}
+                  </span>
+                ) : null}
+                <span className="db-caret">▾</span>
+              </button>
+              {pickerOpen ? (
+                <span onMouseDown={event => event.stopPropagation()}>
+                  <TargetPicker
+                    t={t}
+                    rows={sessionRows}
+                    totalSessions={workspace?.sessionIds.length ?? 0}
+                    selectedId={targetSessionId}
+                    auto={autoTarget}
+                    onPick={sessionId => setTargetSessionId(sessionId)}
+                    onClose={() => setPickerOpen(false)}
+                  />
+                </span>
+              ) : null}
+            </span>
+          ) : null}
+
+          {hint.length > 0
+            ? <span className={`db-hint${warn ? ' is-warn' : ''}`}>{hint}</span>
+            : <span className="db-spacer" />}
+          <button className="db-btn is-primary" disabled={!canSend} onClick={send}>{t('send')}</button>
+        </div>
+      </div>
+      {previewOpen && handoff.status === 'ready' ? (
+        <HandoffPreviewDialog
+          t={t}
+          title={handoff.source.title}
+          text={handoff.text}
+          onChange={text => setHandoff({ status: 'ready', source: handoff.source, text })}
+          onRegenerate={() => { setPreviewOpen(false); void loadHandoff(handoff.source) }}
+          onClose={() => setPreviewOpen(false)}
+        />
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * Editable preview of the brief about to travel with a dispatch.
+ *
+ * The brief is built mechanically, so it can carry noise the user wants gone.
+ * Editing here changes only this dispatch's text: the source Session is never
+ * touched, and rebuilding restores what the extractor produced.
+ */
+function HandoffPreviewDialog(props: {
+  t: Locale
+  title: string
+  text: string
+  onChange: (text: string) => void
+  onRegenerate: () => void
+  onClose: () => void
+}) {
+  const { t, title, text, onChange, onRegenerate, onClose } = props
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  return (
+    <div className="db-modal-mask" onMouseDown={onClose}>
+      <div
+        className="db-modal db-handoff-preview"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('handoffPreviewTitle', { title })}
+        onMouseDown={event => event.stopPropagation()}
+      >
+        <header className="db-modal-head">
+          <span className="db-modal-titles">
+            <strong>{t('handoffPreviewTitle', { title })}</strong>
+            <span>{t('handoffPreviewHint')}</span>
+          </span>
+          <span className="db-spacer" />
+          <button type="button" className="db-modal-close" aria-label={t('close')} onClick={onClose}>×</button>
+        </header>
+        <textarea
+          className="db-handoff-preview-text"
+          value={text}
+          onChange={event => onChange(event.target.value)}
+          spellCheck={false}
+        />
+        <footer className="db-modal-foot">
+          <button type="button" className="db-btn" onClick={onRegenerate}>{t('handoffPreviewReset')}</button>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn is-primary" onClick={onClose}>{t('close')}</button>
+        </footer>
+      </div>
+    </div>
+  )
+}
+
+/** Stable selector for the framework's list hooks: keep their memo identity across renders. */
+const selectWhole = (state: any): any => state
+
+/** Status map used when the shell does not expose the Session status hook. */
+const EMPTY_SESSION_STATUS: Map<string, any> = new Map()
+const emptySessionStatus = (selector: (value: Map<string, any>) => any): any => selector(EMPTY_SESSION_STATUS)
+
+/**
+ * Bottom-right overview: what the feed is doing right now.
+ *
+ * Only the task counts are charted. Machine readings were dropped on purpose:
+ * a browser cannot read CPU or GPU utilization, so the panel would have shown
+ * three honest-but-uninteresting numbers next to the one the user asked for.
+ * Filed cards never count — a task that is filed away is done with.
+ */
+function OverviewPanel(props: {
+  t: Locale
+  open: boolean
+  running: number
+  waiting: number
+  done: number
+  onToggle: () => void
+}) {
+  const { t, open, running, waiting, done, onToggle } = props
+  const peak = Math.max(running, waiting, done, 1)
+  const total = running + waiting + done
+  const bars = [
+    { key: 'running', label: t('overviewRunning'), value: running, color: 'var(--dsw-alias-state-business-primary)' },
+    { key: 'waiting', label: t('overviewWaiting'), value: waiting, color: 'var(--dsw-alias-state-warn-primary)' },
+    { key: 'done', label: t('overviewDone'), value: done, color: 'var(--dsw-alias-state-success-primary)' },
+  ]
+
+  return (
+    <aside className={`db-overview${open ? '' : ' is-collapsed'}`} aria-label={t('overview')}>
+      <button
+        type="button"
+        className="db-overview-head"
+        aria-expanded={open}
+        title={open ? t('overviewCollapse') : t('overviewExpand')}
+        onClick={onToggle}
+      >
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M4 20V9M10 20V4M16 20v-7M22 20H2" />
+        </svg>
+        <strong>{t('overview')}</strong>
+        <span className="db-zone-count">{total}</span>
+        <span className="db-spacer" />
+        <svg className={`db-chevron${open ? '' : ' is-collapsed'}`} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+      {open ? (
+        <div className="db-overview-body">
+          <div className="db-chart" role="img" aria-label={`${t('overviewRunning')} ${running} · ${t('overviewWaiting')} ${waiting} · ${t('overviewDone')} ${done}`}>
+            {bars.map(bar => (
+              <div className="db-chart-col" key={bar.key}>
+                <span className="db-chart-value">{bar.value}</span>
+                <span
+                  className="db-chart-bar"
+                  style={{
+                    height: `${Math.max(3, Math.round((bar.value / peak) * 44))}px`,
+                    background: bar.value > 0 ? bar.color : 'var(--dsw-alias-bg-overlay)',
+                  }}
+                />
+                <span className="db-chart-label">{bar.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </aside>
+  )
+}
+
+/** Status-filter glyph: a funnel, the shell's filter affordance. */
+function FilterGlyph({ size = 11 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M4 5h16l-6 7v6l-4 2v-8Z" />
+    </svg>
+  )
+}
+
+/** Status buckets in the order the filter lists them. */
+const STATUS_FILTERS: StatusFilter[] = ['all', 'running', 'needs-input', 'done', 'failed', 'stopped']
+
+/**
+ * Caption of one task status, shared by the filter trigger and its rows.
+ * @param value - the bucket name.
+ * @param t - locale lookup.
+ * @returns the localized label.
+ */
+function statusFilterLabel(value: StatusFilter, t: Locale): string {
+  if (value === 'all') return t('statusAll')
+  if (value === 'running') return t('running')
+  if (value === 'needs-input') return t('needsInput')
+  if (value === 'done') return t('done')
+  if (value === 'failed') return t('failed')
+  return t('stopped')
+}
+
+/**
+ * Task-status filter beside the feed header's search box.
+ *
+ * It reuses the picker used by the composer controls instead of a native
+ * `<select>`: the native list is drawn by the operating system and looked
+ * unlike every other menu in the panel.
+ */
+function StatusFilterPicker(props: { t: Locale; value: StatusFilter; onChange: (value: StatusFilter) => void }) {
+  const { t, value, onChange } = props
+  const [open, setOpen] = useState(false)
+  return (
+    <ControlPicker
+      t={t}
+      label={t('taskFilter')}
+      glyph={<FilterGlyph />}
+      value={statusFilterLabel(value, t)}
+      hideLabel
+      open={open}
+      onOpenChange={setOpen}
+    >
+      {(close) => (
+        <div className="db-popup-list">
+          {STATUS_FILTERS.map(item => (
+            <PickerOption
+              key={item}
+              active={item === value}
+              title={statusFilterLabel(item, t)}
+              onPick={() => { onChange(item); close() }}
+            />
+          ))}
+        </div>
+      )}
+    </ControlPicker>
+  )
+}
+
+function Panel(props: any) {
+  const { t, runtime } = props
+  const board: Board = runtime.board
+  const ctx = runtime.ctx
+  const snapshot = useSyncExternalStore(board.subscribe, board.getSnapshot)
+  // The framework binds these selector hooks to the same services with a
+  // cached snapshot and a selector memo, so the panel need not subscribe by hand.
+  const workspacesSnapshot = props.useWorkspaces(selectWhole)
+  const sessions = props.useSessions(selectWhole) as SessionList
+  // The Session UI status map carries every Session's pending approval or
+  // question, including Sessions no panel is showing, so the board renders and
+  // answers them here instead of sending the user into the Session.
+  const statusSnapshot = (props.useSessionStatus ?? emptySessionStatus)(selectWhole) as Map<string, any>
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [folderId, setFolderId] = useState<string | null>(null)
+  const [folderClosing, setFolderClosing] = useState(false)
+  const [prefill, setPrefill] = useState<ComposerPrefill | null>(null)
+  // A monotonic counter, not the clock: the same card can be picked twice within
+  // one millisecond, and an unchanged nonce would leave the composer untouched.
+  const prefillNonce = useRef(0)
+  const [workspaceQuery, setWorkspaceQuery] = useState('')
+  const [filedQuery, setFiledQuery] = useState('')
+  const [taskQuery, setTaskQuery] = useState('')
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [, forceTick] = useState(0)
+  const folderTimer = useRef<number | null>(null)
+  /** Last folder group seen, kept so the dialog can animate out after it empties. */
+  const folderSnapshot = useRef<FolderGroup | undefined>(undefined)
+  const closeSettings = useCallback(() => setSettingsOpen(false), [])
+
+  useEffect(() => {
+    board.enterBoard()
+    // Heartbeat while the board is the active panel: a client-plugin reload
+    // makes the layout drop its selected panel, and this marker is how the
+    // plugin knows to select the board again instead of leaving the user in
+    // the Session view.
+    const beat = (): void => {
+      try {
+        window.sessionStorage.setItem(ACTIVE_MARKER_KEY, String(Date.now()))
+      } catch {
+        // Private mode or a full quota only loses the restore hint.
+      }
+    }
+    beat()
+    const heartbeat = window.setInterval(beat, ACTIVE_HEARTBEAT_MS)
+    return () => {
+      window.clearInterval(heartbeat)
+      board.panelOpen = false
+    }
+  }, [board])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => forceTick(value => value + 1), 15000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => () => {
+    if (folderTimer.current !== null) window.clearTimeout(folderTimer.current)
+  }, [])
+
+  const ui = board.getUi()
+  const workspaces: WorkspaceRow[] = workspacesSnapshot?.items ?? []
+  const threads = snapshot.threads
+  // Filing moves a card out of the feed; the folder strip above keeps it.
+  const feedThreads = threads.filter(thread => !thread.filed)
+  const runningCount = threads.filter(thread => thread.status === 'running' || thread.status === 'queued').length
+  const waitingCount = threads.filter(thread => thread.status === 'needs-input').length
+  const doneCount = threads.filter(thread => thread.status === 'done' && !thread.filed).length
+  const settings = board.getSettings()
+
+  /** Cards the task header's search box and status filter leave visible. */
+  const visibleThreads = (() => {
+    const query = taskQuery.trim()
+    return feedThreads.filter(thread => {
+      if (statusFilter !== 'all') {
+        const matchesStatus = statusFilter === 'running'
+          ? thread.status === 'running' || thread.status === 'queued'
+          : thread.status === statusFilter
+        if (!matchesStatus) return false
+      }
+      return threadMatches(thread, query)
+    })
+  })()
+
+  /** Filed cards grouped by workspace; a workspace folder exists only after its first filing. */
+  const folders = useMemo<FolderGroup[]>(() => {
+    const groups = new Map<string, FolderGroup>()
+    for (const thread of threads) {
+      if (!thread.filed) continue
+      const live = workspaces.find(item => item.workspaceId === thread.workspaceId)
+      const filedAt = thread.filedAt ?? thread.updatedAt
+      const existing = groups.get(thread.workspaceId)
+      if (existing) {
+        existing.threads.push(thread)
+        existing.lastAt = Math.max(existing.lastAt, filedAt)
+        continue
+      }
+      groups.set(thread.workspaceId, {
+        workspaceId: thread.workspaceId,
+        title: live ? workspaceLabel(live) : thread.workspaceTitle,
+        path: live?.path ?? '',
+        lastAt: filedAt,
+        threads: [thread],
+      })
+    }
+    return [...groups.values()]
+      .map(group => ({
+        ...group,
+        threads: group.threads.sort((left, right) => (right.filedAt ?? 0) - (left.filedAt ?? 0)),
+      }))
+      .sort((left, right) => right.lastAt - left.lastAt)
+  }, [threads, workspaces])
+
+  const folder = folderId ? folders.find(group => group.workspaceId === folderId) : undefined
+  // Restoring the last card of a folder empties it; the dialog still has its
+  // group to fade out with instead of vanishing mid-animation.
+  const shownFolder = folder ?? (folderClosing ? folderSnapshot.current : undefined)
+
+  useEffect(() => {
+    if (folder) folderSnapshot.current = folder
+  }, [folder])
+
+  const openFolder = (workspaceId: string): void => {
+    if (folderTimer.current !== null) {
+      window.clearTimeout(folderTimer.current)
+      folderTimer.current = null
+    }
+    setFolderClosing(false)
+    setFolderId(workspaceId)
+  }
+
+  /** Play the dialog's exit animation before unmounting it. */
+  const closeFolder = (): void => {
+    if (folderId === null) return
+    setFolderClosing(true)
+    folderTimer.current = window.setTimeout(() => {
+      folderTimer.current = null
+      setFolderId(null)
+      setFolderClosing(false)
+    }, 180)
+  }
+
+  const pickFiled = (thread: Thread): void => {
+    setPrefill({
+      kind: 'continue',
+      workspaceId: thread.workspaceId,
+      sessionId: thread.sessionId ?? '',
+      nonce: prefillNonce.current += 1,
+    })
+    closeFolder()
+  }
+
+  /** Load one card's setup and Session brief into the composer as a new dispatch. */
+  const reuseSetup = (thread: Thread): void => {
+    if (!thread.sessionId) return
+    setPrefill({
+      kind: 'reuse',
+      workspaceId: thread.workspaceId,
+      sessionId: thread.sessionId,
+      ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
+      nonce: prefillNonce.current += 1,
+    })
+  }
+
+  /** Put one filed card back into the feed; an emptied folder closes itself. */
+  const restoreFiled = (thread: Thread): void => {
+    const left = (folder?.threads ?? []).filter(candidate => candidate.id !== thread.id).length
+    board.restore(thread)
+    if (left === 0) closeFolder()
+  }
+
+  return (
+    <div className="db-root">
+      <header className="db-head">
+        <div>
+          <h1 className="db-title">{t('panel')}</h1>
+          <div className="db-sub">
+            {t('subtitle', { workspaces: workspaces.length, running: runningCount })}
+            {waitingCount > 0 ? ` · ${t('headerPending', { n: waitingCount })}` : ''}
+          </div>
+        </div>
+        <div className="db-head-actions">
+          <button className="db-btn" title={t('refreshTitle')} onClick={() => { void ctx.sessions.refresh().catch(() => undefined) }}>
+            {t('refreshTitle')}
+          </button>
+          <button className="db-btn" data-db="settings-trigger" onClick={() => setSettingsOpen(value => !value)}>{t('settings')}</button>
+        </div>
+      </header>
+
+      {settingsOpen ? <SettingsPopover t={t} board={board} onClose={closeSettings} /> : null}
+
+      <WorkspaceZone
+        t={t}
+        workspaces={workspaces}
+        sessions={sessions}
+        statuses={statusSnapshot}
+        collapsed={ui.workspaceCollapsed}
+        selectedId={ui.selectedWorkspaceId}
+        query={workspaceQuery}
+        onQuery={setWorkspaceQuery}
+        onToggle={() => board.setWorkspaceCollapsed(!ui.workspaceCollapsed)}
+        onSelect={workspaceId => board.selectWorkspace(workspaceId)}
+      />
+
+      {folders.length > 0 ? (
+        <FolderStrip
+          t={t}
+          folders={folders}
+          collapsed={ui.filedCollapsed}
+          query={filedQuery}
+          onQuery={setFiledQuery}
+          onToggle={() => board.setFiledCollapsed(!ui.filedCollapsed)}
+          onOpen={openFolder}
+        />
+      ) : null}
+
+      <section className="db-feedzone">
+        <ZoneHead
+          title={t('tasksZone')}
+          count={visibleThreads.length}
+          glyph={<TasksGlyph />}
+        >
+          {runningCount > 0 ? (
+            <span className="db-zone-note">{t('runningCount', { n: runningCount })}</span>
+          ) : null}
+          {waitingCount > 0 ? <span className="db-zone-note db-ws-wait">{t('headerPending', { n: waitingCount })}</span> : null}
+          <SearchBox value={taskQuery} placeholder={t('taskSearch')} clearLabel={t('searchClear')} onChange={setTaskQuery} />
+          <StatusFilterPicker t={t} value={statusFilter} onChange={setStatusFilter} />
+        </ZoneHead>
+
+        <main className="db-feed">
+          {snapshot.error ? <div className="db-error">{snapshot.error}</div> : null}
+
+          {feedThreads.length === 0 ? (
+            <div className="db-empty">
+              <strong>{workspaces.length === 0 ? t('emptyWorkspaces') : threads.length === 0 ? t('emptyTitle') : t('emptyFiledTitle')}</strong>
+              {workspaces.length === 0 ? null : <span>{threads.length === 0 ? t('emptyBody') : t('emptyFiledBody')}</span>}
+            </div>
+          ) : visibleThreads.length === 0 ? (
+            <div className="db-empty is-inline">
+              <strong>{t('searchEmptyTasks')}</strong>
+              <span>{`「${taskQuery.trim()}」`}</span>
+            </div>
+          ) : visibleThreads.map(thread => (
+            <ThreadCard
+              key={thread.id}
+              thread={thread}
+              sessions={sessions}
+              board={board}
+              t={t}
+              models={snapshot.models ?? null}
+              modelDefault={snapshot.modelDefault ?? null}
+              permissions={snapshot.permissions ?? null}
+              permissionDefault={snapshot.permissionDefault ?? ''}
+              suggestNewAbove={settings.suggestNewAbove}
+              onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
+              onReuse={reuseSetup}
+            />
+          ))}
+        </main>
+
+        <div className="db-overview-dock">
+          <OverviewPanel
+            t={t}
+            open={ui.overviewOpen}
+            running={runningCount}
+            waiting={waitingCount}
+            done={doneCount}
+            onToggle={() => board.setOverviewOpen(!ui.overviewOpen)}
+          />
+        </div>
+      </section>
+
+
+      <div className="db-composer-wrap">
+        {snapshot.toast ? (
+          <div className="db-toast" key={snapshot.toast.id} role="status">{snapshot.toast.text}</div>
+        ) : null}
+        <Composer
+          t={t}
+          board={board}
+          workspaces={workspaces}
+          sessions={sessions}
+          settings={settings}
+          models={snapshot.models ?? null}
+          modelDefault={snapshot.modelDefault ?? null}
+          permissions={snapshot.permissions ?? null}
+          permissionDefault={snapshot.permissionDefault ?? ''}
+          agents={snapshot.agents ?? null}
+          workspaceId={ui.selectedWorkspaceId}
+          onWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
+          prefill={prefill}
+        />
+      </div>
+
+      {shownFolder ? (
+        <FolderDialog
+          key={shownFolder.workspaceId}
+          t={t}
+          folder={shownFolder}
+          closing={folderClosing}
+          onClose={closeFolder}
+          onPick={pickFiled}
+          onRestore={restoreFiled}
+        />
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * Return control above the Session composer.
+ *
+ * It renders only for the Session the user opened from the board, so Sessions
+ * reached from the sidebar keep their normal chrome.
+ */
+function SessionReturnDock(props: any) {
+  const runtime: Runtime | null = props.runtime ?? currentRuntime
+  if (!runtime) return null
+  const board: Board = runtime.board
+  const snapshot = useSyncExternalStore(board.subscribe, board.getSnapshot)
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : undefined
+  if (!sessionId || snapshot.returnSessionId !== sessionId) return null
+  const t: Locale = typeof props.t === 'function' ? props.t : runtime.ctx.locale.bind(NS)
+  return (
+    <div className="db-return-dock">
+      <button type="button" className="db-return-btn" onClick={() => board.backToBoard()}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="m15 18-6-6 6-6" />
+        </svg>
+        {t('backToBoard')}
+      </button>
+      {snapshot.error ? <span className="db-return-error">{snapshot.error}</span> : null}
+    </div>
+  )
+}
+
+function PanelIcon(props: any) {
+  const { size, active } = props
+  const runtime: Runtime | null = props.runtime ?? currentRuntime
+  if (!runtime) return null
+  const board: Board = runtime.board
+  const snapshot = useSyncExternalStore(board.subscribe, board.getSnapshot)
+  const showDot = snapshot.unread > 0
+  return (
+    <span className="db-icon" style={{ width: size, height: size }}>
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+        <circle cx="6" cy="6" r="2.3" />
+        <circle cx="18" cy="7" r="2.3" />
+        <circle cx="12" cy="18" r="2.3" />
+        <path d="M8.2 7.05 15.7 7.4" />
+        <path d="M7.2 8.2 10.9 15.8" />
+        <path d="M16.7 9.2 13.1 15.8" />
+      </svg>
+      {showDot && !active ? <span className="db-icon-dot" /> : null}
+    </span>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Plugin entry
+// ---------------------------------------------------------------------------
+
+// `layout` selects main panels; the Session view's return control needs it to
+// put the board back on screen.
+export const inject = ['slots', 'locale', 'layout', 'uiWorkspace', 'workspaces', 'sessions', 'uiSession', 'remote', 'remote.session']
+
+/**
+ * Re-select the board when a client-plugin reload dropped the layout's panel.
+ *
+ * The layout clears its selected main panel whenever the `main` slot registry
+ * changes (retainMainPanels), which is exactly what a hot reload of this plugin
+ * does; without this the user lands in the current Session view. Only a marker
+ * refreshed within the last few seconds counts, so an ordinary visit to a
+ * Session is not undone.
+ * @param ctx - client context carrying the layout service.
+ */
+function restoreBoardPanel(ctx: any): void {
+  // A second attempt only runs when the first could not select the panel yet
+  // (its slot registration was still missing); once the board is selected a
+  // later retry could undo a navigation the user just started.
+  const attempt = (step: number): void => {
+    window.setTimeout(() => {
+      const at = Number(window.sessionStorage.getItem(ACTIVE_MARKER_KEY) ?? '0')
+      if (!(Date.now() - at < ACTIVE_RESTORE_WINDOW_MS)) return
+      const layout = ctx.get?.('layout')
+      if (typeof layout?.selectPanel !== 'function') return
+      if (layout.panelInfo?.getSnapshot?.()?.activePanelId !== null) return
+      try {
+        layout.selectPanel(PANEL_ID)
+      } catch {
+        if (step < 2) attempt(step + 1)
+      }
+    }, step === 0 ? 400 : 900)
+  }
+  attempt(0)
+}
+
+export function apply(ctx: any): void {
+  installStyles()
+  ctx.effect(() => ctx.locale.register(NS, DICTS), 'dispatch-board: dictionaries')
+
+  const board = new Board(ctx)
+  ctx.effect(() => {
+    board.start()
+    return () => { board.dispose() }
+  }, 'dispatch-board: engine')
+
+  const runtime: Runtime = { ctx, board }
+  currentRuntime = runtime
+
+  // The permission domain is optional for this plugin: when both remotes are
+  // composed the picker appears, otherwise the board keeps working without it.
+  ctx.inject(['remote.commands', 'remote.permissionPresets'], (controlCtx: any) => {
+    controlCtx.effect(() => {
+      board.attachControlRemotes(controlCtx)
+      return () => board.attachControlRemotes(null)
+    }, 'dispatch-board: dispatch pickers')
+  })
+
+  // The Agent-preset roster is optional too, and lives in its own injection
+  // scope: reading `remote.agentPresets` from the root context is refused when
+  // the plugin did not declare the dependency, which used to hide the picker on
+  // deployments that do mount the domain.
+  ctx.inject(['remote.agentPresets'], (agentCtx: any) => {
+    agentCtx.effect(() => {
+      board.attachAgentRemotes(agentCtx)
+      return () => board.attachAgentRemotes(null)
+    }, 'dispatch-board: agent presets')
+  })
+
+  // The `@` and `/` catalogs are optional as a group: opening a Session
+  // prewarms these namespaces, so the board must query from the scope that
+  // declares them. A deployment without them keeps the board and just shows
+  // empty candidate menus.
+  ctx.inject(['remote.fileReferences', 'remote.commands', 'remote.skills'], (inputCtx: any) => {
+    inputCtx.effect(() => {
+      board.attachInputRemotes(inputCtx)
+      return () => board.attachInputRemotes(null)
+    }, 'dispatch-board: input catalogs')
+  })
+
+  ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
+    name: 'main',
+    key: PANEL_ID,
+    locale: NS,
+    inject: () => ({ runtime }),
+  }, Panel)), 'dispatch-board: main panel')
+
+  ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'dispatch-board.return',
+    order: 40,
+    locale: NS,
+    inject: () => ({ runtime }),
+  }, SessionReturnDock)), 'dispatch-board: session return bar')
+
+  restoreBoardPanel(ctx)
+
+  const t: Locale = ctx.locale.bind(NS)
+  ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist',
+    id: PANEL_ID,
+    order: 5,
+    locale: NS,
+    label: () => t('panel'),
+    inject: () => ({ runtime }),
+  }, PanelIcon)), 'dispatch-board: sidebar entry')
+}

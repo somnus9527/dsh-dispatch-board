@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>dispatch board harness</title>
+  <link rel="stylesheet" href="/packages/client/ui-theme/src/styles/design-platform.css" />
+  <link rel="stylesheet" href="/packages/client/ui-theme/src/styles/base.css" />
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body { background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+    #root { height: 100%; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script src="/node_modules/.pnpm/react@18.3.1/node_modules/react/umd/react.development.js"></script>
+  <script src="/node_modules/.pnpm/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/umd/react-dom.development.js"></script>
+  <script src="/.dsh-plugins/dsh-dispatch-board/dev-harness/boot.js"></script>
+  <script src="/.dsh-plugins/dsh-dispatch-board/client.js"></script>
+  <script>window.__harnessStart()</script>
+</body>
+</html>

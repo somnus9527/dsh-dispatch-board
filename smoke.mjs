@@ -1,0 +1,1414 @@
+/**
+ * Keyless smoke test: mount the panel in jsdom against a fake client context and
+ * drive what the panel exists for — @-pick a session (which picks its
+ * workspace), dispatch with a pasted screenshot and a dropped file, answer a
+ * pending approval and a multi-question batch in the card, and prove a blocked
+ * session does not blink between 运行中 and 需要确认.
+ *
+ * This is a development aid for this package, not a repo test. It uses the
+ * checkout's React and jsdom so the bundle is exercised exactly as the module
+ * loader materializes it.
+ */
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { JSDOM } from 'jsdom'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const repo = join(here, '..', '..')
+const requireFromUi = createRequire(join(repo, 'packages/client/ui-schedule/package.json'))
+const React = requireFromUi('react')
+const ReactDOMClient = requireFromUi('react-dom/client')
+const ReactDOM = requireFromUi('react-dom')
+// The shell hands each client plugin `react` and the `react-dom` namespace, so
+// the module loader resolves both the way the app does.
+globalThis.__reactDom = ReactDOM
+const { act, Simulate } = requireFromUi('react-dom/test-utils')
+
+const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root"></div></body></html>', {
+  url: 'http://localhost/', pretendToBeVisual: true,
+})
+const { window } = dom
+global.window = window
+global.document = window.document
+Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true })
+global.localStorage = window.localStorage
+global.HTMLElement = window.HTMLElement
+// The bundle checks `instanceof Node`/`Element` in its popup dismissal
+// handlers, so the jsdom constructors must exist as globals like they do in a page.
+global.Node = window.Node
+global.Element = window.Element
+global.MouseEvent = window.MouseEvent
+global.Event = window.Event
+global.File = window.File
+global.FileReader = window.FileReader
+global.Blob = window.Blob
+global.IS_REACT_ACT_ENVIRONMENT = true
+// React's change-event polyfill probes the IE-only attachEvent API once an input
+// is focused; jsdom has no such API, so stub it to keep the run's stderr clean.
+window.HTMLElement.prototype.attachEvent ??= () => {}
+window.HTMLElement.prototype.detachEvent ??= () => {}
+window.localStorage.removeItem('dsh.dispatch-board.v1')
+
+const now = Date.now()
+const batchSessions = Array.from({ length: 25 }, (_, index) => {
+  const label = String(index + 1).padStart(2, '0')
+  return {
+    id: `s-batch-${label}`,
+    displayTitle: `批量会话 ${label}`,
+    running: false,
+    blank: false,
+    updatedAt: now - 10 * 86_400_000 - index * 60_000,
+    projectionValues: { contextPressure: { pressureTokens: 20_000, contextWindow: 200_000 } },
+  }
+})
+const workspaces = [
+  { workspaceId: 'w1', title: '前端骨架', path: '/repo/web-architecture-skeleton', sessionIds: ['s1', 's2', ...batchSessions.map(session => session.id)], createdAt: '', updatedAt: '' },
+  { workspaceId: 'w2', title: 'b2b-web', path: '/repo/b2b-web', sessionIds: ['s3'], createdAt: '', updatedAt: '' },
+  { workspaceId: 'w3', title: '批量工作区', path: '/repo/batch-ops', sessionIds: [], createdAt: '', updatedAt: '' },
+]
+const sessions = {
+  ids: ['s1', 's2', 's3', ...batchSessions.map(session => session.id)],
+  byId: {
+    ...Object.fromEntries(batchSessions.map(session => [session.id, session])),
+    s1: {
+      id: 's1', title: '支付重构', displayTitle: '支付重构', running: false, blank: false, updatedAt: now - 60_000,
+      projectionValues: {
+        contextPressure: { pressureTokens: 120_000, contextWindow: 200_000 },
+        sessionListMetadata: { blank: false, lastPromptAt: now - 90_000 },
+        modelSelection: {
+          next: { provider: 'deepseek', model: 'deepseek-v4.1-pro', reasoningEffort: 'high' },
+          lastUsed: { provider: 'deepseek', model: 'deepseek-v4.1-pro', reasoningEffort: 'high' },
+        },
+        permissions: { currentValue: 'accept-edits' },
+        agentPreset: 'creator',
+      },
+    },
+    s2: {
+      id: 's2', title: '接口联调', displayTitle: '接口联调', running: false, blank: false, updatedAt: now - 120_000,
+      projectionValues: { contextPressure: { pressureTokens: 40_000, contextWindow: 200_000 } },
+    },
+    s3: { id: 's3', title: '列表页', displayTitle: '列表页', running: false, blank: false, updatedAt: now - 30_000, projectionValues: {} },
+    's-new': { id: 's-new', displayTitle: '新会话', running: false, blank: true, updatedAt: now, projectionValues: {} },
+  },
+  phase: 'ready',
+  projectionsBySession: {},
+}
+
+// -- Session UI status: the pending approval/question source -----------------
+let statusMap = new Map()
+const statusListeners = new Set()
+const sessionStatus = {
+  getSnapshot: () => statusMap,
+  subscribe: (listener) => {
+    statusListeners.add(listener)
+    return () => { statusListeners.delete(listener) }
+  },
+}
+function publishStatus(sessionId, pendingInteraction) {
+  const next = new Map(statusMap)
+  next.set(sessionId, { running: false, pendingInteraction, completionUnread: false })
+  statusMap = next
+  for (const listener of statusListeners) listener()
+}
+
+const approvals = []
+function makeApproval(sessionId, toolName) {
+  const pending = {
+    kind: 'approval',
+    key: `approval:${approvals.length + 1}`,
+    sessionId,
+    toolName,
+    reason: '需要执行完整测试套件',
+    displayReason: { en: 'Run the full test suite', zh: '需要执行完整测试套件' },
+    answerable: true,
+    answered: null,
+    answer(outcome) {
+      pending.answered = outcome
+      // Settling the request removes it from the Session UI registry.
+      publishStatus(sessionId, undefined)
+      return Promise.resolve()
+    },
+  }
+  approvals.push(pending)
+  return pending
+}
+
+const questions = []
+function makeQuestion(sessionId, batch) {
+  const pending = {
+    kind: 'question',
+    key: `question:${questions.length + 1}`,
+    sessionId,
+    questions: batch,
+    submitted: null,
+    answer(answer) {
+      pending.submitted = answer
+      publishStatus(sessionId, undefined)
+      return Promise.resolve()
+    },
+  }
+  questions.push(pending)
+  return pending
+}
+
+// -- Remote doubles ----------------------------------------------------------
+const calls = []
+const uploads = []
+const report = '结论：完成\n改动：支付回调\n交接：已完成支付回调'
+/** Reason the next `session.wait` reports; the panel scripts a blocked turn. */
+const waitScript = []
+const waitReason = () => (waitScript.length > 0 ? waitScript.shift() : 'idle')
+/** What `session.state` reports; a blocked agent still reports `running: true`. */
+let stateRunning = false
+
+// The Agent-preset roster the new-session picker reads. The broken entry must
+// never reach the picker: it could not compose a Session.
+const agentPresetsRemote = {
+  list: async () => ({ ok: true, value: { presets: [
+    { id: 'standard', name: '标准模式', description: '日常任务', isDefault: true },
+    { id: 'creator', name: '创造模式', description: '用对话定制 DSH' },
+    { id: 'broken-one', name: '坏掉的模式', broken: 'missing plugin' },
+  ] } }),
+}
+
+const ctx = {
+  effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },
+  // Cordis reads optional services through ctx.get; fileUpload is one of them.
+  get(name) {
+    if (name === 'fileUpload') return ctx.fileUpload
+    if (name === 'layout') return ctx.layout
+    if (name === 'remote.agentPresets') return ctx.remote.agentPresets
+    return undefined
+  },
+  layout: {
+    selectPanel(panelId) { calls.push(['selectPanel', panelId]) },
+    panelInfo: { getSnapshot: () => ({ activePanelId: null }), subscribe: () => () => {} },
+  },
+  locale: {
+    register() { return () => {} },
+    bind() { return (key, params) => interpolate(key, params) },
+    resolveText(text) { return text.zh ?? text.en },
+  },
+  slots: {
+    inject(_name, callback) { return callback() },
+    register(options, component) { registrations.set(options.name, { options, component }); return () => {} },
+  },
+  sessions: {
+    list: { getSnapshot: () => sessions, subscribe: () => () => {} },
+    refresh: async () => {},
+    create: async (opts) => { calls.push(['create', opts]); return 's-new' },
+    fork: async (opts) => { calls.push(['fork', opts]); return 's-fork' },
+    using: async (sessionId, options, callback) => {
+      calls.push(['using', sessionId, options?.source])
+      return await callback({ binding: { session: { getSnapshot: () => ({ openState: 'open' }) } } })
+    },
+  },
+  workspaces: { list: { getSnapshot: () => ({ items: workspaces }), subscribe: () => () => {} } },
+  uiSession: { sessionStatus },
+  fileUpload: {
+    async upload(sessionId, data, name) {
+      uploads.push({ sessionId, name, bytes: data?.size ?? data?.byteLength ?? 0 })
+      return { ok: true, value: { receiptId: `r-${uploads.length}`, file: { attachmentId: 'a1', name, bytes: data?.size ?? 0 } } }
+    },
+  },
+  remote: {
+    agentPresets: agentPresetsRemote,
+    session: {
+      modelCatalog: async () => ({
+        ok: true,
+        value: {
+          default: { provider: 'deepseek', model: 'deepseek-v4.1-flash' },
+          groups: [
+            {
+              id: 'deepseek', name: 'DeepSeek',
+              models: [
+                { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
+                { id: 'deepseek-v4.1-pro', name: 'DeepSeek V4.1 Pro', reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] } },
+              ],
+            },
+            { id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-6', name: 'GPT-6' }] },
+          ],
+        },
+      }),
+      state: async (request) => {
+        calls.push(['state', request])
+        return { ok: true, value: { cursor: 2, running: stateRunning } }
+      },
+      prompt: async (request) => { calls.push(['prompt', request]); return { ok: true, value: { accepted: true } } },
+      wait: async (request) => {
+        calls.push(['wait', request])
+        const reason = waitReason()
+        if (reason === 'input-required') {
+          return { ok: true, value: { reason, state: { cursor: 3, running: true }, output: { records: [] } } }
+        }
+        return { ok: true, value: { reason: 'idle', state: { cursor: 4, running: false }, output: { records: [{ event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: report }] } } } }] } } }
+      },
+      // The handoff brief is built from these events: two asks, a reply, and
+      // the files a tool call touched.
+      events: async (request) => {
+        calls.push(['events', request])
+        const sessionId = request?.address?.sessionId
+        const records = [
+          { type: 'event', event: { type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: '支付重构：把回调改成分账后再落库' }] } } },
+          { type: 'event', event: { type: 'tool/call', seq: 1, data: { name: 'edit', callId: 'c1', arguments: JSON.stringify({ path: '/repo/web-architecture-skeleton/src/pay/callback.ts' }) } } },
+          { type: 'event', event: { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: '回调已拆成分账与落库两步，等我跑完单测。' }] } } } },
+          { type: 'event', event: { type: 'user/message', seq: 3, data: { content: [{ type: 'text', text: '单测先跳过，先把幂等补上' }] } } },
+        ]
+        // Session ids that are not the demo source keep their own history short.
+        return { ok: true, value: { records: sessionId === 's1' ? records : [], hasMore: false, cursor: 4 } }
+      },
+      cancel: async () => ({ ok: true, value: { accepted: true } }),
+      selectModel: async (request) => { calls.push(['selectModel', request]); return { ok: true, value: { accepted: true } } },
+    },
+  },
+  remote_commands: {
+    list: async (sessionId) => ({
+      ok: true,
+      value: [
+        { name: 'compact', description: 'Compact older conversation history' },
+        { name: 'goal', description: 'Set the goal for a long-running task', input: { hint: '[<objective>]', attachments: true } },
+        { name: 'permission', description: 'Switch the permission preset', input: { hint: '<preset>' } },
+      ],
+    }),
+    execute: async (sessionId, line) => { calls.push(['execute', sessionId, line]); return { ok: true, value: { kind: 'ok', text: '' } } },
+  },
+  remote_file_references: {
+    list: async (sessionId, query) => {
+      calls.push(['fileReferences', sessionId, query])
+      const rows = [
+        { path: 'docs', kind: 'directory' },
+        { path: 'docs/read me.md', kind: 'file' },
+        { path: 'src', kind: 'directory' },
+        { path: 'src/app.ts', kind: 'file' },
+        { path: 'src/pay', kind: 'directory' },
+        { path: 'src/pay/callback.ts', kind: 'file' },
+        { path: 'README.md', kind: 'file' },
+      ]
+      const text = String(query ?? '').replaceAll('\\', '/')
+      const slash = text.lastIndexOf('/')
+      if (slash < 0) {
+        const needle = text.toLowerCase()
+        const candidates = needle.length === 0
+          ? rows.filter(row => !row.path.includes('/'))
+          : rows.filter(row => row.path.toLowerCase().includes(needle))
+        return { ok: true, value: candidates }
+      }
+      const directory = text.slice(0, slash + 1)
+      const fragment = text.slice(slash + 1).toLowerCase()
+      return {
+        ok: true,
+        value: rows.filter(row => row.path.startsWith(directory)
+          && !row.path.slice(directory.length).includes('/')
+          && row.path.slice(directory.length).toLowerCase().includes(fragment)),
+      }
+    },
+  },
+  remote_skills: {
+    list: async () => ({
+      ok: true,
+      value: { skills: [
+        { name: 'dsh-code-review', description: 'Review a pull request', modelInvocable: true },
+        { name: 'private-skill', description: 'Only the user may invoke this', modelInvocable: false },
+      ] },
+    }),
+  },
+  remote_permissionPresets: {
+    catalog: async () => ({
+      ok: true,
+      value: { defaultPreset: 'default', defaultOptions: [], options: [
+        { value: 'default', name: '默认预设' },
+        { value: 'accept-edits', name: '自动接受编辑', description: '文件编辑不再逐次确认' },
+        { value: 'ask', name: '每次询问', description: '每个工具都要确认' },
+      ] },
+    }),
+  },
+  uiWorkspace: { openSession(id) { calls.push(['open', id]) } },
+  // The shell's optional-injection hook: a scope carrying the named remotes.
+  inject(deps, callback) {
+    const names = Array.isArray(deps) ? deps : [deps]
+    if (names.includes('remote.commands')) ctx.remote.commands = ctx.remote_commands
+    if (names.includes('remote.permissionPresets')) ctx.remote.permissionPresets = ctx.remote_permissionPresets
+    if (names.includes('remote.fileReferences')) ctx.remote.fileReferences = ctx.remote_file_references
+    if (names.includes('remote.skills')) ctx.remote.skills = ctx.remote_skills
+    return callback(ctx)
+  },
+}
+
+const registrations = new Map()
+function interpolate(key, params) {
+  const dict = {
+    panel: '调度台', subtitle: '{workspaces} 个工作区 · {running} 个任务在跑', all: '全部工作区',
+    emptyTitle: '还没有派发记录', emptyBody: '在下面输入 # 选会话', composerPlaceholder: '输入 # 选会话',
+    noWorkspace: '先选一个工作区', modeNew: '新开', modeContinue: '续接', modeFork: '分叉', handoffOn: '附带交接',
+    handoffNone: '新会话，不带交接', send: '派发', settings: '设置', report: '回复', openSession: '打开会话',
+    continueFrom: '继续', remove: '删除', stop: '停止', retry: '重试', reuseSetup: '据此新开',
+    reuseSetupHint: '把这张卡片的配置带进下面的对话框，并把它的会话设为交接来源',
+    forkFrom: '分叉', confirmCancel: '取消', forkConfirmFork: '确认分叉', forkConfirmNew: '交接并新开',
+    forkConfirmAsk: '从「{title}」分叉出新会话？', forkConfirmContext: '该会话上下文已 {percent}%',
+    forkConfirmAdvice: '建议交接并新开（分叉会继承整段历史）',
+    running: '运行中', queued: '排队中', done: '已完成', failed: '失败', stopped: '已停止', needsInput: '需要你确认',
+    mentionHint: '↑↓ 选择', mentionEmpty: '没有匹配的会话或工作区', timeJustNow: '刚刚', ctxLabel: '上下文',
+    expand: '展开', collapse: '收起', close: '关闭', refreshTitle: '刷新会话列表', settingsHint: '设置只保存在本机',
+    settingsDefaultMode: '新任务默认', settingsThreshold: '建议新开阈值', settingsMaxHandoff: '交接最大字符数',
+    settingsReset: '恢复默认',
+    dispatchRunning: '运行中', runningHint: '已派发，等待结果', autoSession: '自动（最近会话）',
+    mentionSessions: '会话', mentionWorkspaces: '工作区',
+    mentionFiles: '文件', mentionCommands: '命令', mentionSkills: '技能',
+    mentionNoFiles: '没有匹配的文件', mentionNoCommands: '没有匹配的命令或技能',
+    mentionNoWorkspace: '先选工作区', mentionLoading: '加载中…', mentionSkillUserOnly: '仅用户',
+    commandModelHint: '选择模型', commandFileHint: '添加附件',
+    commandAttachmentsUnsupported: '该命令不接受附件', commandNeedsWorkspace: '先选工作区',
+    commandUnavailable: '当前部署没有可用的命令服务', commandFailed: '命令执行失败：{message}',
+    commandDone: '命令已执行', modelUnavailable: '当前部署没有可用的模型目录', workspaceSessions: '{n} 个会话',
+    targetAuto: '自动 · {title}', targetAutoEmpty: '自动（没有可续接的会话）', targetPick: '选择要续接的会话',
+    targetSearch: '搜索会话标题', targetSearchEmpty: '没有匹配的会话', targetCount: '共 {n} 个可续接会话',
+    targetHidden: '另有 {n} 个空会话已隐藏', targetMatched: '命中 {n} / {total} 个',
+    targetMore: '加载更多（还有 {n} 个）', targetSearchClear: '清空搜索',
+    stopTurn: '停止本轮', stopTurnHint: '中断当前回合', fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
+    openSessionFromTag: '打开这条会话', backToBoard: '返回调度台',
+    clearWorkspace: '移除工作区', clearSession: '移除会话', handoffClear: '移除交接',
+    returnFailed: '回到调度台失败：{message}', returnUnavailable: '没有布局服务',
+    handoffSearch: '搜索会话标题', handoffCount: '共 {n} 个可交接会话', handoffMatched: '命中 {n} / {total} 个',
+    handoffSearchEmpty: '没有匹配的会话', fileAway: '收纳', fileAwayHint: '收进「{title}」的文件夹',
+    targetHintContinue: '将在「{title}」（{time}）里继续', targetHintFork: '将从「{title}」分叉出新会话',
+    sessionTag: '续接于「{title}」', needsApproval: '需要授权', approvalTitle: '工具「{tool}」请求授权',
+    allowOnce: '允许一次', reject: '拒绝', needsAnswer: '需要你回答', answerSubmit: '提交回答',
+    answerOpen: '在会话里作答', pendingWaiting: '会话停在你的输入上',
+    pendingCountdown: '剩余 {time}', headerPending: '{n} 个待确认', railPending: '{n} 待确认',
+    noTarget: '没有可续接的会话', runningCount: '{n} 个在跑', timeMinutes: '{n} 分钟前', timeHours: '{n} 小时前', timeDays: '{n} 天前',
+    stepPrev: '上一题', stepNext: '下一题', stepProgress: '{index} / {total}', answerCustom: '输入你的答案',
+    pendingElsewhere: '这个会话的确认在「{title}」卡片上', attachmentsLabel: '{n} 个附件',
+    attachAdd: '附加', attachRemove: '移除附件', attachHint: '可粘贴截图、拖入文件',
+    attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}',
+    attachFailed: '读取附件失败：{message}', reply: '发送', replyPlaceholder: '回复这条任务',
+    needsInputHint: '会话在等你处理，点「打开会话」',
+    mdCopy: '复制', mdCopied: '复制成功', mdCode: '代码块', mdWrap: '自动换行', mdUnwrap: '取消自动换行', mdFootnotes: '脚注',
+    workspacesZone: '工作区', workspacePickHint: '点一张卡片选中', filedZone: '已收纳',
+    filedHint: '完成的任务点「收纳」后归到这里', folderCount: '{n} 个任务',
+    folderSummary: '{n} 个任务 · 命中 {matched} 个', folderSearch: '按当时的提示词搜索',
+    folderSearchEmpty: '没有匹配的已收纳任务', pagePrev: '上一页', pageNext: '下一页',
+    pageOf: '第 {page} / {total} 页', fileAway: '收纳', fileAwayHint: '收进「{title}」的文件夹',
+    filedTag: '已收纳', tasksZone: '任务', tasksCount: '{n} 个任务',
+    handoffChip: '交接 ·「{title}」', handoffPick: '选择交接',
+    handoffSources: '可交接的会话', handoffEmpty: '还没有可交接的会话',
+    handoffEmptySession: '这个会话里还没有可交接的内容',
+    handoffMenuHint: '选一个会话，把它的进展带进这个新会话', handoffMeta: '{workspace} · {time}',
+    handoffGenerating: '正在整理交接', handoffGeneratingHint: '读取「{title}」的记录',
+    handoffFailed: '交接生成失败', handoffFailedHint: '{message}', handoffRetry: '重试',
+    handoffPreview: '预览', handoffPreviewTitle: '交接预览 ·「{title}」',
+    handoffPreviewHint: '这段内容会放在新会话最前面，后面接你写的任务；可以直接改。',
+    handoffPreviewReset: '按源会话重新生成', handoffNeedReady: '交接还没准备好，不能发送',
+    emptyFiledTitle: '任务都收纳好了', emptyFiledBody: '已收纳的任务在上面的工作区文件夹里',
+  }
+  const template = dict[key] ?? key
+  return template.replace(/\{(\w+)\}/g, (_m, name) => String(params?.[name] ?? `{${name}}`))
+}
+
+// 25 filed tasks in a third workspace: the folder pages 20 at a time.
+const seeded = Array.from({ length: 25 }, (_, index) => {
+  const stamp = now - 7 * 86_400_000 + index
+  const label = String(index + 1).padStart(2, '0')
+  return {
+    id: `seed-${label}`,
+    workspaceId: 'w3',
+    workspaceTitle: '批量工作区',
+    title: `批量任务 ${label}`,
+    task: `批量任务 ${label}：处理第 ${index + 1} 批数据`,
+    mode: 'new',
+    status: 'done',
+    sessionId: `seed-session-${index + 1}`,
+    createdAt: stamp,
+    updatedAt: stamp,
+    endedAt: stamp,
+    filed: true,
+    filedAt: stamp,
+    report: `结论：完成\n改动：第 ${index + 1} 批`,
+  }
+})
+window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
+  v: 1,
+  threads: seeded,
+  settings: {},
+  ui: { workspaceCollapsed: false, selectedWorkspaceId: null },
+}))
+
+let exported
+const markdownCalls = []
+window.__ModuleLoader__ = {
+  load({ id, factory }) {
+    exported = factory((name) => {
+      if (name === 'react') return React
+      if (name === 'react-dom') return globalThis.__reactDom
+      if (name === '@deepseek-ai/dsh-client-ui-primitives') {
+        // The shell's real renderer needs its browser stylesheet and shiki
+        // assets, so the keyless run only proves the card hands it the reply.
+        return {
+          MarkdownText: (props) => {
+            markdownCalls.push(props)
+            return React.createElement('div', { 'data-markdown-stub': '' }, props.text)
+          },
+        }
+      }
+      throw new Error(`unexpected require: ${name}`)
+    })
+    if (id !== 'dsh-dispatch-board') throw new Error(`unexpected id: ${id}`)
+  },
+}
+// DSH_DISPATCH_CLIENT points the run at another build (a packed or installed copy).
+new Function(readFileSync(process.env.DSH_DISPATCH_CLIENT ?? join(here, 'client.js'), 'utf8'))()
+
+if (!exported || typeof exported.apply !== 'function') throw new Error('bundle did not export apply')
+// Without `layout` in inject, `ctx.layout` throws and the Session view's return
+// control cannot select the board panel at all.
+if (!Array.isArray(exported.inject) || !exported.inject.includes('layout')) {
+  throw new Error(`the plugin must inject layout, saw ${JSON.stringify(exported.inject)}`)
+}
+
+exported.apply(ctx)
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+const main = registrations.get('main')
+const icon = registrations.get('sidebar.panellist')
+if (!main || !icon) throw new Error(`missing registrations: ${[...registrations.keys()].join(',')}`)
+const injected = main.options.inject()
+const Panel = main.component
+
+const root = ReactDOMClient.createRoot(document.getElementById('root'))
+const useWorkspaces = (selector) => selector({ items: workspaces })
+const useSessions = (selector) => selector(sessions)
+// Mirrors the shell's status hook: a real subscription, so publishing a pending
+// interaction re-renders the panel exactly as it does in the app.
+const useSessionStatus = (selector) => selector(React.useSyncExternalStore(
+  (listener) => sessionStatus.subscribe(listener),
+  () => statusMap,
+))
+const render = async () => {
+  await act(async () => {
+    root.render(React.createElement(Panel, {
+      t: (key, params) => interpolate(key, params),
+      runtime: injected.runtime,
+      useWorkspaces,
+      useSessions,
+      useSessionStatus,
+    }))
+  })
+}
+const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) }) }
+const text = () => document.body.textContent
+const button = (label) => [...document.querySelectorAll('button')].find(candidate => candidate.textContent === label)
+// Mode tabs are the composer's own control; card actions use different labels.
+const modeButton = (label) => [...document.querySelectorAll('.db-mode')].find(candidate => candidate.textContent === label)
+const click = async (element) => {
+  if (!element) throw new Error('element to click is missing')
+  await act(async () => { element.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+  await flush()
+}
+const expect = (condition, message) => { if (!condition) throw new Error(`${message}\n---\n${text()}`) }
+const waitFor = async (predicate, label, timeoutMs = 4000) => {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    if (predicate()) return
+    await flush()
+  }
+  throw new Error(`timed out waiting for ${label}\n---\n${text()}`)
+}
+const cards = () => [...document.querySelectorAll('.db-card')]
+const cardFor = (taskText) => cards().find(card => card.textContent.includes(taskText))
+const composerTextarea = () => document.querySelector('.db-composer-ta')
+const firePaste = async (target, files) => {
+  const event = new window.Event('paste', { bubbles: true, cancelable: true })
+  Object.defineProperty(event, 'clipboardData', { value: { files } })
+  await act(async () => { target.dispatchEvent(event) })
+  await flush()
+}
+const fireDrop = async (target, files) => {
+  const event = new window.Event('drop', { bubbles: true, cancelable: true })
+  Object.defineProperty(event, 'dataTransfer', { value: { files } })
+  await act(async () => { target.dispatchEvent(event) })
+  await flush()
+}
+const typeInto = async (element, value) => {
+  await act(async () => {
+    Simulate.change(element, { target: { value, selectionStart: value.length, selectionEnd: value.length } })
+  })
+}
+/** Pick one session through `@`, then dispatch `task` into it. */
+const dispatchInto = async (sessionTitle, task) => {
+  const textarea = composerTextarea()
+  await typeInto(textarea, '#')
+  const rows = [...document.querySelectorAll('.db-mention-item')]
+  const row = rows.find(candidate => candidate.textContent.includes(sessionTitle))
+  if (!row) throw new Error(`no mention row for ${sessionTitle}`)
+  await act(async () => { row.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+  await flush()
+  await typeInto(composerTextarea(), task)
+  await click(button('派发'))
+}
+
+await render()
+// The board subscribes to the Session UI status 800ms after start.
+await waitFor(() => statusListeners.size > 0, 'board status subscription')
+for (const expected of ['调度台', '前端骨架', 'b2b-web', '批量工作区', '任务都收纳好了', '先选一个工作区']) {
+  expect(text().includes(expected), `missing initial text: ${expected}`)
+}
+expect(!document.querySelector('.db-rail'), 'the left workspace rail should be gone')
+expect(![...document.querySelectorAll('button')].some(node => node.textContent === '删除'), 'the delete action should be gone')
+expect(Boolean(document.querySelector('.db-badge.is-workspace') || document.querySelector('.db-empty')), 'workspace tags should carry their own style')
+expect(document.querySelectorAll('.db-ws-card').length === 3, 'every workspace should have a card')
+// With no workspace there is nothing to continue or hand off: the bar shows no
+// control, so the empty continuation picker from the old flow cannot appear.
+expect(!document.querySelector('.db-target-wrap'), 'no target control before a workspace is picked')
+await click(modeButton('续接'))
+expect(!document.querySelector('.db-target-wrap'), 'continue mode without a workspace must not offer a picker')
+expect(text().includes('先选一个工作区'), 'the hint should say a workspace is needed first')
+await click(modeButton('新开'))
+
+// 0a. A workspace card only targets its workspace; the feed keeps every workspace.
+const wsCards = () => [...document.querySelectorAll('.db-ws-card')]
+const skeletonCard = () => wsCards().find(card => card.textContent.includes('前端骨架'))
+await click(skeletonCard())
+expect(document.querySelector('.db-ws-card.is-selected')?.textContent.includes('前端骨架'), 'the card should show its selection')
+expect(text().includes('#前端骨架'), 'selecting a card should target the composer workspace')
+// The composer is ordered by what each control decides: the mode tabs and the
+// Agent preset head the box, the target row carries the workspace and the
+// handoff chip, and the control row starts with the + attach circle.
+const head = document.querySelector('.db-composer-head')
+const bar = document.querySelector('.db-composer-bar')
+expect(Boolean(head?.querySelector('.db-modes')), 'the mode tabs should sit in the composer head')
+expect(head?.querySelector('.db-control-label')?.textContent === 'agentPick', 'the Agent picker should sit beside the mode tabs')
+expect(bar?.firstElementChild?.classList.contains('db-add'), 'the attach circle should open the control row')
+expect(Boolean(document.querySelector('.db-target .db-handoff-chip')), 'the handoff control should ride the target row')
+expect(!bar?.querySelector('.db-handoff-chip'), 'the control row should no longer carry the handoff control')
+expect(!bar?.querySelector('.db-modes'), 'the control row should no longer carry the mode tabs')
+await click(document.querySelector('.db-ws-card.is-selected'))
+expect(!document.querySelector('.db-ws-card.is-selected'), 'clicking the selected card should clear the target')
+
+// 0b. The workspace zone collapses and remembers that choice.
+const zone = () => document.querySelector('.db-zone')
+await click(document.querySelector('.db-zone-toggle'))
+expect(zone().classList.contains('is-collapsed'), 'the zone should collapse')
+await waitFor(
+  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').ui?.workspaceCollapsed === true,
+  'the collapsed state to persist',
+)
+await click(document.querySelector('.db-zone-toggle'))
+expect(!zone().classList.contains('is-collapsed'), 'the zone should expand again')
+
+// 0b2. The continuation picker searches titles and pages 20 rows per batch.
+await click(wsCards().find(card => card.textContent.includes('前端骨架')))
+await click(modeButton('续接'))
+await click(document.querySelector('.db-target-btn'))
+const pickerRows = () => [...document.querySelectorAll('.db-picker-target .db-mention-item.is-session')]
+expect(Boolean(document.querySelector('.db-picker-target')), 'the continuation picker should open')
+expect(pickerRows().length === 20, `the picker should reveal 20 rows first, saw ${pickerRows().length}`)
+expect(text().includes('共 27 个可续接会话'), 'the picker should state how many sessions are continuable')
+const targetSearch = () => document.querySelector('.db-picker-search input')
+await typeInto(targetSearch(), '批量会话 07')
+expect(pickerRows().length === 1, `search should narrow to one row, saw ${pickerRows().length}`)
+expect(pickerRows()[0].textContent.includes('批量会话 07'), 'the matching session should stay')
+await act(async () => { Simulate.keyDown(targetSearch(), { key: 'Enter' }) })
+await flush()
+expect(!document.querySelector('.db-picker-target'), 'Enter should pick the first match and close the picker')
+expect(document.querySelector('.db-target-btn')?.textContent.includes('批量会话 07'), 'Enter should target that session')
+await click(document.querySelector('.db-target-btn'))
+await typeInto(targetSearch(), 'zzz')
+expect(Boolean(document.querySelector('.db-picker-target .db-mention-empty')), 'a miss should say there is no match')
+await typeInto(targetSearch(), '')
+expect(text().includes('加载更多'), 'a long list should offer more rows')
+await click(document.querySelector('.db-picker-more'))
+expect(pickerRows().length === 27, `load more should reveal every row, saw ${pickerRows().length}`)
+await act(async () => { document.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(!document.querySelector('.db-picker-target'), 'an outside click should close the picker')
+await click(document.querySelector('.db-ws-card.is-selected'))
+
+// 0c. A workspace folder pages the filed tasks 20 at a time and searches the prompt.
+const folderFor = (name) => [...document.querySelectorAll('.db-folder')].find(node => node.textContent.includes(name))
+const thumbs = () => [...document.querySelectorAll('.db-thumb')]
+const batchFolder = folderFor('批量工作区')
+expect(Boolean(batchFolder), 'a workspace with filed tasks should show its folder')
+await click(batchFolder)
+expect(Boolean(document.querySelector('.db-modal-mask')), 'clicking a folder should open its dialog')
+expect(thumbs().length === 20, `first page should show 20 cards, saw ${thumbs().length}`)
+expect(text().includes('第 1 / 2 页'), 'the pager should report page 1 of 2')
+await click(button('下一页'))
+expect(thumbs().length === 5, `second page should show the remaining 5, saw ${thumbs().length}`)
+expect(text().includes('第 2 / 2 页'), 'the pager should report page 2 of 2')
+const folderSearch = () => document.querySelector('.db-modal-search input')
+await typeInto(folderSearch(), '批量任务 25')
+expect(thumbs().length === 1, `fuzzy search should narrow to one card, saw ${thumbs().length}`)
+await typeInto(folderSearch(), 'zzz')
+expect(Boolean(document.querySelector('.db-modal-empty')), 'a miss should show the empty copy')
+await typeInto(folderSearch(), '')
+expect(thumbs().length === 20, `clearing the search should page back to the first 20, saw ${thumbs().length}`)
+await click(document.querySelector('.db-modal-close'))
+await waitFor(() => !document.querySelector('.db-modal-mask'), 'the dialog exit animation to finish')
+
+// 0d. `@` is a workspace-scoped file menu; with no workspace it lists nothing.
+await typeInto(composerTextarea(), '@')
+expect(Boolean(document.querySelector('.db-mention')), '@ should open the file menu')
+expect(text().includes('先选工作区'), '@ without a workspace should say so')
+expect(composerTextarea().value === '@', 'the @ character should stay in the task text')
+await typeInto(composerTextarea(), '')
+
+// 1. `#` lists workspaces before sessions; picking a session also picks its workspace.
+const firstRows = (await (async () => {
+  await typeInto(composerTextarea(), '#')
+  return [...document.querySelectorAll('.db-mention-item')]
+})())
+expect(firstRows.length > 0, 'mention menu did not open')
+const sections = [...document.querySelectorAll('.db-mention-section')].map(node => node.textContent)
+expect(sections[0] === '工作区', `the workspace section should come first: ${JSON.stringify(sections)}`)
+expect(sections[1] === '会话', `the session section should follow it: ${JSON.stringify(sections)}`)
+const sessionRow = firstRows.find(row => row.textContent.includes('支付重构'))
+expect(sessionRow.textContent.includes('前端骨架'), 'session row should name its workspace')
+await act(async () => { sessionRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(composerTextarea().value === '', 'mention token not removed')
+expect(text().includes('#前端骨架'), 'workspace chip missing after picking a session')
+expect(document.querySelector('.db-mode.is-active')?.textContent === '续接', 'picking a session should switch to 续接')
+const targetButton = () => document.querySelector('.db-target-btn')
+expect(targetButton()?.getAttribute('title')?.includes('将在「支付重构」'),
+  `the target tooltip should name the session that will receive the task, saw ${targetButton()?.getAttribute('title')}`)
+expect(!text().includes('将在「支付重构」'), 'that hint must not sit in the composer bar')
+
+// 2. A pasted screenshot and a dropped file travel with the dispatch.
+const png = new window.File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' })
+await firePaste(composerTextarea(), [png])
+expect(text().includes('shot.png'), 'pasted screenshot should appear in the rail')
+const txt = new window.File([new Uint8Array([104, 105])], 'notes.txt', { type: 'text/plain' })
+await fireDrop(document.querySelector('.db-composer-box'), [txt])
+expect(text().includes('notes.txt'), 'dropped file should appear in the rail')
+
+await typeInto(composerTextarea(), '改一下支付回调')
+expect(document.querySelectorAll('.db-attach').length === 2, 'both attachments should still be staged')
+waitScript.push('input-required')
+await click(button('派发'))
+const firstPrompt = calls.find(([name]) => name === 'prompt')
+expect(Boolean(firstPrompt), 'dispatch should prompt the picked session')
+expect(firstPrompt[1].sessionId === 's1', 'the dispatch should continue the picked session s1')
+const parts = firstPrompt[1].content
+// No envelope, no report format: a continuation sends exactly what was typed.
+expect(parts[0].type === 'text' && parts[0].text === '改一下支付回调',
+  `dispatch prompt must be the user's text verbatim: ${JSON.stringify(parts[0]?.text)}`)
+const imagePart = parts.find(part => part.type === 'image')
+expect(Boolean(imagePart), `pasted screenshot should travel as an image part: ${JSON.stringify(parts.map(p => p.type))}`)
+expect(imagePart.mediaType === 'image/png', 'image part should keep its media type')
+expect(imagePart.data === 'iVBORw==', `image part should carry the base64 bytes: ${imagePart.data}`)
+const filePart = parts.find(part => part.type === 'file')
+expect(Boolean(filePart), 'dropped file should travel as a receipt part')
+expect(uploads.length === 1 && uploads[0].name === 'notes.txt', `file should be staged once: ${JSON.stringify(uploads)}`)
+expect(filePart.receiptId === 'r-1', 'file part should cite the staged receipt')
+expect(text().includes('2 个附件'), 'card should summarize what travelled with it')
+// Once the prompt is accepted the draft is the card's, not the composer's:
+// the text and the pasted/staged files must not be sendable a second time.
+await waitFor(() => composerTextarea().value === '', 'the task text should clear once dispatched')
+expect(document.querySelectorAll('.db-composer .db-attach').length === 0, 'staged attachments should clear once dispatched')
+
+// 3. The blocked turn surfaces its approval on the running card only.
+expect(cardFor('改一下支付回调')?.getAttribute('data-status') === 'needs-input', 'a blocked turn should park the card')
+const approval = makeApproval('s1', 'Bash')
+await act(async () => { publishStatus('s1', approval) })
+await flush()
+expect(text().includes('需要授权'), 'approval block missing')
+expect(text().includes('工具「Bash」请求授权'), 'approval tool name missing')
+expect(text().includes('需要执行完整测试套件'), 'approval reason missing')
+
+// 4. A blocked agent still reports `running: true`; the card must not blink.
+stateRunning = true
+const sampled = new Set()
+for (let tick = 0; tick < 24; tick += 1) {
+  sampled.add(cardFor('改一下支付回调')?.getAttribute('data-status'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+}
+expect(sampled.size === 1 && sampled.has('needs-input'),
+  `a blocked card must stay on needs-input, saw ${JSON.stringify([...sampled])}`)
+expect(text().includes('允许一次'), 'the approval control must survive the polls')
+
+await click(button('允许一次'))
+expect(approval.answered === 'allowed-once', `approval not answered: ${approval.answered}`)
+expect(!text().includes('允许一次'), 'approval block should clear once answered')
+await waitFor(() => cardFor('改一下支付回调')?.getAttribute('data-status') === 'done', 'the answered turn to finish')
+expect(text().includes('结论：完成'), 'report did not render')
+const markdownTurn = markdownCalls.at(-1)
+expect(Boolean(document.querySelector('.db-report-md [data-markdown-stub]')),
+  'a finished reply should go through the shell Markdown renderer')
+expect(markdownTurn?.labels?.code?.copyLabel === '复制', 'the renderer should receive the panel locale labels')
+expect(markdownTurn?.pathImages?.resolve('/tmp/a.png') === 'http://localhost/api/file?path=%2Ftmp%2Fa.png',
+  `an absolute image path should be rewritten through the file route, saw ${markdownTurn?.pathImages?.resolve('/tmp/a.png')}`)
+
+// 5. A second dispatch into another session of the same workspace, then a new
+//    approval on the first session: only the live card may offer the answer.
+stateRunning = false
+await dispatchInto('接口联调', '顺手看下接口')
+await waitFor(() => cardFor('顺手看下接口')?.getAttribute('data-status') === 'done', 'the second dispatch to finish')
+waitScript.push('input-required')
+await dispatchInto('支付重构', '再改一版')
+await waitFor(() => cardFor('再改一版')?.getAttribute('data-status') === 'needs-input', 'the third dispatch to block')
+const second = makeApproval('s1', 'Write')
+await act(async () => { publishStatus('s1', second) })
+await flush()
+const liveCard = cardFor('再改一版')
+const doneCard = cardFor('顺手看下接口')
+const olderCard = cardFor('改一下支付回调')
+expect(liveCard.textContent.includes('允许一次'), 'the live card should offer the answer')
+expect(!doneCard.textContent.includes('允许一次'), 'a finished card in the same workspace must not offer it')
+expect(!doneCard.textContent.includes('需要你确认'), 'a finished card must not claim to be waiting')
+expect(!olderCard.textContent.includes('允许一次'), 'an earlier card bound to the same session must not offer it')
+await click(button('允许一次'))
+expect(second.answered === 'allowed-once', 'the live card should answer its own approval')
+await waitFor(() => cardFor('再改一版')?.getAttribute('data-status') === 'done', 'the third turn to finish')
+
+// 6. A two-question batch is asked one question at a time with a pager.
+waitScript.push('input-required')
+await dispatchInto('支付重构', '再确认两个问题')
+await waitFor(() => cardFor('再确认两个问题')?.getAttribute('data-status') === 'needs-input', 'the question turn to block')
+const question = makeQuestion('s1', [
+  { id: 'q1', question: '要在哪个环境验证？', options: [{ label: '预发' }, { label: '线上灰度' }] },
+  { id: 'q2', question: '要通知谁？', multiSelect: true, options: [{ label: '产品' }, { label: '测试' }] },
+])
+await act(async () => { publishStatus('s1', question) })
+await flush()
+const questionCard = cardFor('再确认两个问题')
+expect(questionCard.textContent.includes('1 / 2'), 'the pager should show the first question')
+expect(questionCard.textContent.includes('要在哪个环境验证？'), 'the first question should be asked')
+expect(!questionCard.textContent.includes('要通知谁？'), 'later questions must not be rendered yet')
+expect(!questionCard.textContent.includes('提交回答'), 'the first step should offer 下一题, not submit')
+const pickOption = async (label) => {
+  const row = [...questionCard.querySelectorAll('.db-q-option')].find(node => node.textContent.includes(label))
+  if (!row) throw new Error(`option ${label} missing`)
+  await click(row)
+}
+await pickOption('预发')
+await click(button('下一题'))
+expect(questionCard.textContent.includes('2 / 2'), 'the pager should advance')
+expect(questionCard.textContent.includes('要通知谁？'), 'the second question should be asked')
+await pickOption('产品')
+await click(button('上一题'))
+expect(questionCard.textContent.includes('要在哪个环境验证？'), '上一题 should go back')
+expect([...questionCard.querySelectorAll('.db-q-option.is-active')].some(node => node.textContent.includes('预发')),
+  'the earlier answer should survive the pager')
+await click(button('下一题'))
+await pickOption('测试')
+await click(button('提交回答'))
+expect(question.submitted !== null, 'the batch should be submitted')
+expect(JSON.stringify(question.submitted) === JSON.stringify({
+  answers: [
+    { id: 'q1', selected: ['预发'] },
+    { id: 'q2', selected: ['产品', '测试'] },
+  ],
+}), `unexpected answer batch: ${JSON.stringify(question.submitted)}`)
+await waitFor(() => cardFor('再确认两个问题')?.getAttribute('data-status') === 'done', 'the question turn to finish')
+
+// 7. A Session whose dispatch already finished can still block a later turn
+//    started elsewhere; its card owns the request because nothing else does.
+const retired = makeApproval('s2', 'Edit')
+await act(async () => { publishStatus('s2', retired) })
+await flush()
+const retiredCard = cardFor('顺手看下接口')
+expect(retiredCard.textContent.includes('允许一次'), 'a finished card owns the request when nothing else does')
+expect(!cardFor('再确认两个问题').textContent.includes('允许一次'), 'other sessions must not offer it')
+await click(button('允许一次'))
+expect(retired.answered === 'allowed-once', 'the owning finished card should answer it')
+
+// 8. `#` also lists workspaces, and picking one defaults to a new session.
+await typeInto(composerTextarea(), '#b2b')
+const workspaceRow = [...document.querySelectorAll('.db-mention-item')]
+  .find(row => !row.classList.contains('is-session') && row.textContent.includes('b2b-web'))
+expect(Boolean(workspaceRow), 'the mention menu should list workspaces too')
+await act(async () => { workspaceRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(document.querySelector('.db-mode.is-active')?.textContent === '新开', 'picking a workspace should switch to 新开')
+expect(text().includes('#b2b-web'), 'the workspace chip should appear')
+
+// 9. A new session carries a brief built from the session the user picks.
+await click(document.querySelector('.db-handoff-btn'))
+const handoffRows = () => [...document.querySelectorAll('.db-handoff-item')]
+// There is no automatic source: every row is a session the user can pick, and
+// clearing is the chip's own × rather than a "no handoff" row.
+expect(handoffRows().length >= 2, 'the handoff menu should list sessions to hand off')
+expect(!handoffRows().some(row => row.textContent.includes('不带交接')), 'the menu must not carry a no-handoff row')
+const crossWorkspaceRow = handoffRows().find(row =>
+  row.textContent.includes('支付重构') && row.textContent.includes('前端骨架'))
+expect(Boolean(crossWorkspaceRow), 'a session from another workspace should be selectable as the handoff')
+await act(async () => { crossWorkspaceRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await waitFor(() => document.querySelector('.db-handoff-title')?.textContent.includes('支付重构'),
+  'the chip should name the picked source session')
+const eventsCall = calls.find(([name]) => name === 'events')
+expect(Boolean(eventsCall), 'picking a source should read that session history')
+expect(eventsCall[1].address.sessionId === 's1', 'the read should target the picked session')
+expect(eventsCall[1].maxMessages > 0, 'the read should be bounded')
+
+// The brief is previewable and editable before it is sent.
+await click(document.querySelector('.db-handoff-act'))
+expect(Boolean(document.querySelector('.db-handoff-preview')), 'the preview dialog should open')
+const previewText = () => document.querySelector('.db-handoff-preview-text')
+const brief = previewText().value
+expect(brief.startsWith('【交接开始｜来自会话「支付重构」】'), `the brief should open with its marker: ${brief.slice(0, 40)}`)
+expect(brief.includes('【交接结束｜以下是本次任务】'), 'the brief should close with its end marker')
+expect(brief.includes('支付重构：把回调改成分账后再落库'), 'the brief should carry the source goal')
+expect(brief.includes('单测先跳过，先把幂等补上'), 'the brief should carry the later asks')
+expect(brief.includes('回调已拆成分账与落库两步'), 'the brief should carry the latest progress')
+expect(brief.includes('src/pay/callback.ts'), 'file references should be rebased onto the workspace')
+await act(async () => {
+  Simulate.change(previewText(), { target: { value: `${brief}\n（手改补一句：分账口径按 0.6 结算）` } })
+})
+await click(button('关闭'))
+await flush()
+expect(!document.querySelector('.db-handoff-preview'), 'closing the preview should dismiss it')
+
+await typeInto(composerTextarea(), '在新工作区接手')
+await click(button('派发'))
+const newSessionPrompt = calls.filter(([name]) => name === 'prompt').at(-1)[1]
+expect(newSessionPrompt.sessionId === 's-new', 'a workspace dispatch should create a new session')
+const carried = newSessionPrompt.content[0].text
+expect(carried.includes('【交接开始｜来自会话「支付重构」】'), 'the picked brief should travel with the new session')
+expect(carried.includes('【交接结束｜以下是本次任务】'), 'the end marker should separate the brief from the task')
+expect(carried.includes('分账口径按 0.6 结算'), 'an edit in the preview should be what travels')
+expect(carried.trimEnd().endsWith('在新工作区接手'), `the task must come last: ${JSON.stringify(carried.slice(-40))}`)
+await waitFor(() => cardFor('在新工作区接手')?.getAttribute('data-status') === 'done', 'the handoff dispatch to finish')
+
+// 10. A report collapses and expands, keeping its body mounted for the animation.
+const handoffCard = cardFor('在新工作区接手')
+expect(Boolean(handoffCard.querySelector('.db-report-body')), 'the report should render')
+await click(handoffCard.querySelector('.db-report-head'))
+expect(handoffCard.querySelector('.db-report').classList.contains('is-collapsed'), 'the report should collapse')
+expect(Boolean(handoffCard.querySelector('.db-report-body')), 'the collapsed report keeps its body mounted')
+await click(handoffCard.querySelector('.db-report-head'))
+expect(!handoffCard.querySelector('.db-report').classList.contains('is-collapsed'), 'the report should expand again')
+
+// 11. Filing a finished card moves it into its workspace folder.
+const filedTask = '在新工作区接手'
+await click(cardFor(filedTask).querySelector('.db-file-btn'))
+await waitFor(() => !cardFor(filedTask), 'the filed card to leave the feed')
+const b2bFolder = folderFor('b2b-web')
+expect(Boolean(b2bFolder), 'the first filing should create that workspace folder')
+expect(b2bFolder.querySelector('.db-folder-count').textContent === '1', 'the folder should count its filed card')
+await waitFor(
+  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').threads?.some(thread => thread.filed && thread.title === filedTask),
+  'the filed state to persist',
+)
+
+// 12. Picking a filed card fills the composer with its workspace and session, in continue mode.
+await click(b2bFolder)
+const filedThumbs = () => [...document.querySelectorAll('.db-thumb')]
+expect(filedThumbs().length === 1, `the folder should show its one filed card, saw ${filedThumbs().length}`)
+await click(filedThumbs()[0].querySelector('.db-thumb-open'))
+await waitFor(() => !document.querySelector('.db-modal-mask'), 'the dialog to close')
+expect(document.querySelector('.db-mode.is-active')?.textContent === '续接', 'a filed card should switch the composer to 续接')
+expect(text().includes('#b2b-web'), 'a filed card should bring its workspace in')
+expect(document.querySelector('.db-target-btn')?.textContent.includes('新会话'), 'a filed card should bring its session in')
+
+// 13. A running card cannot be filed: the click explains why, and 停止本轮 parks it.
+waitScript.push('input-required')
+await typeInto(composerTextarea(), '这个要先停一下')
+await click(button('派发'))
+await waitFor(() => cardFor('这个要先停一下')?.getAttribute('data-status') === 'needs-input', 'the stoppable dispatch to block')
+const stoppable = cardFor('这个要先停一下')
+const stoppableTitle = stoppable.querySelector('.db-card-title')
+expect(Boolean(stoppable.querySelector('.db-badge.is-workspace')), 'the workspace tag should carry its own class')
+expect(stoppable.querySelector('.db-badge.is-workspace').textContent === 'b2b-web', 'the workspace tag should name the workspace')
+await click(stoppable.querySelector('.db-file-btn'))
+expect(text().includes('任务还没结束'), 'filing a running card should explain why it is refused')
+expect(Boolean(cardFor('这个要先停一下')), 'the refused card should stay in the feed')
+expect(Boolean(stoppable.querySelector('.db-stop-btn')), 'a blocked card should offer 停止本轮')
+await click(stoppable.querySelector('.db-stop-btn'))
+expect(cardFor('这个要先停一下')?.getAttribute('data-status') === 'stopped', '停止本轮 should park the card')
+await click(stoppableTitle.closest('.db-card').querySelector('.db-file-btn'))
+await waitFor(() => !stoppableTitle.isConnected, 'a stopped card should file away')
+expect(folderFor('b2b-web')?.querySelector('.db-folder-count').textContent === '2', 'the folder should count both filed cards')
+
+// 14. The card's session tag opens the Session, and that view offers a way back.
+const linkedCard = cardFor('顺手看下接口')
+await click(linkedCard.querySelector('.db-badge.is-session-link'))
+expect(calls.some(([name, value]) => name === 'open' && value === 's2'), 'the session tag should open that session')
+const dockRegistration = registrations.get('conversation.input.dock')
+expect(Boolean(dockRegistration), 'the session view should register a return dock')
+const dockHost = document.createElement('div')
+document.body.appendChild(dockHost)
+const dockRoot = ReactDOMClient.createRoot(dockHost)
+await act(async () => {
+  dockRoot.render(React.createElement(dockRegistration.component, {
+    t: (key, params) => interpolate(key, params),
+    runtime: injected.runtime,
+    sessionId: 's2',
+  }))
+})
+await flush()
+const backButton = () => [...dockHost.querySelectorAll('button')].find(node => node.textContent.includes('返回调度台'))
+expect(Boolean(backButton()), 'the session view should offer 返回调度台')
+// A layout that refuses the switch must keep the control and say why, never
+// vanish as if the click had worked.
+const layoutSelect = ctx.layout.selectPanel
+const callsBeforeFail = calls.length
+ctx.layout.selectPanel = () => { throw new Error('panel unavailable') }
+await click(backButton())
+expect(Boolean(dockHost.querySelector('.db-return-dock')), 'a refused switch should keep the return control on screen')
+expect(dockHost.querySelector('.db-return-error')?.textContent.includes('回到调度台失败'),
+  'a refused switch should report why it failed')
+expect(calls.length === callsBeforeFail, 'a refused switch must not record a panel selection')
+ctx.layout.selectPanel = layoutSelect
+const selectsBefore = calls.filter(([name]) => name === 'selectPanel').length
+await click(backButton())
+const selectsAfter = calls.filter(([name]) => name === 'selectPanel')
+expect(selectsAfter.length === selectsBefore + 1 && selectsAfter.at(-1)[1] === 'dispatch-board',
+  `returning should select the dispatch board panel: ${JSON.stringify(selectsAfter)}`)
+expect(!dockHost.querySelector('.db-return-dock'), 'the return control should clear once back on the board')
+await act(async () => { dockRoot.unmount() })
+dockHost.remove()
+
+// 15. The handoff picker searches sessions and picks with Enter.
+await click([...document.querySelectorAll('.db-mode')].find(node => node.textContent === '新开'))
+await click(document.querySelector('.db-handoff-btn'))
+const handoffSearch = () => document.querySelector('.db-handoff-menu .db-picker-search input')
+expect(Boolean(handoffSearch()), 'the handoff picker should have a search box')
+expect(document.querySelector('.db-picker-note').textContent.includes('共'), 'the handoff picker should report its total')
+await typeInto(handoffSearch(), '支付重构')
+expect(document.querySelector('.db-picker-note').textContent.includes('命中 1 /'), 'searching should narrow the sessions')
+await typeInto(handoffSearch(), 'zzz')
+expect(document.querySelector('.db-picker-note').textContent.includes('命中 0'), 'a miss should report zero matches')
+expect(Boolean(document.querySelector('.db-handoff-menu .db-mention-empty')), 'a miss should show the empty copy')
+await typeInto(handoffSearch(), '支付重构')
+await act(async () => { Simulate.keyDown(handoffSearch(), { key: 'Enter' }) })
+await flush()
+expect(!document.querySelector('.db-handoff-menu'), 'Enter should pick the first matching session and close')
+await waitFor(() => document.querySelector('.db-handoff-title')?.textContent.includes('支付重构'),
+  'the chip should name the picked session')
+
+// 16. The handoff chip clears itself in place instead of a dropdown round trip.
+const handoffChip = () => document.querySelector('.db-handoff-chip')
+expect(Boolean(handoffChip().querySelector('.db-handoff-x')), 'a chosen handoff should carry its own clear control')
+await click(handoffChip().querySelector('.db-handoff-x'))
+expect(!document.querySelector('.db-handoff-menu'), 'clearing the handoff must not open the picker')
+expect(document.querySelector('.db-handoff-title')?.textContent === '选择交接', 'clearing should return the chip to 选择交接')
+expect(!handoffChip().querySelector('.db-handoff-x'), 'the clear control should disappear once nothing is attached')
+
+// 17. Clearing the session keeps the workspace and falls back to a new session.
+await typeInto(composerTextarea(), '#支付重构')
+const sessionPick = [...document.querySelectorAll('.db-mention-item')].find(row => row.textContent.includes('支付重构'))
+expect(Boolean(sessionPick), 'the picker should offer the session to clear')
+await act(async () => { sessionPick.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(document.querySelector('.db-mode.is-active')?.textContent === '续接', 'picking a session should switch to 续接')
+expect(!document.querySelector('.db-target .db-handoff-chip'), 'continuing must drop the handoff control from the target row')
+const sessionChip = () => [...document.querySelectorAll('.db-target-chip')].find(node => node.classList.contains('is-session'))
+expect(Boolean(sessionChip()), 'the picked session should have its own chip')
+await click(sessionChip().querySelector('button'))
+expect(!sessionChip(), 'clearing the session should drop its chip')
+expect(text().includes('#前端骨架'), 'clearing the session must keep the workspace')
+expect(document.querySelector('.db-mode.is-active')?.textContent === '新开', 'clearing the session should switch to 新开')
+expect(document.querySelector('.db-handoff-title')?.textContent === '选择交接', 'the handoff control should be back at 选择交接')
+expect(!document.querySelector('.db-picker-target'), 'no empty continuation picker should take over')
+expect(!text().includes('新会话，不带交接'), 'the handoff hint must not sit in the composer bar')
+expect(document.querySelector('.db-handoff-btn')?.getAttribute('title') === '新会话，不带交接',
+  'the handoff chip tooltip should describe the empty handoff')
+
+// 18. The dispatch pickers open their own popup for the model, effort, and
+//     permission, and picking a row only changes the trigger's caption.
+await click(modeButton('新开'))
+await typeInto(composerTextarea(), '#前端骨架')
+const skeletonRow = [...document.querySelectorAll('.db-mention-item')].find(row => row.textContent.includes('前端骨架'))
+await act(async () => { skeletonRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+const controlLabels = () => [...document.querySelectorAll('.db-control-label')].map(node => node.textContent)
+await waitFor(() => controlLabels().includes('modelPick'), 'the model picker to appear once the catalog loads')
+expect(controlLabels().includes('permissionPick'), `the permission picker should appear, saw ${JSON.stringify(controlLabels())}`)
+expect(controlLabels().includes('effortPick'), 'the effort picker should appear beside the model')
+expect(controlLabels().includes('agentPick'), 'a new dispatch should offer the Agent mode picker')
+const trigger = (label) => [...document.querySelectorAll('.db-control')].find(node => node.querySelector('.db-control-label')?.textContent === label)?.querySelector('.db-control-btn')
+const control = (label) => [...document.querySelectorAll('.db-control')].find(node => node.querySelector('.db-control-label')?.textContent === label)
+expect(Boolean(document.querySelector('.db-controls')), 'the composer should carry the picker row')
+// The whole pill is the click target: the label in front of the value opens the
+// same popup as the value itself.
+await click(control('modelPick').querySelector('.db-control-label'))
+expect(document.querySelectorAll('.db-popup').length === 1, 'clicking the label should open the picker popup')
+expect(control('modelPick').querySelector('.db-control-btn')?.getAttribute('aria-expanded') === 'true',
+  'the trigger should report itself expanded after a label click')
+await click(control('modelPick').querySelector('.db-control-label'))
+expect(!document.querySelector('.db-popup'), 'a second label click should close the popup')
+// With no target Session, the controls name the deployment default instead of
+// a "keep current" placeholder.
+expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Flash'),
+  `a new dispatch should show the default model, saw ${trigger('modelPick')?.textContent}`)
+expect(trigger('effortPick')?.disabled === true, 'a default model without efforts must disable the effort picker')
+// A continuation target names its own recorded route instead of the default.
+await click(modeButton('续接'))
+expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'),
+  `a continued Session should show its own model, saw ${trigger('modelPick')?.textContent}`)
+expect(trigger('effortPick')?.textContent.includes('High'),
+  `a continued Session should show its recorded effort, saw ${trigger('effortPick')?.textContent}`)
+expect(trigger('permissionPick')?.textContent.includes('自动接受编辑'),
+  `a continued Session should name its own permission, saw ${trigger('permissionPick')?.textContent}`)
+expect(trigger('agentPick')?.textContent.includes('创造模式'),
+  `a continued Session should name its own Agent preset, saw ${trigger('agentPick')?.textContent}`)
+await click(modeButton('新开'))
+expect(trigger('permissionPick')?.textContent.includes('默认预设'),
+  `a new dispatch should name the catalog default preset, saw ${trigger('permissionPick')?.textContent}`)
+expect(trigger('agentPick')?.textContent.includes('标准模式'),
+  `a new dispatch should name the default Agent preset, saw ${trigger('agentPick')?.textContent}`)
+expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Flash'),
+  `switching back to a new dispatch should restore the default model, saw ${trigger('modelPick')?.textContent}`)
+await click(trigger('modelPick'))
+expect(document.querySelectorAll('.db-popup').length === 1, `opening the model picker should show one popup, saw ${document.querySelectorAll('.db-popup').length}`)
+const popup = () => document.querySelector('.db-popup')
+expect(Boolean(popup().querySelector('.db-popup-search input')), 'the model picker should open directly on the searchable catalog')
+expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent.includes('menuModel')),
+  'the model picker must not carry an intermediate menu')
+expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent.includes('保持当前')),
+  'the model picker must not offer a keep-current row')
+const proRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Pro'))
+expect(Boolean(proRow), 'the model list should show the catalog models')
+await click(proRow)
+expect(!popup(), 'picking a model should close the popup')
+expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'), `the trigger should show the picked model, saw ${trigger('modelPick')?.textContent}`)
+// The effort picker follows the chosen model and names the level actually in
+// effect: Pro's provider default is Medium, so the trigger reads Medium.
+expect(trigger('effortPick')?.textContent.includes('Medium'), `the effort trigger should name the default level, saw ${trigger('effortPick')?.textContent}`)
+expect(trigger('effortPick')?.disabled === false, 'a reasoning model should enable the effort picker')
+await click(trigger('effortPick'))
+expect(Boolean(popup()), 'the effort picker should open its own popup')
+const highRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('High'))
+expect(Boolean(highRow), 'the effort list should carry the model efforts')
+await click(highRow)
+expect(!popup(), 'picking an effort should close the popup')
+expect(trigger('effortPick')?.textContent.includes('High'), 'the trigger should show the picked effort')
+// A model change clears the effort and disables the control for a model
+// without reasoning efforts.
+await click(trigger('modelPick'))
+const flashRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Flash'))
+await click(flashRow)
+expect(trigger('effortPick')?.textContent.includes('effortProviderDefault'), 'changing the model should reset the effort to 默认')
+expect(trigger('effortPick')?.disabled === true, 'a model without efforts must disable the effort picker')
+// Go back to Pro + High for the dispatch assertions below.
+await click(trigger('modelPick'))
+await click([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Pro')))
+await click(trigger('effortPick'))
+await click([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('High')))
+// The Agent mode picker lists healthy presets, and a model that cannot compose
+// is not offered; continuing a Session disables the choice.
+await click(trigger('agentPick'))
+expect(Boolean(popup()), 'the Agent mode picker should open its popup')
+expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent.includes('坏掉的模式')),
+  'a broken preset must not be offered')
+expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent === 'agentDefault'),
+  'the roster row that already is the default replaces the placeholder row')
+const standardRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('标准模式'))
+expect(standardRow?.getAttribute('aria-selected') === 'true', 'the default preset should read as the current choice')
+const creatorRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('创造模式'))
+expect(Boolean(creatorRow), 'the Agent picker should list the roster')
+await click(creatorRow)
+expect(trigger('agentPick')?.textContent.includes('创造模式'), 'the trigger should show the picked Agent mode')
+await click(modeButton('续接'))
+expect(trigger('agentPick')?.disabled === true, 'continuing must disable the Agent mode picker')
+expect(trigger('agentPick')?.textContent.includes('创造模式'),
+  `a continued Session should name the preset it recorded, saw ${trigger('agentPick')?.textContent}`)
+await click(modeButton('新开'))
+expect(trigger('agentPick')?.disabled === false, 'a new dispatch can choose the Agent mode again')
+expect(trigger('agentPick')?.textContent.includes('创造模式'), 'switching modes keeps the picked Agent mode')
+await click(trigger('permissionPick'))
+expect(Boolean(popup()), 'the permission picker should open its popup')
+expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent.includes('keepCurrent')),
+  'the permission picker must not offer a keep-current row')
+const permissionRow = (name) => [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes(name))
+const defaultPermissionRow = permissionRow('默认预设')
+expect(defaultPermissionRow?.getAttribute('aria-selected') === 'true',
+  'the preset new sessions start with should read as the current choice')
+expect(Boolean(permissionRow('每次询问')), 'the popup should list the permission presets')
+await click(permissionRow('每次询问'))
+expect(!popup(), 'picking a permission should close the popup')
+expect(trigger('permissionPick')?.textContent.includes('每次询问'), 'the trigger should show the picked preset')
+// Picking the preset the dispatch already uses drops the explicit pick again.
+await click(trigger('permissionPick'))
+await click(permissionRow('默认预设'))
+expect(trigger('permissionPick')?.textContent.includes('默认预设'),
+  'picking the effective preset again should read as the default, not stay on the old pick')
+await click(trigger('permissionPick'))
+await click(permissionRow('每次询问'))
+expect(document.querySelector('.db-composer-ta'), 'the composer must still be mounted after using the pickers')
+
+// 19. A second dispatch carries the picked model, effort, permission, and Agent
+//     mode into the call.
+await typeInto(composerTextarea(), '带上模型和权限')
+await click(button('派发'))
+await waitFor(() => calls.some(([name]) => name === 'prompt'), 'the picker dispatch to prompt')
+await waitFor(() => calls.some(([name]) => name === 'execute'), 'the picked permission to reach the session')
+const selected = calls.find(([name]) => name === 'selectModel')?.[1]
+expect(selected?.provider === 'deepseek' && selected?.model === 'deepseek-v4.1-pro',
+  `the dispatch should select the picked model, saw ${JSON.stringify(selected)}`)
+expect(selected?.reasoningEffort === 'high', `the dispatch should carry the picked effort, saw ${JSON.stringify(selected)}`)
+const created = calls.filter(([name]) => name === 'create').at(-1)?.[1]
+expect(created?.agentPreset === 'creator', `a new dispatch should compose the picked Agent mode, saw ${JSON.stringify(created)}`)
+const permissionCall = calls.find(([name]) => name === 'execute')?.[2]
+expect(permissionCall === '/permission ask', `the dispatch should apply the picked permission, saw ${permissionCall}`)
+
+// 20. The status filter uses the shared picker style, not a native select.
+await waitFor(() => cards().some(card => card.textContent.includes('带上模型和权限')), 'the picker dispatch card')
+expect(document.querySelectorAll('select').length === 0, 'the status filter must not be a native select')
+const filterTrigger = document.querySelector('.db-feedzone .db-zone-head .db-control-btn')
+expect(Boolean(filterTrigger), 'the feed header should carry the status filter')
+await click(filterTrigger)
+expect(Boolean(popup()), 'the status filter should open the shared picker popup')
+const doneFilter = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('已完成'))
+expect(Boolean(doneFilter), 'the status filter should list every bucket')
+await click(doneFilter)
+expect(!popup(), 'picking a status should close the filter popup')
+expect(filterTrigger.textContent.includes('已完成'), 'the filter trigger should show the picked bucket')
+await click(filterTrigger)
+await click([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('statusAll')))
+
+// 21. The same pickers inside a card's reply box keep their popup when the
+//     user switches from the model list to the permission list.
+const replyCard = cards().find(card => card.textContent.includes('带上模型和权限'))
+const continueButton = [...replyCard.querySelectorAll('button')].find(node => node.textContent === '继续')
+expect(Boolean(continueButton), 'a finished card should offer 继续')
+await click(continueButton)
+const replyPickers = replyCard.querySelector('.db-reply .db-controls')
+expect(Boolean(replyPickers), 'the reply box should carry the pickers')
+expect(replyPickers.querySelectorAll('.db-control').length === 3, 'the reply box should offer model, effort, and permission')
+const replyTrigger = (label) => [...replyPickers.querySelectorAll('.db-control')]
+  .find(node => node.querySelector('.db-control-label')?.textContent === label)?.querySelector('.db-control-btn')
+await click(replyTrigger('modelPick'))
+expect(Boolean(document.querySelector('.db-popup')), 'the reply model picker should open')
+await click(replyTrigger('permissionPick'))
+expect(Boolean(document.querySelector('.db-popup')), 'switching to the permission picker must keep the popup open')
+expect(document.querySelector('.db-popup')?.getAttribute('aria-label') === 'permissionPick',
+  `the popup should be the permission list, saw ${document.querySelector('.db-popup')?.getAttribute('aria-label')}`)
+expect(Boolean(replyCard.querySelector('.db-reply')), 'the reply box must survive the switch')
+expect(document.querySelectorAll('.db-popup').length === 1, 'only one picker popup may be open')
+// Escape closes the popup and returns focus to its trigger.
+await act(async () => {
+  document.querySelector('.db-popup').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+})
+await flush()
+expect(!document.querySelector('.db-popup'), 'Escape should close the picker')
+expect(Boolean(replyCard.querySelector('.db-reply')), 'closing the picker must not close the reply box')
+
+// 22. A settings write publishes a fresh snapshot: the segmented control shows
+//     the new value immediately instead of the one it had when the popover
+//     opened (the board's change signature must include settings).
+await click(document.querySelector('[data-db="settings-trigger"]'))
+expect(Boolean(document.querySelector('.db-settings')), 'the header should open the settings popover')
+const segButton = (label) => [...document.querySelectorAll('.db-settings .db-seg button')].find(node => node.textContent === label)
+expect(Boolean(segButton('续接')), 'the settings popover should carry the default-mode control')
+await click(segButton('续接'))
+expect(segButton('续接').className === 'is-active', 'picking a default mode should move the active segment')
+await waitFor(
+  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').settings?.defaultMode === 'continue',
+  'the picked default mode to persist',
+)
+await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '恢复默认'))
+expect(segButton('新开').className === 'is-active', '恢复默认 should return the control to 新开')
+await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '关闭'))
+
+// 23. `@` lists only workspace files, inserts the native mention text, and a
+//     workspace switch drops the reference while keeping the prose.
+await typeInto(composerTextarea(), '')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+await typeInto(composerTextarea(), '@')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+const atFileRows = [...document.querySelectorAll('.db-mention-item.is-file')]
+expect(atFileRows.length >= 2, `@ should list workspace files, saw ${atFileRows.length}`)
+expect(document.querySelectorAll('.db-mention-item.is-session').length === 0, '@ must not list sessions')
+expect(document.querySelectorAll('.db-mention-item.is-workspace').length === 0, '@ must not list workspaces')
+
+// A directory drills instead of inserting itself, with a path crumb and the
+// child rows' full paths.
+const srcDirRow = atFileRows.find(row => row.textContent.trim().startsWith('src/'))
+expect(Boolean(srcDirRow), 'the src directory should be listed')
+await act(async () => { srcDirRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+expect(composerTextarea().value === '@src/', `picking a directory should scope to it, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(Boolean(document.querySelector('.db-mention')), 'picking a directory must keep the menu open')
+expect(document.querySelector('.db-mention-crumb')?.textContent.includes('@src/'), 'the menu should show the current directory path')
+const srcChildren = [...document.querySelectorAll('.db-mention-item.is-file')]
+expect(srcChildren.some(row => row.textContent.includes('app.ts')), 'the drilled menu should list src children')
+const payDirRow = srcChildren.find(row => row.textContent.trim().startsWith('pay/'))
+expect(Boolean(payDirRow), 'the pay directory should be listed under src')
+expect(payDirRow.textContent.includes('src/pay/'), `a child row should show its full path, saw ${JSON.stringify(payDirRow.textContent)}`)
+await act(async () => { payDirRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+expect(composerTextarea().value === '@src/pay/', `a deeper directory should scope again, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(document.querySelector('.db-mention-crumb')?.textContent.includes('@src/pay/'), 'the crumb should follow the drill')
+const callbackRow = [...document.querySelectorAll('.db-mention-item.is-file')].find(row => row.textContent.includes('callback.ts'))
+expect(Boolean(callbackRow), 'the drilled menu should list callback.ts')
+expect(callbackRow.textContent.includes('src/pay/callback.ts'), 'the file row should show its full path')
+await act(async () => { document.querySelector('.db-mention-up').dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+expect(composerTextarea().value === '@src/', `the up control should return one level, saw ${JSON.stringify(composerTextarea().value)}`)
+
+await typeInto(composerTextarea(), '@app')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+const appFileRow = [...document.querySelectorAll('.db-mention-item.is-file')].find(row => row.textContent.includes('app.ts'))
+expect(Boolean(appFileRow), 'the file candidate should be visible')
+await act(async () => { appFileRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(composerTextarea().value === '@src/app.ts', `@ should insert the path, saw ${JSON.stringify(composerTextarea().value)}`)
+
+await typeInto(composerTextarea(), '改一下 @src/app.ts，保留这句')
+const b2bWorkspaceCard = [...document.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('b2b-web'))
+expect(Boolean(b2bWorkspaceCard), 'the b2b workspace card should exist')
+await click(b2bWorkspaceCard)
+await flush()
+expect(!composerTextarea().value.includes('@'), `a workspace switch must drop @ references, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(composerTextarea().value.includes('改一下') && composerTextarea().value.includes('保留这句'),
+  'a workspace switch must keep the prose')
+const frontWorkspaceCard = [...document.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('前端骨架'))
+await click(frontWorkspaceCard)
+await typeInto(composerTextarea(), '')
+
+// 24. `/` lists host commands and skills; a bare command executes without a
+//     card, and a command with arguments is inserted for the user to finish.
+await typeInto(composerTextarea(), '/')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+const commandRows = [...document.querySelectorAll('.db-mention-item.is-command')]
+const skillRows = [...document.querySelectorAll('.db-mention-item.is-skill')]
+expect(commandRows.length >= 3, `/ should list commands, saw ${commandRows.length}`)
+expect(skillRows.length >= 1, `/ should list skills, saw ${skillRows.length}`)
+const mentionedSections = [...document.querySelectorAll('.db-mention-section')].map(node => node.textContent)
+expect(mentionedSections.includes('命令') && mentionedSections.includes('技能'),
+  `the / menu should section commands and skills: ${JSON.stringify(mentionedSections)}`)
+const compactRow = commandRows.find(row => row.textContent.includes('compact'))
+expect(Boolean(compactRow), 'the compact command should be listed')
+await act(async () => { compactRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+expect(calls.some(([name, sessionId, line]) => name === 'execute' && line === '/compact'),
+  'picking a bare command should execute it')
+expect(composerTextarea().value === '', 'a bare command should not leave command text in the draft')
+
+await typeInto(composerTextarea(), '/go')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+const goalRow = [...document.querySelectorAll('.db-mention-item.is-command')].find(row => row.textContent.includes('goal'))
+expect(Boolean(goalRow), 'the goal command should be listed after filtering')
+await act(async () => { goalRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(composerTextarea().value === '/goal ', `an argued command should insert its name and a space, saw ${JSON.stringify(composerTextarea().value)}`)
+
+await typeInto(composerTextarea(), '/compact')
+await act(async () => {
+  composerTextarea().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
+})
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+expect(calls.some(([name, sessionId, line]) => name === 'execute' && line === '/compact'),
+  'a typed command sent with Cmd/Ctrl+Enter should execute, not prompt')
+expect(composerTextarea().value === '', 'a typed command should clear after execution')
+
+await typeInto(composerTextarea(), '')
+
+// 24. 据此新开 loads the card's setup into the composer instead of dispatching
+//     the same task again: workspace, model, effort, permission, Agent mode,
+//     and the card's own Session as the handoff source.
+const reuseCard = cardFor('再改一版')
+expect(Boolean(reuseCard), 'the card used for the reuse check should exist')
+const reuseButton = [...reuseCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '据此新开')
+expect(Boolean(reuseButton), 'a card should offer 据此新开')
+const promptsBeforeReuse = calls.filter(([name]) => name === 'prompt').length
+const cardsBeforeReuse = cards().length
+await click(reuseButton)
+await waitFor(() => document.querySelector('.db-handoff-title')?.textContent.includes('支付重构'),
+  'the card Session to become the handoff source')
+expect(calls.filter(([name]) => name === 'prompt').length === promptsBeforeReuse, '据此新开 must not dispatch')
+expect(cards().length === cardsBeforeReuse, '据此新开 must not create a card')
+expect(document.querySelector('.db-mode.is-active')?.textContent === '新开', '据此新开 should switch to a new session')
+expect(document.querySelector('.db-target')?.textContent.includes('前端骨架'), '据此新开 should load the card workspace')
+expect(document.activeElement === composerTextarea(), '据此新开 should focus the composer input')
+// Card reply boxes carry the same controls; read the composer's own row.
+const composerTrigger = (label) => [...document.querySelectorAll('.db-composer .db-control')]
+  .find(node => node.querySelector('.db-control-label')?.textContent === label)?.querySelector('.db-control-btn')
+expect(composerTrigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'),
+  `据此新开 should load the recorded model, saw ${composerTrigger('modelPick')?.textContent}`)
+expect(composerTrigger('effortPick')?.textContent.includes('High'),
+  `据此新开 should load the recorded effort, saw ${composerTrigger('effortPick')?.textContent}`)
+expect(composerTrigger('permissionPick')?.textContent.includes('自动接受编辑'),
+  `据此新开 should load the recorded permission, saw ${composerTrigger('permissionPick')?.textContent}`)
+expect(composerTrigger('agentPick')?.textContent.includes('创造模式'),
+  `据此新开 should load the recorded Agent mode, saw ${composerTrigger('agentPick')?.textContent}`)
+
+// 25. 分叉 asks first, with the plain confirm while the context is under the
+//     configured threshold: cancel and one confirm, nothing red.
+const s1Card = cardFor('再改一版')
+const forkButton = () => [...s1Card.querySelectorAll('.db-actions button')].find(node => node.textContent === '分叉')
+const confirmBox = () => document.querySelector('.db-confirm')
+const confirmButtons = () => [...(confirmBox()?.querySelectorAll('.db-confirm-btn') ?? [])]
+expect(Boolean(forkButton()), 'a card should offer 分叉')
+const forksBeforeAsk = calls.filter(([name]) => name === 'fork').length
+await click(forkButton())
+expect(Boolean(confirmBox()), '分叉 should ask before forking')
+expect(document.activeElement === confirmButtons()[0],
+  `the confirm should focus its safe action, saw ${document.activeElement?.textContent}`)
+expect(confirmButtons().map(node => node.textContent).join('/') === '取消/确认分叉',
+  `a low-context fork should offer cancel and confirm, saw ${confirmButtons().map(node => node.textContent).join('/')}`)
+expect(!confirmBox().querySelector('.db-confirm-warn'), 'the plain confirm must not paint a red recommendation')
+expect(confirmBox().textContent.includes('支付重构'), 'the confirm should name the Session it forks')
+// Escape and an outside click dismiss it without forking.
+await act(async () => {
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+})
+await flush()
+expect(!confirmBox(), 'Escape should close the confirm')
+expect(document.activeElement === forkButton(), 'Escape should return focus to the fork button')
+await click(forkButton())
+await act(async () => { document.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(!confirmBox(), 'an outside click should close the confirm')
+await click(forkButton())
+await click(confirmButtons().find(node => node.textContent === '取消'))
+expect(!confirmBox(), '取消 should close the confirm')
+expect(calls.filter(([name]) => name === 'fork').length === forksBeforeAsk, '取消 must not fork')
+await click(forkButton())
+await click(confirmButtons().find(node => node.textContent === '确认分叉'))
+await waitFor(() => calls.filter(([name]) => name === 'fork').length === forksBeforeAsk + 1, 'the confirmed fork to run')
+expect(calls.filter(([name]) => name === 'fork').at(-1)[1]?.sessionId === 's1', 'the fork should start from the card Session')
+
+// 26. Over the threshold the same bubble turns the advice red and offers the
+//     handoff alternative, which dispatches a new Session carrying the brief.
+await click(document.querySelector('[data-db="settings-trigger"]'))
+const thresholdInput = document.querySelector('.db-settings input[type="number"]')
+expect(Boolean(thresholdInput), 'the settings popover should carry the threshold input')
+// The input is uncontrolled and writes on blur, so the value goes on the node
+// and the blur event carries the real target.
+thresholdInput.value = '50'
+await act(async () => {
+  // React maps onBlur to the bubbling focusout event, not to `blur`.
+  thresholdInput.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }))
+})
+await waitFor(
+  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').settings?.suggestNewAbove === 50,
+  'the threshold write to persist',
+)
+await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '关闭'))
+await click(forkButton())
+expect(Boolean(confirmBox()), 'the over-threshold fork should still ask')
+expect(confirmBox().querySelector('.db-confirm-warn')?.textContent.includes('建议交接并新开'),
+  'over the threshold the recommendation should be painted red')
+expect(confirmBox().textContent.includes('60%'), 'the advice should name the context percentage')
+const forkButtons = confirmButtons()
+expect(forkButtons.map(node => node.textContent).join('/') === '取消/确认分叉/交接并新开',
+  `over the threshold the bubble should offer three actions, saw ${forkButtons.map(node => node.textContent).join('/')}`)
+expect(forkButtons[1].className.includes('is-danger'), 'the confirmed fork should be the red action')
+expect(forkButtons[2].className.includes('is-go'), 'handing off should be the green action')
+const promptsBeforeHandoff = calls.filter(([name]) => name === 'prompt').length
+await click(forkButtons[2])
+await waitFor(() => calls.filter(([name]) => name === 'prompt').length === promptsBeforeHandoff + 1,
+  'the handoff dispatch to prompt')
+const handedOff = calls.filter(([name]) => name === 'prompt').at(-1)[1]
+expect(handedOff.sessionId === 's-new', '交接并新开 should create a new Session')
+expect(handedOff.content[0].text.includes('【交接开始｜来自会话「支付重构」】'),
+  '交接并新开 should carry the source Session brief')
+expect(handedOff.content[0].text.trimEnd().endsWith('再改一版'), 'the card task should follow the brief')
+expect(calls.filter(([name]) => name === 'fork').length === forksBeforeAsk + 1, '交接并新开 must not fork')
+
+console.log(JSON.stringify({
+  ok: true,
+  calls: calls.map(([name]) => name),
+  uploads: uploads.map(upload => upload.name),
+  cards: cards().map(card => card.getAttribute('data-status')),
+  approval: approvals.map(item => item.answered),
+  question: question.submitted,
+  folders: [...document.querySelectorAll('.db-folder-name')].map(node => node.textContent),
+  composer: {
+    workspace: document.querySelector('.db-target')?.textContent,
+    mode: document.querySelector('.db-mode.is-active')?.textContent,
+  },
+}, null, 2))
+process.exit(0)

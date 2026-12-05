@@ -1,0 +1,7 @@
+node_modules/
+# Intermediate tsc output from build.mjs; the shipped bundle is client.js at the root.
+build/
+# Local render-check screenshots (several MB each).
+dev-harness/shots/
+.DS_Store
+*.log
