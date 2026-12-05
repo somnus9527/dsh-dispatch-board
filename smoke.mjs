@@ -590,7 +590,7 @@ function interpolate(key, params) {
     handoffSearch: '搜索会话标题', handoffCount: '共 {n} 个可交接会话', handoffMatched: '命中 {n} / {total} 个',
     handoffSearchEmpty: '没有匹配的会话', fileAway: '收纳', fileAwayHint: '收进「{title}」的文件夹',
     targetHintContinue: '将在「{title}」（{time}）里继续', targetHintFork: '将从「{title}」分叉出新会话',
-    sessionTag: '续接于「{title}」', needsApproval: '需要授权', approvalTitle: '工具「{tool}」请求授权',
+    sessionLink: '会话', needsApproval: '需要授权', approvalTitle: '工具「{tool}」请求授权',
     allowOnce: '允许一次', reject: '拒绝', needsAnswer: '需要你回答', answerSubmit: '提交回答',
     answerOpen: '在会话里作答', pendingWaiting: '会话停在你的输入上',
     pendingCountdown: '剩余 {time}', headerPending: '{n} 个待确认', railPending: '{n} 待确认',
@@ -991,13 +991,42 @@ const doneCard = cardFor('顺手看下接口')
 // keeps the first prompt as the card's title.
 expect(document.querySelectorAll('.db-card').length === 2,
   `continuing a Session must extend its card, saw ${document.querySelectorAll('.db-card').length} cards`)
-expect(liveCard.querySelector('.db-card-title')?.textContent === '改一下支付回调',
-  'the card title should stay the first prompt')
+// The Session's own title leads; the ask that opened the card stays underneath.
+expect(liveCard.querySelector('.db-card-title')?.textContent === '支付重构',
+  'the card title should be the Session title')
+expect(liveCard.querySelector('.db-card-ask')?.textContent === '改一下支付回调',
+  'the first prompt should stay visible under the title')
+expect(Boolean(liveCard.querySelector('.is-session-link')), 'a card with a Session should link to it')
 expect(liveCard.textContent.includes('允许一次'), 'the live card should offer the answer')
 expect(!doneCard.textContent.includes('允许一次'), 'a finished card in the same workspace must not offer it')
 expect(!doneCard.textContent.includes('需要你确认'), 'a finished card must not claim to be waiting')
 await click(button('允许一次'))
 expect(second.answered === 'allowed-once', 'the live card should answer its own approval')
+
+// 6b. A Session retitles itself (fallback, then a model title, then a rename);
+//     the card follows it instead of staying on its dispatch-time prompt.
+sessions.byId.s1.title = '支付重构（改名）'
+sessions.byId.s1.displayTitle = '支付重构（改名）'
+await click(document.querySelector('.db-zone-toggle'))
+await click(document.querySelector('.db-zone-toggle'))
+await waitFor(
+  () => cardFor('再改一版')?.querySelector('.db-card-title')?.textContent === '支付重构（改名）',
+  'the card to follow a Session rename',
+)
+// The ledger write is debounced, so give the timer its turn.
+await waitFor(() => {
+  const rows = JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').threads ?? []
+  return rows.some(thread => thread.sessionTitle === '支付重构（改名）')
+}, 'the rename to reach the ledger')
+// Put the fixture back: later steps quote this Session's title in the brief.
+sessions.byId.s1.title = '支付重构'
+sessions.byId.s1.displayTitle = '支付重构'
+await click(document.querySelector('.db-zone-toggle'))
+await click(document.querySelector('.db-zone-toggle'))
+await waitFor(
+  () => cardFor('再改一版')?.querySelector('.db-card-title')?.textContent === '支付重构',
+  'the card to follow the title back',
+)
 await waitFor(() => cardFor('再改一版')?.getAttribute('data-status') === 'done', 'the third turn to finish')
 
 // 6. A two-question batch is asked one question at a time with a pager.
@@ -1656,7 +1685,9 @@ expect(calls.filter(([name]) => name === 'fork').length === forksBeforeAsk + 1, 
 // 6b. The card keeps every turn; only the latest shows until it is expanded.
 // The card is the one that owns the continued Session, named by its first
 // prompt; a forked card can carry the same latest text.
-const turnCard = cards().find(card => card.querySelector('.db-card-title')?.textContent === '改一下支付回调')
+const turnCard = cards().find(card =>
+  card.querySelector('.db-card-title')?.textContent === '改一下支付回调'
+  || card.querySelector('.db-card-ask')?.textContent === '改一下支付回调')
 const turnsOf = () => [...turnCard.querySelectorAll('.db-turn')]
 const turnsToggle = () => turnCard.querySelector('.db-turns-toggle')
 expect(turnsOf().length === 1, `only the latest turn should show by default, saw ${turnsOf().length}`)

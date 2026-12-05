@@ -655,6 +655,7 @@ const ZH: Dict = {
   stopTurn: '停止本轮',
   stopTurnHint: '中断当前回合；会话保留，之后可以继续',
   openSessionFromTag: '打开这条会话（会话里可返回调度台）',
+  sessionLink: '会话',
   backToBoard: '返回调度台',
   returnFailed: '回到调度台失败：{message}',
   returnUnavailable: '这个界面没有可用的布局服务，无法切回调度台',
@@ -695,7 +696,6 @@ const ZH: Dict = {
   targetSearchClear: '清空搜索',
   targetHintContinue: '将在「{title}」（{time}）里继续',
   targetHintFork: '将从「{title}」分叉出新会话',
-  sessionTag: '续接于「{title}」',
   needsApproval: '需要授权',
   approvalTitle: '工具「{tool}」请求授权',
   allowOnce: '允许一次',
@@ -894,6 +894,7 @@ const EN: Dict = {
   stopTurn: 'Stop turn',
   stopTurnHint: 'Interrupt the current turn; the session is kept and can continue',
   openSessionFromTag: 'Open this session (it can return to the board)',
+  sessionLink: 'Session',
   backToBoard: 'Back to dispatch board',
   returnFailed: 'Could not return to the dispatch board: {message}',
   returnUnavailable: 'This shell has no layout service, so the board cannot be shown again',
@@ -934,7 +935,6 @@ const EN: Dict = {
   targetSearchClear: 'Clear search',
   targetHintContinue: 'Continues "{title}" ({time})',
   targetHintFork: 'Forks a new session from "{title}"',
-  sessionTag: 'Continues "{title}"',
   needsApproval: 'Needs approval',
   approvalTitle: 'Tool "{tool}" asks for approval',
   allowOnce: 'Allow once',
@@ -1900,6 +1900,22 @@ class Board {
     this.save()
   }
 
+  /**
+   * Adopt the Session's own title for one card.
+   *
+   * The Session writes its title after the first prompt and rewrites it on a
+   * rename; the card keeps following the latest one, so its head, the search
+   * index, and the Session view never name the same work differently.
+   * @param thread - card whose Session carries this title.
+   * @param title - non-empty durable Session title.
+   */
+  adoptSessionTitle(thread: Thread, title: string): void {
+    if (thread.sessionTitle === title) return
+    thread.sessionTitle = title
+    this.emit()
+    this.save()
+  }
+
   /** Target one workspace from its card; null clears the composer target. */
   selectWorkspace(workspaceId: string | null): void {
     if (this.ui.selectedWorkspaceId === workspaceId) return
@@ -2010,7 +2026,7 @@ class Board {
     // of that state: the settings popover reads them through the same snapshot.
     const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
-      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}`
+      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}`
     }).join(';')}`
     if (signature === this.lastSignature) return
     this.lastSignature = signature
@@ -4255,9 +4271,13 @@ const CSS = `
 /* The head stays one line: context, status, time, and 收纳 keep their place,
    and a long title gives up width (ellipsis) before anything wraps. */
 .db-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
-/* Shrink factor 1000: the title gives up nearly all of the width before the
-   workspace/session tags start truncating. */
-.db-card-title { flex: 0 1000 auto; color: var(--dsw-alias-state-business-primary); font-weight: 600; font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The head names the work with the Session's own title, so a card and the
+   Session it reports on never read as two different tasks. Shrink factor 1000:
+   the title stack gives up nearly all of the width before the workspace and
+   session tags start truncating. */
+.db-card-titles { display: flex; flex-direction: column; gap: 1px; flex: 0 1000 auto; min-width: 0; }
+.db-card-title { color: var(--dsw-alias-state-business-primary); font-weight: 600; font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-card-ask { color: var(--dsw-alias-label-tertiary); font-size: 11.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-badge {
   flex: none;
   padding: 1px 7px;
@@ -7623,7 +7643,7 @@ function FolderDialog(props: {
                   <span className="db-spacer" />
                   <span>{relativeTime(thread.filedAt ?? thread.updatedAt, t)}</span>
                 </span>
-                <span className="db-thumb-title">{thread.title}</span>
+                <span className="db-thumb-title">{thread.sessionTitle ?? thread.title}</span>
                 <span className="db-thumb-snippet">{firstLine(currentTurn(thread)?.report ? reportSnippet(currentTurn(thread)?.report ?? '') : (currentTurn(thread)?.task ?? thread.title), 140)}</span>
               </button>
               <button
@@ -7946,9 +7966,13 @@ function ThreadCard(props: {
   const canReply = Boolean(thread.sessionId) && pending === undefined
   /** A fork copies the history the card's Session already holds. */
   const forkOverBudget = context !== null && context.percent >= suggestNewAbove
-  const sessionTitle = realSessionTitle(session) ?? thread.sessionTitle
-  const continued = thread.mode !== 'new'
-  const title = thread.title
+  const liveSessionTitle = realSessionTitle(session)
+  const sessionTitle = liveSessionTitle ?? thread.sessionTitle
+  // The Session titles itself from its first prompt (a deterministic fallback,
+  // then a model title) and titles again on rename, so the Session's own title
+  // leads the card and the ask that opened it stays visible underneath.
+  const title = sessionTitle ?? thread.title
+  const ask = sessionTitle !== undefined && sessionTitle !== thread.title ? thread.title : undefined
   const earlier = Math.max(0, turns.length - 1)
   // The latest turn is what the card shows, and a live one always comes first:
   // a reply queued behind a running turn must never push that turn down. When
@@ -7969,6 +7993,13 @@ function ThreadCard(props: {
   useEffect(() => {
     if (replying) board.ensureProjections(thread.sessionId)
   }, [board, replying, thread.sessionId])
+
+  // Follow the Session's own title once it exists (and again after a rename), so
+  // the ledger, the search index, and the card head keep the same name.
+  useEffect(() => {
+    if (liveSessionTitle === undefined || thread.sessionTitle === liveSessionTitle) return
+    board.adoptSessionTitle(thread, liveSessionTitle)
+  }, [board, thread, liveSessionTitle])
 
   const replyBody = composeQuoted(replyQuotes, replyText)
   const sendReply = async (): Promise<void> => {
@@ -8042,14 +8073,17 @@ function ThreadCard(props: {
         <button className="db-badge is-workspace" title={thread.workspaceTitle} onClick={() => onSelectWorkspace(thread.workspaceId)}>
           {thread.workspaceTitle}
         </button>
-        <span className="db-card-title" title={title}>{title}</span>
-        {continued && sessionTitle ? (
+        <span className="db-card-titles">
+          <span className="db-card-title" title={title}>{title}</span>
+          {ask === undefined ? null : <span className="db-card-ask" title={ask}>{ask}</span>}
+        </span>
+        {thread.sessionId ? (
           <button
             className="db-badge is-quiet is-session-link"
             title={t('openSessionFromTag')}
             onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}
           >
-            {t('sessionTag', { title: sessionTitle })}
+            {t('sessionLink')}
           </button>
         ) : null}
         <span className="db-spacer" />
