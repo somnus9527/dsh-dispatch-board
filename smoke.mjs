@@ -180,6 +180,8 @@ const blockedSessions = new Set()
 /** Admitted prompts held in the Host inbox instead of starting at once. */
 const heldPrompts = []
 let holdPrompts = 0
+/** Turns a scripted `hold-turn` leaves open until the test releases them. */
+const openTurns = []
 
 function sessionLog(sessionId) {
   let log = sessionLogs.get(sessionId)
@@ -238,6 +240,14 @@ function finishBlocked(sessionId) {
 function releaseHeld() {
   holdPrompts = 0
   while (heldPrompts.length > 0) startHeld(heldPrompts.shift())
+}
+
+/** Close every scripted long turn, so the card can report its reply. */
+function releaseOpenTurns() {
+  while (openTurns.length > 0) {
+    const open = openTurns.shift()
+    endTurn(open.sessionId, open.turn, open.text)
+  }
 }
 
 function startHeld(held) {
@@ -355,6 +365,11 @@ const ctx = {
         })
         stateRunning = true
         const scripted = waitScript.shift()
+        if (scripted === 'hold-turn') {
+          // Keep the turn running so a queued reply can be steered into it.
+          openTurns.push({ sessionId, turn, text })
+          return { ok: true, value: { accepted: true } }
+        }
         if (scripted === 'input-required') {
           // The Host parks the turn on a request; only answering it ends the turn.
           blockedSessions.add(sessionId)
@@ -388,6 +403,17 @@ const ctx = {
       updateQueue: async (request) => {
         calls.push(['updateQueue', request])
         const index = heldPrompts.findIndex((_held, position) => `m-${position}` === request.itemId)
+        if (request.action?.kind === 'steer' && index >= 0) {
+          // Promoting a row inserts it into the open turn: no new turn/start,
+          // the same request identity arrives as a `user/message`.
+          const held = heldPrompts.splice(index, 1)[0]
+          pushEvent(held.sessionId, 'user/message', {
+            role: 'user',
+            source: { kind: 'user', rpcId: held.requestId },
+            content: held.content,
+          })
+          return { ok: true, value: { accepted: true } }
+        }
         if (request.action?.kind === 'remove' && index >= 0) {
           heldPrompts.splice(index, 1)
           return { ok: true, value: { accepted: true } }
@@ -565,7 +591,9 @@ function interpolate(key, params) {
     pendingElsewhere: '这个会话的确认在「{title}」卡片上', attachmentsLabel: '{n} 个附件',
     noOutput: '（本轮完成，没有文本输出）', turnNo: '第 {n} 轮', expandTurns: '展开全部 {n} 轮',
     collapseTurns: '收起较早的 {n} 轮', turnsTrimmed: '更早的 {n} 轮未保留',
-    turnQueuedHint: '已排队，等当前回合结束', queueTitle: '排队 {n} 条', queueHint: '等当前回合结束', cancelQueued: '取消排队', turnStopped: '（本轮已停止）',
+    turnQueuedHint: '已排队，等当前回合结束', queueTitle: '排队 {n} 条', queueHint: '等当前回合结束',
+  steerAction: '插话', steering: '插话中…', steerTag: '插话', steerHint: '插进正在跑的这一轮',
+  steerUnavailable: '这一轮已经结束了，插话没送出去，仍排在队列里', steerGone: '这条排队已经不在队列里了', cancelQueued: '取消排队', turnStopped: '（本轮已停止）',
     queueLost: '排队未执行（会话已不在运行）', turnFailed: '本轮出错', queuedHint: '正在创建会话…',
     attachAdd: '附加', attachRemove: '移除附件', attachHint: '可粘贴截图、拖入文件',
     attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}',
@@ -1644,6 +1672,7 @@ expect(queueRows()[1].textContent.includes('排队二'), 'the strip should list 
 expect(![...turnCard.querySelectorAll('.db-turn')].some(node => node.textContent.includes('排队')),
   'a queued reply must not become a turn card')
 expect(turnCard.querySelector('.db-queue-title')?.textContent.includes('2'), 'the strip should count the queue')
+expect(!turnCard.querySelector('.db-queue-steer'), 'a card with no running turn must not offer 插话')
 expect(turnCard.getAttribute('data-status') === 'queued', 'the card should show it waits on the queue')
 expect(calls.some(([name]) => name === 'updateQueue') === false, 'nothing should be withdrawn yet')
 await click(queueRows()[1].querySelector('.db-queue-cancel'))
@@ -1855,6 +1884,29 @@ await waitFor(() => cut.host.querySelector('.db-card')?.getAttribute('data-statu
   'a page cut after the turn boundaries to close its running turn')
 expect(cut.host.textContent.includes('长轮里已经写了一半的结论'), 'the replayed assistant text should land on the turn')
 expect(!cut.host.textContent.includes('已派发，等待结果'), 'a resolved turn must not keep running')
+
+// 6k. A queued reply can be steered into the turn that is running now: the
+//     row leaves the queue and its text lands inside the running turn.
+waitScript.push('hold-turn')
+await dispatchInto('支付重构', '跑着的一轮')
+await waitFor(() => cardFor('跑着的一轮')?.getAttribute('data-status') === 'running', 'the held turn to run')
+const steerCard = cardFor('跑着的一轮')
+holdPrompts = 1
+await click([...steerCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+await typeInto(steerCard.querySelector('.db-reply textarea'), '先按这个改')
+await click([...steerCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+await waitFor(() => steerCard.querySelectorAll('.db-queue-row').length === 1, 'the reply to wait in the queue')
+const steerButton = () => steerCard.querySelector('.db-queue-row .db-queue-steer')
+expect(steerButton()?.textContent === '插话', 'a running card should offer 插话 on its queued reply')
+await click(steerButton())
+expect(calls.some(([name, request]) => name === 'updateQueue' && request?.action?.kind === 'steer'),
+  'steering should promote the Host row')
+await waitFor(() => !steerCard.querySelector('.db-queue-row'), 'the steered row to leave the queue')
+await waitFor(() => steerCard.textContent.includes('插话') && steerCard.textContent.includes('先按这个改'),
+  'the steered line to land in the running turn')
+expect(!steerCard.textContent.includes('（本轮已停止）'), 'a steered prompt is not a stopped turn')
+releaseOpenTurns()
+await waitFor(() => steerCard.textContent.includes('本轮回声：跑着的一轮'), 'the held turn to finish')
 
 // 6j. Unsent input survives leaving the panel: the board holds the draft, so a
 //     remount restores the text, the attachments, and an open reply box.

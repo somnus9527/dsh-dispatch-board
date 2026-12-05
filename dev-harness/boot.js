@@ -301,6 +301,7 @@
           createdAt: now - minutes(76),
           startedAt: now - minutes(76),
           requestId: 'rq-fixture-live',
+          steers: [{ text: '先按这个改，别动接口签名', at: now - minutes(40) }],
         },
         {
           id: 't-live:2',
@@ -315,6 +316,8 @@
           status: 'queued',
           createdAt: now - minutes(1),
           requestId: 'rq-fixture-q2',
+          steering: true,
+          steerAtTurn: 2,
           attachments: [{ kind: 'image', name: 'before.png', bytes: 180_224 }],
         },
       ],

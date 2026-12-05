@@ -231,6 +231,12 @@ const ZH = {
     turnQueuedHint: '已排队，等当前回合结束',
     queueTitle: '排队 {n} 条',
     queueHint: '等当前回合结束',
+    steerAction: '插话',
+    steering: '插话中…',
+    steerTag: '插话',
+    steerHint: '插进正在跑的这一轮',
+    steerUnavailable: '这一轮已经结束了，插话没送出去，仍排在队列里',
+    steerGone: '这条排队已经不在队列里了',
     cancelQueued: '取消排队',
     turnStopped: '（本轮已停止）',
     queueLost: '排队未执行（会话已不在运行）',
@@ -466,6 +472,12 @@ const EN = {
     turnQueuedHint: 'Queued behind the current turn',
     queueTitle: '{n} queued',
     queueHint: 'starts after this turn',
+    steerAction: 'Steer',
+    steering: 'Steering…',
+    steerTag: 'Steer',
+    steerHint: 'Insert into the running turn',
+    steerUnavailable: 'This turn already ended; the steer was not delivered and still waits in the queue',
+    steerGone: 'That queued prompt is no longer in the queue',
     cancelQueued: 'Remove from queue',
     turnStopped: '(this turn was stopped)',
     queueLost: 'Never ran: the session is no longer running',
@@ -1291,6 +1303,7 @@ function normalizeTurn(raw, index) {
                 attachments.push(attachment);
         }
     }
+    const steers = normalizeSteers(raw.steers);
     return {
         id: typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : `turn-${index + 1}`,
         task: raw.task,
@@ -1305,7 +1318,22 @@ function normalizeTurn(raw, index) {
         ...(typeof raw.agentTurn === 'number' ? { agentTurn: raw.agentTurn } : {}),
         ...(typeof raw.promptSeq === 'number' ? { promptSeq: raw.promptSeq } : {}),
         ...(typeof raw.endReason === 'string' ? { endReason: raw.endReason } : {}),
+        ...(raw.steering === true ? { steering: true } : {}),
+        ...(raw.steerAtTurn === null || typeof raw.steerAtTurn === 'number' ? { steerAtTurn: raw.steerAtTurn } : {}),
+        ...(steers === undefined ? {} : { steers }),
     };
+}
+/** Stored steer lines of one turn, dropping anything a hand edit broke. */
+function normalizeSteers(raw) {
+    if (!Array.isArray(raw))
+        return undefined;
+    const lines = [];
+    for (const item of raw) {
+        if (!item || typeof item.text !== 'string' || item.text.length === 0)
+            continue;
+        lines.push({ text: item.text, at: typeof item.at === 'number' ? item.at : 0 });
+    }
+    return lines.length > 0 ? lines : undefined;
 }
 /**
  * One stored card, migrated to the turn model.
@@ -2898,6 +2926,60 @@ class Board {
             return;
         void this.dropTurns(thread, [turn]);
     }
+    /**
+     * Promote one queued prompt into the turn that is running now.
+     *
+     * The Host moves the row from `next-turn` to `next-step`, and its prompt
+     * arrives as a `user/message` inside the running turn instead of opening a
+     * new one. The record stays in the ledger until that message says where the
+     * Host put it: if the turn ends first the row becomes a normal next turn,
+     * and the same record has to become that turn instead of disappearing.
+     * @param thread - card that owns both the running turn and the queued prompt.
+     * @param turn - still-queued turn to insert into the running turn.
+     */
+    async steerQueuedTurn(thread, turn) {
+        const sessionId = thread.sessionId;
+        if (turn.status !== 'queued' || turn.steering === true || sessionId === undefined)
+            return;
+        if (liveTurn(thread) === undefined) {
+            this.notify(this.ctx.locale.bind(NS)('steerUnavailable'));
+            return;
+        }
+        const rows = await this.readQueue(sessionId);
+        const row = rows?.find((item) => turn.requestId !== undefined && item.rpcId === turn.requestId);
+        if (row === undefined) {
+            this.notify(this.ctx.locale.bind(NS)('steerGone'));
+            return;
+        }
+        // Mark the row before the call: the Host can apply the move and emit the
+        // `user/message` before this promise resolves, and the fold has to see the
+        // row as promoted rather than claim it as a brand-new turn.
+        turn.steering = true;
+        turn.steerAtTurn = this.agentTurns.get(thread.id) ?? null;
+        thread.updatedAt = Date.now();
+        this.emit();
+        this.save();
+        try {
+            await this.call(() => this.ctx.remote.session.updateQueue({
+                sessionId,
+                itemId: row.id,
+                action: { kind: 'steer' },
+            }));
+        }
+        catch {
+            // The Host refuses once the turn no longer accepts steering; the prompt
+            // is still queued, so the card keeps it there and says why.
+            if (thread.turns.includes(turn)) {
+                turn.steering = false;
+                turn.steerAtTurn = undefined;
+                thread.updatedAt = Date.now();
+                this.emit();
+                this.save();
+                this.notify(this.ctx.locale.bind(NS)('steerUnavailable'));
+            }
+            return;
+        }
+    }
     /** Cancel this card's still-queued prompts in the Host inbox. */
     async dropQueuedTurns(thread) {
         await this.dropTurns(thread, thread.turns.filter(turn => turn.status === 'queued'));
@@ -3155,6 +3237,24 @@ class Board {
         if (event.type === 'user/message') {
             const source = event.data?.source;
             const rpcId = source?.rpcId;
+            // A steered prompt arrives inside the running turn, without a new
+            // `turn/start`. The agent turn the card had seen when the steer was
+            // accepted tells the two cases apart, so a promoted row never turns into
+            // a second card turn while the Host put it inside the current one.
+            const steered = typeof rpcId === 'string'
+                ? thread.turns.find(candidate => candidate.requestId === rpcId && candidate.steering === true)
+                : undefined;
+            if (steered !== undefined && steered.steerAtTurn === (this.agentTurns.get(thread.id) ?? null)) {
+                const live = liveTurn(thread);
+                if (live !== undefined && live !== steered) {
+                    live.steers = [...(live.steers ?? []), { text: steered.task, at: typeof event.time === 'number' ? event.time : Date.now() }];
+                    thread.turns = thread.turns.filter(candidate => candidate !== steered);
+                    thread.updatedAt = Date.now();
+                    this.emit();
+                    this.save();
+                    return;
+                }
+            }
             const turn = typeof rpcId === 'string'
                 ? thread.turns.find(candidate => candidate.requestId === rpcId)
                 : undefined;
@@ -3174,6 +3274,11 @@ class Board {
             // must not come back to life, nor count as unread again.
             if (!turnActive(turn))
                 return;
+            // The steer did land as its own turn after all; it is a normal turn now.
+            if (turn.steering === true) {
+                turn.steering = false;
+                turn.steerAtTurn = undefined;
+            }
             this.activeTurn.set(thread.id, turn.id);
             if (typeof event.seq === 'number')
                 turn.promptSeq = event.seq;
@@ -3928,6 +4033,30 @@ const CSS = `
 }
 .db-queue-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-primary); }
 .db-queue-attach { flex: none; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.db-queue-steer {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.db-queue-steer:hover { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-state-business-tertiary); }
+.db-queue-steering { flex: none; font-size: 11px; color: var(--dsw-alias-state-business-primary); }
+.db-steers { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.db-steer {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--dsw-alias-state-business-primary);
+}
+.db-steer-tag { flex: none; color: var(--dsw-alias-state-business-primary); font-size: 10.5px; }
+.db-steer-text { min-width: 0; color: var(--dsw-alias-label-secondary); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
 .db-queue-cancel {
   flex: none;
   width: 18px;
@@ -6504,7 +6633,8 @@ function ThreadCard(props) {
     const turn = turns[turns.length - 1];
     const status = threadStatus(thread);
     const active = hasActiveTurn(thread);
-    const waiting = liveTurn(thread) ?? turn;
+    const live = liveTurn(thread);
+    const waiting = live ?? turn;
     // A reply sent while the card is working becomes the next queued turn of the
     // same Session, so the box no longer has to wait for the current one.
     const canReply = Boolean(thread.sessionId) && pending === undefined;
@@ -6606,6 +6736,7 @@ function ThreadCard(props) {
                 React.createElement("span", { className: "db-queue-no" }, index + 1),
                 React.createElement("span", { className: "db-queue-text", title: item.task }, firstLine(item.task, 120)),
                 item.attachments && item.attachments.length > 0 ? (React.createElement("span", { className: "db-queue-attach" }, t('attachmentsLabel', { n: item.attachments.length }))) : null,
+                item.steering === true ? (React.createElement("span", { className: "db-queue-steering" }, t('steering'))) : live !== undefined ? (React.createElement("button", { type: "button", className: "db-queue-steer", title: t('steerHint'), onClick: () => void board.steerQueuedTurn(thread, item) }, t('steerAction'))) : null,
                 React.createElement("button", { type: "button", className: "db-queue-cancel", title: t('cancelQueued'), "aria-label": t('cancelQueued'), onClick: () => board.cancelQueuedTurn(thread, item) }, "\u00D7"))))))) : null,
         earlier > 0 ? (React.createElement("button", { type: "button", className: "db-turns-toggle", onClick: () => setAllTurns(value => !value) }, allTurns ? t('collapseTurns', { n: earlier }) : t('expandTurns', { n: turns.length }))) : null,
         thread.turnsTrimmed !== undefined ? (React.createElement("div", { className: "db-turns-note" }, t('turnsTrimmed', { n: thread.turnsTrimmed }))) : null,
@@ -6680,6 +6811,9 @@ function TurnBlock(props) {
         turn.attachments && turn.attachments.length > 0 ? (React.createElement("div", { className: "db-attach-summary" },
             React.createElement("span", { className: "db-attach-label" }, t('attachmentsLabel', { n: turn.attachments.length })),
             turn.attachments.map((attachment, itemIndex) => (React.createElement(AttachmentChip, { key: `${attachment.name}-${itemIndex}`, attachment: attachment, t: t }))))) : null,
+        turn.steers && turn.steers.length > 0 ? (React.createElement("div", { className: "db-steers" }, turn.steers.map((steer, steerIndex) => (React.createElement("div", { className: "db-steer", key: `${steer.at}-${steerIndex}` },
+            React.createElement("span", { className: "db-steer-tag" }, t('steerTag')),
+            React.createElement("span", { className: "db-steer-text" }, steer.text)))))) : null,
         React.createElement("div", { className: "db-turn-answer" },
             pending !== undefined ? (React.createElement(PendingBlock, { thread: thread, pending: pending, board: board, t: t })) : elsewhere ? (React.createElement("div", { className: "db-pending is-quiet" },
                 React.createElement("div", { className: "db-pending-head" },
