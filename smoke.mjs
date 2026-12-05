@@ -341,11 +341,20 @@ function absoluteWorkspacePath(path) {
 const workspaceFiles = {
   async stat(sessionId, path) {
     workspaceFilesCalls.push(['stat', sessionId, path])
+    // This double knows no real absolute file, exactly like a workspace-relative
+    // path the answer spelled with a leading slash: the viewer must retry it
+    // from the workspace root.
+    if (path.startsWith('/')) {
+      return { ok: false, error: { code: 'workspace-file/not-found', message: `no entry at "${path}"` } }
+    }
     const absolutePath = absoluteWorkspacePath(path)
     return { ok: true, value: { absolutePath, version: 'v1', bytes: 96 } }
   },
   async read(sessionId, path, range) {
     workspaceFilesCalls.push(['read', sessionId, path, range])
+    if (path.startsWith('/')) {
+      return { ok: false, error: { code: 'workspace-file/not-found', message: `no entry at "${path}"` } }
+    }
     const absolutePath = absoluteWorkspacePath(path)
     const lines = workspaceFileLines.get(absolutePath) ?? []
     const offset = range?.offset ?? 1
@@ -2456,7 +2465,7 @@ const viewing = await reseed({
     turns: [{
       id: 'view-1:1', task: '文件预览的卡', status: 'done',
       createdAt: viewAt, startedAt: viewAt, endedAt: viewAt,
-      report: '改好了 `src/pay/callback.ts`', requestId: 'rq-view',
+      report: '改好了 `/src/pay/callback.ts:2`', requestId: 'rq-view',
     }],
   }],
   ...LEDGER_SHELL,
@@ -2468,6 +2477,14 @@ const viewer = () => document.querySelector('.db-view')
 expect(Boolean(viewer()), 'clicking the path should open the file viewer')
 await waitFor(() => Boolean(viewer()?.querySelector('[data-code-block]')), 'the file content to load')
 expect(viewer().querySelector('.db-modal-titles strong').textContent === 'callback.ts', 'the viewer should name the file it renders')
+// The answer spelled the path from the workspace root; the viewer retried it
+// relative to the Session and shows what it actually opened.
+expect(viewer().querySelector('.db-modal-titles span').textContent === '/repo/web-architecture-skeleton/src/pay/callback.ts',
+  `the viewer should show the resolved path, saw ${viewer().querySelector('.db-modal-titles span').textContent}`)
+expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === '/src/pay/callback.ts'),
+  'the viewer should first ask for the path as written')
+expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === 'src/pay/callback.ts'),
+  'a path the Host does not find must be retried from the workspace root')
 expect(viewer().querySelector('[data-code-block]').textContent.includes('export function callback'),
   'the viewer should render the file through the shell code renderer')
 expect(workspaceFilesCalls.some(([kind]) => kind === 'stat'), 'the viewer should stat the file for its absolute path')

@@ -2687,7 +2687,16 @@ class Board {
     // this one.
     const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx)
     if (!files || typeof files.stat !== 'function') throw new Error('workspace-files-unavailable')
-    return await this.call(() => files.stat(sessionId, path, signal))
+    let failure: unknown
+    for (const candidate of filePathCandidates(path)) {
+      try {
+        return await this.call(() => files.stat(sessionId, candidate, signal))
+      } catch (error: unknown) {
+        if (signal?.aborted === true) throw error
+        failure = error
+      }
+    }
+    throw failure
   }
 
   /**
@@ -2701,7 +2710,16 @@ class Board {
   async workspaceFilePage(sessionId: string, path: string, offset: number, signal?: AbortSignal): Promise<any> {
     const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx)
     if (!files || typeof files.read !== 'function') throw new Error('workspace-files-unavailable')
-    return await this.call(() => files.read(sessionId, path, { offset }, signal))
+    let failure: unknown
+    for (const candidate of filePathCandidates(path)) {
+      try {
+        return await this.call(() => files.read(sessionId, candidate, { offset }, signal))
+      } catch (error: unknown) {
+        if (signal?.aborted === true) throw error
+        failure = error
+      }
+    }
+    throw failure
   }
 
   /**
@@ -6347,6 +6365,21 @@ function markdownLabels(t: Locale): MarkdownLabels {
 }
 
 /**
+ * Spellings to try for one authored path, most literal first.
+ *
+ * A path written from the workspace root often carries a leading slash
+ * (`/src/app.ts`, the shape docs and models use). The Host reads that as a real
+ * absolute path and finds nothing, so the same path is tried relative to the
+ * session's workspace root as well.
+ * @param path - the path exactly as the answer spelled it.
+ * @returns the path as written, then its workspace-relative spelling.
+ */
+function filePathCandidates(path: string): string[] {
+  const stripped = path.replace(/^\/+/u, '')
+  return stripped.length > 0 && stripped !== path ? [path, stripped] : [path]
+}
+
+/**
  * Whether two recorded paths name the same file, tolerating absolute and
  * workspace-relative spellings of one path.
  * @param left - first path, either spelling.
@@ -6354,7 +6387,7 @@ function markdownLabels(t: Locale): MarkdownLabels {
  * @returns whether both end at the same path segments.
  */
 function samePath(left: string, right: string): boolean {
-  const clean = (value: string): string => value.replace(/\\/gu, '/').replace(/^\.\//u, '')
+  const clean = (value: string): string => value.replace(/\\/gu, '/').replace(/^\.?\/+/u, '')
   const a = clean(left)
   const b = clean(right)
   if (a.length === 0 || b.length === 0) return false
@@ -8775,7 +8808,7 @@ function FilePreview(props: {
           </span>
           <span className="db-modal-titles">
             <strong title={path}>{fileBaseName(path)}</strong>
-            <span title={path}>{path}</span>
+            <span title={path}>{meta.absolutePath ?? path}</span>
           </span>
           <span className="db-spacer" />
           {kind === 'text' ? (

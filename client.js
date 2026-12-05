@@ -2331,7 +2331,18 @@ class Board {
         const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx);
         if (!files || typeof files.stat !== 'function')
             throw new Error('workspace-files-unavailable');
-        return await this.call(() => files.stat(sessionId, path, signal));
+        let failure;
+        for (const candidate of filePathCandidates(path)) {
+            try {
+                return await this.call(() => files.stat(sessionId, candidate, signal));
+            }
+            catch (error) {
+                if (signal?.aborted === true)
+                    throw error;
+                failure = error;
+            }
+        }
+        throw failure;
     }
     /**
      * Read one page of a workspace text file.
@@ -2345,7 +2356,18 @@ class Board {
         const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx);
         if (!files || typeof files.read !== 'function')
             throw new Error('workspace-files-unavailable');
-        return await this.call(() => files.read(sessionId, path, { offset }, signal));
+        let failure;
+        for (const candidate of filePathCandidates(path)) {
+            try {
+                return await this.call(() => files.read(sessionId, candidate, { offset }, signal));
+            }
+            catch (error) {
+                if (signal?.aborted === true)
+                    throw error;
+                failure = error;
+            }
+        }
+        throw failure;
     }
     /**
      * The diffs a turn recorded for one path.
@@ -5953,6 +5975,20 @@ function markdownLabels(t) {
     };
 }
 /**
+ * Spellings to try for one authored path, most literal first.
+ *
+ * A path written from the workspace root often carries a leading slash
+ * (`/src/app.ts`, the shape docs and models use). The Host reads that as a real
+ * absolute path and finds nothing, so the same path is tried relative to the
+ * session's workspace root as well.
+ * @param path - the path exactly as the answer spelled it.
+ * @returns the path as written, then its workspace-relative spelling.
+ */
+function filePathCandidates(path) {
+    const stripped = path.replace(/^\/+/u, '');
+    return stripped.length > 0 && stripped !== path ? [path, stripped] : [path];
+}
+/**
  * Whether two recorded paths name the same file, tolerating absolute and
  * workspace-relative spellings of one path.
  * @param left - first path, either spelling.
@@ -5960,7 +5996,7 @@ function markdownLabels(t) {
  * @returns whether both end at the same path segments.
  */
 function samePath(left, right) {
-    const clean = (value) => value.replace(/\\/gu, '/').replace(/^\.\//u, '');
+    const clean = (value) => value.replace(/\\/gu, '/').replace(/^\.?\/+/u, '');
     const a = clean(left);
     const b = clean(right);
     if (a.length === 0 || b.length === 0)
@@ -7677,7 +7713,7 @@ function FilePreview(props) {
                         React.createElement("path", { d: "M14 3v5h5" }))),
                 React.createElement("span", { className: "db-modal-titles" },
                     React.createElement("strong", { title: path }, fileBaseName(path)),
-                    React.createElement("span", { title: path }, path)),
+                    React.createElement("span", { title: path }, meta.absolutePath ?? path)),
                 React.createElement("span", { className: "db-spacer" }),
                 kind === 'text' ? (React.createElement("div", { className: "db-view-tabs", role: "tablist" },
                     React.createElement("button", { type: "button", role: "tab", "aria-selected": tab === 'content', className: `db-view-tab${tab === 'content' ? ' is-active' : ''}`, onClick: () => setTab('content') }, t('filePreviewContent')),

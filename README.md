@@ -62,6 +62,7 @@
 - **点文件路径直接看**：回复里 Markdown 的本地文件（链接或 `行内代码` 路径，支持 `:12` 行号）不再只是文字，点一下在面板里弹出自己的文件查看器——不跳侧边栏、不离开这张卡：
   - 文本/代码用 shell 自己的 shiki 代码渲染（行号、语法高亮、可复制），按页读（`workspaceFiles.read`），底部「加载更多」继续读；
   - 图片、视频直接内联显示（走 `api/file` 路由，绝对路径先经 `workspaceFiles.stat` 解析）；
+  - 路径怎么写的都能试：先按原样（真绝对路径）读，Host 说找不到就再把开头的 `/` 去掉按**会话工作区相对路径**重读一遍——`/.dsh-plugins/…/client.tsx` 这种「从工作区根写起」的路径因此也能打开；弹窗副标题显示的是**实际打开的绝对路径**，点开一眼能对上。
   - 「本轮改动」标签页展示**这一轮真的改了什么**：从会话日志里 `write`/`edit`/`apply_patch` 工具结果带的 `meta.diffs` 取，用 shell 的差量渲染（`DiffBlock`）展示；这一轮没改过这个文件就明说没有记录，不猜基线。
   - 说明：**没有用 Monaco**。Monaco 不在 DSH 里，客户端插件只能 require 模块表里的 `react` 和 `@deepseek-ai/dsh-client-ui-primitives`，把 Monaco + worker 塞进单文件 bundle 不现实；上面这套是 shell 自己的高亮/差量组件，观感和原生会话一致，也不额外增加几 MB。
 - **上下文提示**：每个会话显示 `contextPressure` 百分比；超过阈值只提示「建议新开」，不会自动改判——唯一的额外动作是「分叉」的确认框会改用红字建议「交接并新开」。
@@ -146,6 +147,7 @@
 - 卡片状态只在真的变化时才重建快照，阻塞中的会话不会被轮询把状态翻来翻去（v0.3 修的闪烁）。
 - 计时由进度行自己的一秒一跳定时器驱动（对齐整秒），只重渲染那一行；面板级的粗粒度刷新只负责「几分钟前」这类相对时间。
 - 后台任务走可选服务 `ctx.get('jobs')`：卡片挂载时 `watchRows(sessionId)`（引用计数）、徽章读 `jobs.state`、行展开时 `observe`、停止走 `jobs.kill`。部署没组合这个服务时胶囊不渲染，卡片其它功能不受影响。
+- 文件路径解析有两个候选：原文，以及去掉开头 `/` 的工作区相对写法（`filePathCandidates`）；`workspaceFiles.stat/read` 依次尝试，实际打开的绝对路径回填到弹窗标题。差量比对（`samePath`）也忽略开头斜杠，所以 `/src/a.ts` 与本轮记录里的 `/repo/x/src/a.ts` 认作同一个文件。
 - 文件查看器复用 `@deepseek-ai/dsh-client-ui-primitives` 的 `MarkdownDelegateProvider`（把 Markdown 里的本地路径接到 `openFile`）、`CodeBlock`、`DiffBlock`、`languageForPath`；读取全走 `remote.workspaceFiles.stat/read`，媒体用 `api/file`。没有平台模块时退回 `<pre>`，路径仍然可点。差量来自会话日志的 `tool/result.meta.diffs`，按「会话 + 回合 + 路径」缓存，同一文件重复打开不再走日志。
 - 聚焦用快照里的 `focus`（`threadId` + 递增 `nonce`）下发：卡片的滚动由 `scrollIntoView({ block: 'nearest' })` 完成，回复折叠只在 `nonce` **发生变化**时触发，所以后来展开的轮次、重新挂载的面板都不会被顺手收起来。
 - 「交给空闲会话的那一条」按卡片自身的互斥判断（没有别的活轮/排队轮，且会话状态没在跑）识别；它照旧走 Host 的 queue 模式，队列轮询和 `user/message` 到达后都会把真实状态写回同一行。
