@@ -114,7 +114,7 @@ function publishStatus(sessionId, pendingInteraction) {
 }
 
 const approvals = []
-function makeApproval(sessionId, toolName) {
+function makeApproval(sessionId, toolName, options = {}) {
   const pending = {
     kind: 'approval',
     key: `approval:${approvals.length + 1}`,
@@ -127,9 +127,10 @@ function makeApproval(sessionId, toolName) {
     answer(outcome) {
       pending.answered = outcome
       // Settling the request removes it from the Session UI registry, and the
-      // parked Host turn then runs to its end.
+      // parked Host turn then runs to its end; `keepRunning` leaves it open so a
+      // test can watch what answering did to the turn's own state.
       publishStatus(sessionId, undefined)
-      finishBlocked(sessionId)
+      if (options.keepRunning !== true) finishBlocked(sessionId)
       return Promise.resolve()
     },
   }
@@ -584,13 +585,13 @@ function interpolate(key, params) {
     targetHidden: '另有 {n} 个空会话已隐藏', targetMatched: '命中 {n} / {total} 个',
     targetMore: '加载更多（还有 {n} 个）', targetSearchClear: '清空搜索',
     stopTurn: '停止本轮', stopTurnHint: '中断当前回合', fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
-    openSessionFromTag: '打开这条会话', backToBoard: '返回调度台',
+    backToBoard: '返回调度台',
     clearWorkspace: '移除工作区', clearSession: '移除会话', handoffClear: '移除交接',
     returnFailed: '回到调度台失败：{message}', returnUnavailable: '没有布局服务',
     handoffSearch: '搜索会话标题', handoffCount: '共 {n} 个可交接会话', handoffMatched: '命中 {n} / {total} 个',
     handoffSearchEmpty: '没有匹配的会话', fileAway: '收纳', fileAwayHint: '收进「{title}」的文件夹',
     targetHintContinue: '将在「{title}」（{time}）里继续', targetHintFork: '将从「{title}」分叉出新会话',
-    sessionLink: '会话', needsApproval: '需要授权', approvalTitle: '工具「{tool}」请求授权',
+    needsApproval: '需要授权', approvalTitle: '工具「{tool}」请求授权',
     allowOnce: '允许一次', reject: '拒绝', needsAnswer: '需要你回答', answerSubmit: '提交回答',
     answerOpen: '在会话里作答', pendingWaiting: '会话停在你的输入上',
     pendingCountdown: '剩余 {time}', headerPending: '{n} 个待确认', railPending: '{n} 待确认',
@@ -996,7 +997,7 @@ expect(liveCard.querySelector('.db-card-title')?.textContent === '支付重构',
   'the card title should be the Session title')
 expect(liveCard.querySelector('.db-card-ask')?.textContent === '改一下支付回调',
   'the first prompt should stay visible under the title')
-expect(Boolean(liveCard.querySelector('.is-session-link')), 'a card with a Session should link to it')
+expect(Boolean(liveCard.querySelector('.db-card-title.is-link')), 'a card with a Session should link its title to it')
 expect(liveCard.textContent.includes('允许一次'), 'the live card should offer the answer')
 expect(!doneCard.textContent.includes('允许一次'), 'a finished card in the same workspace must not offer it')
 expect(!doneCard.textContent.includes('需要你确认'), 'a finished card must not claim to be waiting')
@@ -1204,8 +1205,8 @@ expect(folderFor('b2b-web')?.querySelector('.db-folder-count').textContent === '
 
 // 14. The card's session tag opens the Session, and that view offers a way back.
 const linkedCard = cardFor('顺手看下接口')
-await click(linkedCard.querySelector('.db-badge.is-session-link'))
-expect(calls.some(([name, value]) => name === 'open' && value === 's2'), 'the session tag should open that session')
+await click(linkedCard.querySelector('.db-card-title.is-link'))
+expect(calls.some(([name, value]) => name === 'open' && value === 's2'), 'the card title should open that session')
 const dockRegistration = registrations.get('conversation.input.dock')
 expect(Boolean(dockRegistration), 'the session view should register a return dock')
 const dockHost = document.createElement('div')
@@ -1727,22 +1728,25 @@ holdPrompts = 2
 await replyInto('排队一')
 await replyInto('排队二')
 const queueRows = () => [...turnCard.querySelectorAll('.db-queue-row')]
-await waitFor(() => queueRows().length === 2, 'both queued replies to join the queue strip')
-expect(queueRows()[0].textContent.includes('排队一'), 'the strip should list the first queued reply')
-expect(queueRows()[1].textContent.includes('排队二'), 'the strip should list the second queued reply')
-expect(![...turnCard.querySelectorAll('.db-turn')].some(node => node.textContent.includes('排队')),
-  'a queued reply must not become a turn card')
-expect(turnCard.querySelector('.db-queue-title')?.textContent.includes('2'), 'the strip should count the queue')
+// The first reply is the turn the Host starts next, so it is a turn of the card
+// running now; only the second one is a queue row behind it.
+await waitFor(() => queueRows().length === 1, 'the second reply to wait in the queue strip')
+expect(queueRows()[0].textContent.includes('排队二'), 'the strip should list the reply behind the next one')
+const nextReply = [...turnCard.querySelectorAll('.db-turn')].find(node => node.textContent.includes('排队一'))
+expect(Boolean(nextReply), 'the reply the Host starts next should be a turn of the card')
+expect(nextReply.textContent.includes('已派发，等待结果'), 'the next reply should show its progress line, not a queue label')
+expect(!nextReply.textContent.includes('排队中'), 'a reply handed to an idle Session must not read as queued')
+expect(turnCard.querySelector('.db-queue-title')?.textContent.includes('1'), 'the strip should count only the waiting row')
 expect(!turnCard.querySelector('.db-queue-steer'), 'a card with no running turn must not offer 插话')
-expect(turnCard.getAttribute('data-status') === 'queued', 'the card should show it waits on the queue')
+expect(turnCard.getAttribute('data-status') === 'running', 'the card should show the next reply as running')
 expect(calls.some(([name]) => name === 'updateQueue') === false, 'nothing should be withdrawn yet')
-await click(queueRows()[1].querySelector('.db-queue-cancel'))
+await click(queueRows()[0].querySelector('.db-queue-cancel'))
 expect(calls.some(([name, request]) => name === 'updateQueue' && request?.action?.kind === 'remove'),
   'cancelling a queued reply should withdraw its Host row')
-await waitFor(() => queueRows().length === 1, 'the withdrawn reply to leave the strip')
+await waitFor(() => queueRows().length === 0, 'the withdrawn reply to leave the strip')
 expect(!turnCard.textContent.includes('排队二'), 'a withdrawn reply should leave no trace')
 expect(!turnCard.textContent.includes('（本轮已停止）'), 'a withdrawn reply is not a stopped turn')
-expect(turnCard.getAttribute('data-status') === 'queued', 'the card should still show the remaining queue')
+expect(turnCard.getAttribute('data-status') === 'running', 'the card should still show the reply the Host starts next')
 // The older queued reply still runs when the Host gets to it.
 releaseHeld()
 await waitFor(() => turnCard.textContent.includes('本轮回声：排队一'), 'the remaining queued reply to run')
@@ -2137,6 +2141,71 @@ await waitFor(() => stale.host.querySelector('.db-card')?.getAttribute('data-sta
 expect(!stale.host.textContent.includes('断线前的中途旁白'),
   'a card reloaded mid-turn must not show a stored mid-step narration')
 expect(stale.host.textContent.includes('已派发，等待结果'), 'a reloaded running turn should keep its progress line')
+
+// 7. A finished card that is continued shows the new turn running at once, its
+//    clock ticks every second, and the header counts every state on screen.
+const timing = await reseed({ v: 4, threads: [], ...LEDGER_SHELL })
+holdPrompts = 1
+await dispatchInto('支付重构', '看计时')
+const timingHost = timing.host
+await waitFor(() => timingHost.querySelector('.db-card')?.getAttribute('data-status') === 'running',
+  'a prompt handed to an idle Session to read as running')
+const timingCard = timingHost.querySelector('.db-card')
+expect(!timingCard.textContent.includes('排队中'), 'the card must not flash a queue state for a prompt that starts next')
+const clockOf = () => {
+  const match = /· (\d+)s/.exec(timingCard.querySelector('.db-progress')?.textContent ?? '')
+  return match === null ? null : Number(match[1])
+}
+const firstClock = clockOf()
+expect(firstClock !== null, `a running turn should show elapsed seconds: ${timingCard.querySelector('.db-progress')?.textContent}`)
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 1400)) })
+const secondClock = clockOf()
+expect(secondClock !== null && secondClock > firstClock,
+  `the elapsed clock should tick every second, saw ${firstClock} then ${secondClock}`)
+// A finished card beside it gives the header a second state to count.
+await dispatchInto('接口联调', '另一张已完成的卡')
+await waitFor(() => timingHost.textContent.includes('本轮回声：另一张已完成的卡'), 'the second card to finish')
+const tallyOf = () => [...timingHost.querySelectorAll('.db-tally-item')].map(node => node.getAttribute('title'))
+expect(tallyOf().includes('运行中 1'), `the tally should count the running card: ${JSON.stringify(tallyOf())}`)
+expect(tallyOf().includes('已完成 1'), `the tally should count the finished card too: ${JSON.stringify(tallyOf())}`)
+releaseHeld()
+await waitFor(() => timingCard.getAttribute('data-status') === 'done', 'the held prompt to finish')
+
+// 8. A parked request answered later resumes the turn's own clock: the elapsed
+//    text kept counting from the prompt, not from the answer. The card here was
+//    reloaded mid-turn, so only its creation time anchors the clock.
+const parkedAt = Date.now() - 12_000
+const parked = await reseed({
+  v: 4,
+  threads: [{
+    id: 'parked-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '被问住的卡',
+    mode: 'continue', createdAt: parkedAt, updatedAt: parkedAt, sessionId: 's-parked',
+    turns: [{
+      id: 'parked-1:1', task: '被问住的卡', status: 'running',
+      createdAt: parkedAt, requestId: 'rq-parked',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const parkedCard = () => parked.host.querySelector('.db-card')
+await waitFor(() => parkedCard()?.getAttribute('data-status') === 'running', 'the reloaded turn to stay running')
+const parkedClock = () => {
+  const match = /· (\d+)s/.exec(parkedCard()?.querySelector('.db-progress')?.textContent ?? '')
+  return match === null ? null : Number(match[1])
+}
+const beforePark = parkedClock()
+expect(beforePark !== null && beforePark >= 10,
+  `a reloaded running turn should count from its own creation, saw ${beforePark}`)
+const parkedApproval = makeApproval('s-parked', 'Bash', { keepRunning: true })
+await act(async () => { publishStatus('s-parked', parkedApproval) })
+await flush()
+expect(parkedCard().getAttribute('data-status') === 'needs-input', 'the parked turn should wait for the answer')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+await click(button('允许一次'))
+await waitFor(() => parkedCard()?.getAttribute('data-status') === 'running', 'the answered turn to keep running')
+const afterPark = parkedClock()
+expect(afterPark !== null && afterPark > beforePark,
+  `answering a request must not restart the clock, saw ${beforePark} then ${afterPark}`)
 
 console.log(JSON.stringify({
   ok: true,

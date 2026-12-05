@@ -177,7 +177,11 @@ interface Turn {
   attachments?: AttachmentSummary[]
   status: Status
   createdAt: number
-  /** When the Host opened this turn, from its `turn/start` boundary. */
+  /**
+   * When this turn's clock started: the moment a solo prompt was admitted, or
+   * the Host's own turn start. Never moved later, so resuming from a pending
+   * request does not restart it; display falls back to {@link createdAt}.
+   */
   startedAt?: number
   endedAt?: number
   /** Answer text of this turn, shown in its answer half; absent while running. */
@@ -654,8 +658,6 @@ const ZH: Dict = {
   fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
   stopTurn: '停止本轮',
   stopTurnHint: '中断当前回合；会话保留，之后可以继续',
-  openSessionFromTag: '打开这条会话（会话里可返回调度台）',
-  sessionLink: '会话',
   backToBoard: '返回调度台',
   returnFailed: '回到调度台失败：{message}',
   returnUnavailable: '这个界面没有可用的布局服务，无法切回调度台',
@@ -893,8 +895,6 @@ const EN: Dict = {
   fileBlocked: 'The task has not finished: wait for it, or stop this turn before filing',
   stopTurn: 'Stop turn',
   stopTurnHint: 'Interrupt the current turn; the session is kept and can continue',
-  openSessionFromTag: 'Open this session (it can return to the board)',
-  sessionLink: 'Session',
   backToBoard: 'Back to dispatch board',
   returnFailed: 'Could not return to the dispatch board: {message}',
   returnUnavailable: 'This shell has no layout service, so the board cannot be shown again',
@@ -1078,6 +1078,19 @@ function elapsedText(startedAt: number | undefined): string {
   if (seconds < 60) return `${seconds}s`
   const minutes = Math.floor(seconds / 60)
   return `${minutes}m ${String(seconds % 60).padStart(2, '0')}s`
+}
+
+/**
+ * When a turn's elapsed clock starts.
+ *
+ * The Host opening a turn is the exact answer, but a turn also carries its own
+ * creation time; falling back to it keeps the clock monotonic, so a turn whose
+ * prompt was admitted (or whose answer resumed it) never restarts from zero.
+ * @param turn - turn whose clock is displayed.
+ * @returns epoch milliseconds the elapsed text counts from.
+ */
+function turnAnchor(turn: Turn): number {
+  return turn.startedAt ?? turn.createdAt
 }
 
 /** Image types a prompt accepts as inline image parts. */
@@ -1522,36 +1535,67 @@ function shownTurn(thread: Thread): Turn | undefined {
   return undefined
 }
 
+/** Whether a turn is running or waiting on the user right now. */
+function turnLive(turn: Turn): boolean {
+  return turn.status === 'running' || turn.status === 'needs-input'
+}
+
+/**
+ * Whether a queued turn is the one the Host starts next.
+ *
+ * A prompt handed to an idle Session has no queue to wait in, but its own
+ * `user/message` arrives a beat after the prompt call, so the ledger calls it
+ * queued while the card already knows it is the next thing to run. Admission
+ * stamps exactly that case onto `startedAt`; a prompt admitted into a busy
+ * Session has no stamp and stays a queue row. Presenting the stamp-less flash as
+ * a queue would make every 「继续」 look like it queued behind work the user
+ * never started, and presenting a real queue behind another client as running
+ * would hide where it actually waits.
+ * @param thread - card that holds the turn.
+ * @param turn - queued turn to classify.
+ * @returns whether the card presents this turn as running.
+ */
+function turnStarting(thread: Thread, turn: Turn): boolean {
+  if (turn.status !== 'queued' || turn.startedAt === undefined) return false
+  if (thread.turns.some(candidate => candidate !== turn && turnLive(candidate))) return false
+  return thread.turns.find(candidate => candidate.status === 'queued') === turn
+}
+
+/** Whether a turn left the Host queue: it runs, ran, or is the next to run. */
+function turnLeftQueue(thread: Thread, turn: Turn): boolean {
+  return turn.status !== 'queued' || turnStarting(thread, turn)
+}
+
 /**
  * Turns still waiting in the Host inbox.
  *
- * A card whose first dispatch has not started yet keeps that turn on the card
- * itself; the queue only lists work that waits behind a turn already running or
- * finished, because that is what the row means to the person reading it.
+ * The queue only lists work that waits behind a turn already running, finished,
+ * or about to start, because that is what the row means to the person reading
+ * it; the turn the Host starts next is a turn of the card, not a queue row. A
+ * card whose every turn still waits shows them on the card itself.
  * @param thread - card whose turns to partition.
  * @returns queued turns, oldest first.
  */
 function queuedTurns(thread: Thread): Turn[] {
-  const started = thread.turns.filter(turn => turn.status !== 'queued')
-  if (started.length === 0) return []
-  return thread.turns.filter(turn => turn.status === 'queued')
+  if (!thread.turns.some(turn => turnLeftQueue(thread, turn))) return []
+  return thread.turns.filter(turn => !turnLeftQueue(thread, turn))
 }
 
 /** Turns that already left the Host queue, in the order they were dispatched. */
 function startedTurns(thread: Thread): Turn[] {
-  const started = thread.turns.filter(turn => turn.status !== 'queued')
+  const started = thread.turns.filter(turn => turnLeftQueue(thread, turn))
   return started.length === 0 ? thread.turns.slice() : started
-}
-
-/** Whether a turn is running or waiting on the user right now. */
-function turnLive(turn: Turn): boolean {
-  return turn.status === 'running' || turn.status === 'needs-input'
 }
 
 /** Card order: the live turn first, then the newest turn first. */
 function orderTurns(turns: readonly Turn[]): Turn[] {
   return turns.slice().sort((left, right) => Number(turnLive(right)) - Number(turnLive(left))
     || right.createdAt - left.createdAt)
+}
+
+/** Status a turn presents: the queued turn the Host starts next counts as running. */
+function turnShown(thread: Thread, turn: Turn): Status {
+  return turnStarting(thread, turn) ? 'running' : turn.status
 }
 
 /**
@@ -1565,6 +1609,7 @@ function threadStatus(thread: Thread): Status {
   const turns = thread.turns
   if (turns.some(turn => turn.status === 'needs-input')) return 'needs-input'
   if (turns.some(turn => turn.status === 'running')) return 'running'
+  if (turns.some(turn => turnStarting(thread, turn))) return 'running'
   if (turns.some(turn => turn.status === 'queued')) return 'queued'
   return currentTurn(thread)?.status ?? 'done'
 }
@@ -2484,6 +2529,17 @@ class Board {
     }
   }
 
+  /** Whether the Session UI reports a live Agent turn in this Session. */
+  private sessionRunning(sessionId: string | undefined): boolean {
+    if (!sessionId) return false
+    try {
+      const status = this.ctx.uiSession?.sessionStatus?.getSnapshot?.()
+      return status?.get?.(sessionId)?.running === true
+    } catch {
+      return false
+    }
+  }
+
   /** Pending interaction of one Session, when the Session UI reports one. */
   pendingOf(sessionId: string | undefined): any {
     if (!sessionId) return undefined
@@ -2578,7 +2634,7 @@ class Board {
         changed = true
         if (turn.status === 'needs-input') {
           turn.status = 'running'
-          turn.startedAt ??= Date.now()
+          turn.startedAt ??= turn.createdAt
           thread.updatedAt = Date.now()
           this.ensureTracking(thread)
         }
@@ -3175,11 +3231,17 @@ class Board {
     const text = this.composeDispatch({ task: options.task, handoff: options.handoff })
     const content = await this.promptContent(sessionId, text, options.attachments)
     const requestId = newId()
+    // A prompt handed to an idle Session runs next, so its clock starts now and
+    // the card shows it running without a queue flash; one behind another turn
+    // starts only when that turn's own `user/message` names it. The Session's
+    // own status covers a turn another client is running right now.
+    const solo = !this.sessionRunning(sessionId)
+      && !thread.turns.some(candidate => candidate !== turn && turnActive(candidate))
     turn.requestId = requestId
     turn.status = 'queued'
     turn.report = undefined
     turn.error = undefined
-    turn.startedAt = undefined
+    turn.startedAt = solo ? Date.now() : undefined
     turn.endedAt = undefined
     thread.updatedAt = Date.now()
     this.emit()
@@ -3307,7 +3369,7 @@ class Board {
     const turn = liveTurn(thread) ?? currentTurn(thread)
     if (turn) {
       turn.status = 'running'
-      turn.startedAt ??= Date.now()
+      turn.startedAt ??= turn.createdAt
     }
     thread.updatedAt = Date.now()
     this.emit()
@@ -3710,7 +3772,10 @@ class Board {
       this.activeTurn.set(thread.id, turn.id)
       if (typeof event.seq === 'number') turn.promptSeq = event.seq
       turn.status = 'running'
-      turn.startedAt = typeof event.time === 'number' ? event.time : Date.now()
+      // The clock is set once: an answered approval or question arrives as the
+      // same turn's message stream, and re-anchoring it there restarted the
+      // elapsed text from zero.
+      turn.startedAt ??= typeof event.time === 'number' ? event.time : Date.now()
       const agentTurn = this.agentTurns.get(thread.id)
       if (typeof agentTurn === 'number') turn.agentTurn = agentTurn
       thread.updatedAt = Date.now()
@@ -3761,7 +3826,7 @@ class Board {
       // A queued turn has admitted nothing yet: no Session event can be its.
       if (!turnActive(turn) || turn.requestId === undefined || turn.status === 'queued') return false
       // A replayed event older than the turn itself belongs to an earlier one.
-      if (turn.startedAt !== undefined && time !== undefined && time < turn.startedAt) return false
+      if (time !== undefined && time < turnAnchor(turn)) return false
       if (turn.promptSeq === undefined) return foreign === undefined
       return turn.promptSeq < seq && (foreign === undefined || turn.promptSeq > foreign)
     })
@@ -3890,7 +3955,7 @@ class Board {
         const state = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId }))
         if (state?.running) {
           turn.status = 'running'
-          turn.startedAt ??= Date.now()
+          turn.startedAt ??= turn.createdAt
           thread.updatedAt = Date.now()
           this.emit()
           this.save()
@@ -4273,10 +4338,22 @@ const CSS = `
 .db-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 /* The head names the work with the Session's own title, so a card and the
    Session it reports on never read as two different tasks. Shrink factor 1000:
-   the title stack gives up nearly all of the width before the workspace and
-   session tags start truncating. */
+   the title stack gives up nearly all of the width before the workspace tag
+   starts truncating. */
 .db-card-titles { display: flex; flex-direction: column; gap: 1px; flex: 0 1000 auto; min-width: 0; }
 .db-card-title { color: var(--dsw-alias-state-business-primary); font-weight: 600; font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The title is the way into its Session: a plain-looking heading that clicks
+   through to the same place the 打开会话 action does. */
+.db-card-title.is-link {
+  border: 0;
+  padding: 0;
+  background: none;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.db-card-title.is-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+.db-card-title.is-link:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; border-radius: 3px; }
 .db-card-ask { color: var(--dsw-alias-label-tertiary); font-size: 11.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-badge {
   flex: none;
@@ -4294,8 +4371,8 @@ const CSS = `
   cursor: pointer;
 }
 .db-badge:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-/* Narrow-panel fallback: only after the title collapses do the workspace and
-   session tags give up their own width. */
+/* Narrow-panel fallback: only after the title collapses does the workspace tag
+   give up its own width. */
 .db-badge.is-workspace {
   flex: 0 1 auto;
   min-width: 0;
@@ -4304,9 +4381,7 @@ const CSS = `
   color: var(--dsw-alias-state-business-primary);
   font-weight: 600;
 }
-.db-badge.is-session-link { flex: 0 1 auto; min-width: 0; }
 .db-badge.is-workspace:hover { background: var(--dsw-alias-button-ghost-active-hover, var(--dsw-alias-state-business-tertiary)); }
-.db-badge.is-session-link:hover { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
 .db-stop-btn {
   display: inline-flex;
   align-items: center;
@@ -8074,18 +8149,20 @@ function ThreadCard(props: {
           {thread.workspaceTitle}
         </button>
         <span className="db-card-titles">
-          <span className="db-card-title" title={title}>{title}</span>
+          {thread.sessionId ? (
+            <button
+              type="button"
+              className="db-card-title is-link"
+              title={t('openSession')}
+              onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}
+            >
+              {title}
+            </button>
+          ) : (
+            <span className="db-card-title" title={title}>{title}</span>
+          )}
           {ask === undefined ? null : <span className="db-card-ask" title={ask}>{ask}</span>}
         </span>
-        {thread.sessionId ? (
-          <button
-            className="db-badge is-quiet is-session-link"
-            title={t('openSessionFromTag')}
-            onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}
-          >
-            {t('sessionLink')}
-          </button>
-        ) : null}
         <span className="db-spacer" />
         {context ? <ContextMeter session={session} t={t} /> : null}
         <span className="db-status"><span className={`db-dot ${statusClass(status)}`} />{statusLabel(status, t)}</span>
@@ -8289,6 +8366,38 @@ function ThreadCard(props: {
 }
 
 /**
+ * Elapsed clock of the turn that is running.
+ *
+ * One-second timer aligned to the wall clock's second boundary: the panel's own
+ * ticker is far coarser, so the number used to sit still and then jump several
+ * seconds at once. Only this line re-renders on a tick.
+ * @param props.turn - running turn whose clock is shown.
+ * @param props.t - locale lookup.
+ */
+function RunningProgress(props: { turn: Turn; t: Locale }) {
+  const { turn, t } = props
+  const anchor = turnAnchor(turn)
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    let timer = 0
+    const schedule = (): void => {
+      timer = window.setTimeout(() => {
+        setTick(value => value + 1)
+        schedule()
+      }, 1000 - (Date.now() % 1000) + 5)
+    }
+    schedule()
+    return () => window.clearTimeout(timer)
+  }, [anchor])
+  return (
+    <div className="db-progress">
+      <span className="db-spinner" />
+      <span>{t('runningHint')} · {elapsedText(anchor)}</span>
+    </div>
+  )
+}
+
+/**
  * One turn of a card: the user's ask above a dashed divider and the answer
  * below it. The latest turn is always shown; earlier ones appear when the card
  * is expanded, newest first.
@@ -8313,19 +8422,22 @@ function TurnBlock(props: {
   // the whole history is in reach.
   const [reportOpen, setReportOpen] = useState(latest)
   const long = turn.task.length > 260 || turn.task.split('\n').length > 4
+  // The queue row and the running line are one state apart: a prompt the Host
+  // starts next is presented as running even before its own event lands.
+  const shown = turnShown(thread, turn)
   // A retry turn names the turn it continues, so the card shows which one it
   // resumes instead of reading like a user-written follow-up.
   const resumed = turn.resumeOf === undefined
     ? 0
     : thread.turns.findIndex(candidate => candidate.id === turn.resumeOf) + 1
   return (
-    <section className="db-turn" data-status={turn.status}>
+    <section className="db-turn" data-status={shown}>
       <div className="db-turn-meta">
         <span className="db-turn-no">{t('turnNo', { n: index })}</span>
         {resumed > 0 ? <span className="db-turn-tag">{t('resumeTag', { n: resumed })}</span> : null}
         <span className="db-turn-time">{relativeTime(turn.createdAt, t)}</span>
         <span className="db-spacer" />
-        <span className="db-turn-status"><span className={`db-dot ${statusClass(turn.status)}`} />{statusLabel(turn.status, t)}</span>
+        <span className="db-turn-status"><span className={`db-dot ${statusClass(shown)}`} />{statusLabel(shown, t)}</span>
       </div>
       <div className={`db-task${long && !open ? ' is-clamped' : ''}`} data-db-quote-source>{turn.task}</div>
       {long ? (
@@ -8370,19 +8482,16 @@ function TurnBlock(props: {
               </button>
             </div>
           </div>
-        ) : turn.status === 'queued' ? (
+        ) : shown === 'queued' ? (
           <div className="db-progress">
             <span className="db-spinner" />
             <span>{t('turnQueuedHint')}</span>
             <span className="db-spacer" />
             <button className="db-btn" onClick={() => board.cancelQueuedTurn(thread, turn)}>{t('cancelQueued')}</button>
           </div>
-        ) : turn.status === 'running' ? (
-          <div className="db-progress">
-            <span className="db-spinner" />
-            <span>{t('runningHint')} · {elapsedText(turn.startedAt)}</span>
-          </div>
-        ) : turn.status === 'needs-input' ? (
+        ) : shown === 'running' ? (
+          <RunningProgress turn={turn} t={t} />
+        ) : shown === 'needs-input' ? (
           <div className="db-progress">
             <span className="db-dot is-warn" />
             <span>{t('needsInputHint')}</span>
@@ -10074,18 +10183,30 @@ const EMPTY_SESSION_STATUS: Map<string, any> = new Map()
 const emptySessionStatus = (selector: (value: Map<string, any>) => any): any => selector(EMPTY_SESSION_STATUS)
 
 /**
- * Live task counts beside the task header's search box.
+ * Task counts beside the task header's search box.
  *
- * One colored dot and a number per bucket replaces the sentence the header used
+ * One colored dot and a number per state replaces the sentence the header used
  * to carry: same information in less width, and the dot is the color the cards
- * already use for that state. Zero buckets stay out — a dot with `0` next to it
- * is noise. Filed cards never count; a filed task is done with.
+ * already use for that state. Every card has a state, so every state with cards
+ * is listed — counting only the live ones left a board of finished work with no
+ * number at all. Zero buckets stay out: a dot with `0` next to it is noise.
+ * Filed cards never count; a filed task is done with.
  */
-function StatusTally(props: { t: Locale; running: number; waiting: number }) {
-  const { t, running, waiting } = props
+function StatusTally(props: {
+  t: Locale
+  running: number
+  waiting: number
+  done: number
+  failed: number
+  stopped: number
+}) {
+  const { t, running, waiting, done, failed, stopped } = props
   const buckets: { status: Status; value: number }[] = [
     { status: 'running', value: running },
     { status: 'needs-input', value: waiting },
+    { status: 'done', value: done },
+    { status: 'failed', value: failed },
+    { status: 'stopped', value: stopped },
   ]
   const shown = buckets.filter(bucket => bucket.value > 0)
   if (shown.length === 0) return null
@@ -10235,11 +10356,17 @@ function Panel(props: any) {
   const threads = snapshot.threads
   // Filing moves a card out of the feed; the folder strip above keeps it.
   const feedThreads = threads.filter(thread => !thread.filed)
-  const runningCount = threads.filter(thread => {
+  // One pass over the feed for the header's tally: a filed card is done with
+  // and never counts, and a card still waiting in the queue reports as running.
+  const tally = { running: 0, waiting: 0, done: 0, failed: 0, stopped: 0 }
+  for (const thread of feedThreads) {
     const status = threadStatus(thread)
-    return status === 'running' || status === 'queued'
-  }).length
-  const waitingCount = threads.filter(thread => threadStatus(thread) === 'needs-input').length
+    if (status === 'queued' || status === 'running') tally.running += 1
+    else if (status === 'needs-input') tally.waiting += 1
+    else if (status === 'done') tally.done += 1
+    else if (status === 'failed') tally.failed += 1
+    else if (status === 'stopped') tally.stopped += 1
+  }
   const settings = board.getSettings()
 
   /** Cards the task header's search box and status filter leave visible. */
@@ -10350,8 +10477,8 @@ function Panel(props: any) {
         <div>
           <h1 className="db-title">{t('panel')}</h1>
           <div className="db-sub">
-            {t('subtitle', { workspaces: workspaces.length, running: runningCount })}
-            {waitingCount > 0 ? ` · ${t('headerPending', { n: waitingCount })}` : ''}
+            {t('subtitle', { workspaces: workspaces.length, running: tally.running })}
+            {tally.waiting > 0 ? ` · ${t('headerPending', { n: tally.waiting })}` : ''}
           </div>
         </div>
         <div className="db-head-actions">
@@ -10395,7 +10522,7 @@ function Panel(props: any) {
           count={visibleThreads.length}
           glyph={<TasksGlyph />}
         >
-          <StatusTally t={t} running={runningCount} waiting={waitingCount} />
+          <StatusTally t={t} running={tally.running} waiting={tally.waiting} done={tally.done} failed={tally.failed} stopped={tally.stopped} />
           <SearchBox value={taskQuery} placeholder={t('taskSearch')} clearLabel={t('searchClear')} onChange={setTaskQuery} />
           <StatusFilterPicker t={t} value={statusFilter} onChange={setStatusFilter} />
         </ZoneHead>
