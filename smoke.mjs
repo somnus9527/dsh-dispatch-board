@@ -49,6 +49,12 @@ global.IS_REACT_ACT_ENVIRONMENT = true
 // is focused; jsdom has no such API, so stub it to keep the run's stderr clean.
 window.HTMLElement.prototype.attachEvent ??= () => {}
 window.HTMLElement.prototype.detachEvent ??= () => {}
+// jsdom has no scrolling. The board focuses a card by scrolling it into view, so
+// record the calls instead of letting the effect throw.
+const scrolledIntoView = []
+window.HTMLElement.prototype.scrollIntoView = function scrollIntoView(options) {
+  scrolledIntoView.push({ element: this, options })
+}
 window.localStorage.removeItem('dsh.dispatch-board.v1')
 
 const now = Date.now()
@@ -1710,7 +1716,12 @@ expect(!allTurns[0].textContent.includes('本轮回声：再改一版'), 'answer
 expect(allTurns[1].textContent.includes('本轮回声：再改一版'), 'the middle answer should echo its own ask')
 // Older answers start folded so the history stays scannable.
 expect(allTurns[2].querySelector('.db-report').classList.contains('is-collapsed'), 'an older answer should start folded')
-expect(!allTurns[0].querySelector('.db-report').classList.contains('is-collapsed'), 'the latest answer should be open')
+// A later dispatch folds every card it did not dispatch into, so the newest
+// answer may start folded here; it still opens on demand with its own text.
+if (allTurns[0].querySelector('.db-report').classList.contains('is-collapsed')) {
+  await click(allTurns[0].querySelector('.db-report-head'))
+}
+expect(allTurns[0].textContent.includes('本轮回声：再确认两个问题'), 'the newest answer should open on demand')
 await click(allTurns[2].querySelector('.db-report-head'))
 expect(allTurns[2].textContent.includes('本轮回声：改一下支付回调'), 'an older answer should open on demand')
 await click(turnCard.querySelector('.db-turns-toggle'))
@@ -2206,6 +2217,39 @@ await waitFor(() => parkedCard()?.getAttribute('data-status') === 'running', 'th
 const afterPark = parkedClock()
 expect(afterPark !== null && afterPark > beforePark,
   `answering a request must not restart the clock, saw ${beforePark} then ${afterPark}`)
+
+// 9. A dispatch folds every other card's answer and brings its own card into
+//    view, so the new work is not buried under a page of finished replies.
+const foldAt = Date.now() - 120_000
+const folding = await reseed({
+  v: 4,
+  threads: [{
+    id: 'fold-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '旧的已完成卡',
+    mode: 'continue', createdAt: foldAt, updatedAt: foldAt, sessionId: 's1',
+    turns: [{
+      id: 'fold-1:1', task: '旧的已完成卡', status: 'done',
+      createdAt: foldAt, startedAt: foldAt, endedAt: foldAt,
+      report: '旧的结论还在', requestId: 'rq-fold',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const foldedCard = () => [...folding.host.querySelectorAll('.db-card')].find(card => card.textContent.includes('旧的已完成卡'))
+expect(Boolean(foldedCard()?.querySelector('.db-report')), 'a finished card should show its answer')
+expect(!foldedCard().querySelector('.db-report').classList.contains('is-collapsed'),
+  'a finished card starts with its answer open')
+const scrollsBefore = scrolledIntoView.length
+await dispatchInto('接口联调', '刚派发的任务')
+const freshCard = [...folding.host.querySelectorAll('.db-card')].find(card => card.textContent.includes('刚派发的任务'))
+expect(Boolean(freshCard), 'the dispatch should add its own card')
+await waitFor(() => freshCard.textContent.includes('本轮回声：刚派发的任务'), 'the dispatched card to finish')
+expect(foldedCard()?.querySelector('.db-report')?.classList.contains('is-collapsed'),
+  'a dispatch must fold the answers of the other cards')
+expect(scrolledIntoView.length > scrollsBefore, 'a dispatch should scroll its card into view')
+expect(scrolledIntoView.at(-1).element === freshCard,
+  'the scroll should target the card the dispatch just created')
+expect(!freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
+  'the dispatched card keeps its own answer open')
 
 console.log(JSON.stringify({
   ok: true,

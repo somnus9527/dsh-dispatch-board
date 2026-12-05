@@ -329,6 +329,19 @@ interface Snapshot {
   permissionDefault?: string
   /** Agent presets this deployment offers; absent while loading or when the domain is missing. */
   agents?: AgentChoice[]
+  /** Card the user just acted on: scroll it into view and fold the other answers. */
+  focus?: FocusTarget
+}
+
+/**
+ * One request to bring a card into view.
+ *
+ * `nonce` makes repeated dispatches of the same card distinct, so the panel
+ * folds other cards again instead of treating the second dispatch as a no-op.
+ */
+interface FocusTarget {
+  threadId: string
+  nonce: number
 }
 
 /** One model-related value as the catalog and Session projections carry it. */
@@ -1903,6 +1916,9 @@ class Board {
   private agentCtx: any = null
   /** Scope carrying `remote.fileReferences` / `remote.commands` / `remote.skills`. */
   private inputCtx: any = null
+  /** Card the panel should scroll to after the last action, with a fresh nonce. */
+  private focus: FocusTarget | null = null
+  private focusNonce = 0
   /** Blank Session per workspace used for candidate queries and then the dispatch. */
   private readonly draftSessions = new Map<string, string>()
   private readonly draftCreating = new Map<string, Promise<string | null>>()
@@ -2069,7 +2085,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+    const signature = `${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}`
     }).join(';')}`
@@ -2087,6 +2103,7 @@ class Board {
       ...(this.agents === null ? {} : { agents: this.agents }),
       ...(this.permissions === null ? {} : { permissions: this.permissions }),
       ...(this.permissionDefault.length === 0 ? {} : { permissionDefault: this.permissionDefault }),
+      ...(this.focus === null ? {} : { focus: this.focus }),
     }
     for (const listener of this.listeners) {
       try {
@@ -3008,6 +3025,7 @@ class Board {
     // Bring it back where the user is looking instead of its old slot deep in
     // the feed.
     this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)]
+    this.focusThread(thread)
     this.emit()
     this.save()
     this.notify(this.ctx.locale.bind(NS)('restored'))
@@ -3060,6 +3078,7 @@ class Board {
       turns: [this.createTurn(options.task, options)],
     }
     this.threads = [thread, ...this.threads].slice(0, MAX_THREADS)
+    this.focusThread(thread)
     this.emit()
     this.save()
     // Resolves once the Session exists and the prompt is accepted; a rejected
@@ -3107,9 +3126,22 @@ class Board {
     return target
   }
 
-  /** Move a card to the head of the feed, where the user just acted. */
+  /**
+   * Move a card to the head of the feed, where the user just acted, and ask the
+   * panel to show it.
+   *
+   * The card the user dispatched into is where their attention went: the panel
+   * scrolls it into view and folds the answers of the cards around it.
+   * @param thread - card the user acted on.
+   */
   private moveToTop(thread: Thread): void {
     this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)]
+    this.focusThread(thread)
+  }
+
+  /** Point the panel at one card; a fresh nonce re-runs the fold and the scroll. */
+  private focusThread(thread: Thread): void {
+    this.focus = { threadId: thread.id, nonce: this.focusNonce += 1 }
   }
 
   /** Record one more turn on an existing card and admit it. */
@@ -7973,13 +8005,15 @@ function ThreadCard(props: {
   permissionDefault: string
   /** Context percentage above which the fork bubble recommends a handoff instead. */
   suggestNewAbove: number
+  /** Card the user just acted on; only that one scrolls and keeps its answers open. */
+  focus: FocusTarget | null
   onSelectWorkspace: (workspaceId: string) => void
   /** Load this card's setup and Session brief into the composer. */
   onReuse: (thread: Thread) => void
   /** Send one quoted excerpt to the panel composer, when this card's box is closed. */
   onQuote: (text: string) => void
 }) {
-  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, onSelectWorkspace, onReuse, onQuote } = props
+  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, onSelectWorkspace, onReuse, onQuote } = props
   const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined
   const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault)
   const replyPermissionCurrent = permissionOf(sessions, thread.sessionId)
@@ -8010,6 +8044,18 @@ function ThreadCard(props: {
   const replyRef = useRef<HTMLTextAreaElement | null>(null)
   /** Sink the open question box lends the card; see `quoteFromCard`. */
   const answerQuote = useRef<((text: string) => boolean) | null>(null)
+  const focused = focus !== null && focus.threadId === thread.id
+  // Bring the card the user just acted on into view: a dispatch lands at the top
+  // of the feed, but the feed itself may be scrolled anywhere.
+  useEffect(() => {
+    if (!focused) return
+    const node = cardRef.current
+    if (node === null || typeof node.scrollIntoView !== 'function') return
+    node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [focused, focus])
+  // Every other card folds its answers: the new dispatch is what the panel is
+  // about now, and a page of open replies buries it.
+  const foldAnswers = focus === null || focused ? 0 : focus.nonce
   useEffect(() => {
     if (replyText.trim().length === 0 && draft.attachments.length === 0 && replyQuotes.length === 0 && !replying) {
       board.clearDraft(replyDraftKey)
@@ -8198,6 +8244,7 @@ function ThreadCard(props: {
             elsewhereOwner={candidate.id === waiting?.id ? elsewhereOwner : undefined}
             board={board}
             t={t}
+            fold={foldAnswers}
             quoteSink={answerQuote}
           />
         ))}
@@ -8413,15 +8460,26 @@ function TurnBlock(props: {
   elsewhereOwner: Thread | undefined
   board: Board
   t: Locale
+  /** Non-zero when another card was just dispatched into; folds this answer. */
+  fold: number
   /** Card-level quote handoff for the pending question box. */
   quoteSink: React.MutableRefObject<((text: string) => boolean) | null>
 }) {
-  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, quoteSink } = props
+  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, quoteSink } = props
   const [open, setOpen] = useState(false)
   // Older turns open with their answer folded: the card stays scannable while
   // the whole history is in reach.
   const [reportOpen, setReportOpen] = useState(latest)
   const long = turn.task.length > 260 || turn.task.split('\n').length > 4
+  // A dispatch elsewhere folds this answer; the user can open it again. Only a
+  // change of the signal counts: a turn that mounts after the dispatch (the
+  // card was expanded later, or the panel was remounted) starts where it was.
+  const seenFold = useRef(fold)
+  useEffect(() => {
+    if (fold === seenFold.current) return
+    seenFold.current = fold
+    setReportOpen(false)
+  }, [fold])
   // The queue row and the running line are one state apart: a prompt the Host
   // starts next is presented as running even before its own event lands.
   const shown = turnShown(thread, turn)
@@ -10352,6 +10410,9 @@ function Panel(props: any) {
   }, [])
 
   const ui = board.getUi()
+  // The card the user just dispatched into, or restored: it is scrolled into
+  // view and every other card folds its answers.
+  const focus = snapshot.focus ?? null
   const workspaces: WorkspaceRow[] = workspacesSnapshot?.items ?? []
   const threads = snapshot.threads
   // Filing moves a card out of the feed; the folder strip above keeps it.
@@ -10552,6 +10613,7 @@ function Panel(props: any) {
               permissions={snapshot.permissions ?? null}
               permissionDefault={snapshot.permissionDefault ?? ''}
               suggestNewAbove={settings.suggestNewAbove}
+              focus={focus}
               onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
               onReuse={reuseSetup}
               onQuote={text => setComposerQuote({ text, nonce: quoteNonce.current += 1 })}

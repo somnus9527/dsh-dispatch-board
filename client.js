@@ -1553,6 +1553,9 @@ class Board {
     agentCtx = null;
     /** Scope carrying `remote.fileReferences` / `remote.commands` / `remote.skills`. */
     inputCtx = null;
+    /** Card the panel should scroll to after the last action, with a fresh nonce. */
+    focus = null;
+    focusNonce = 0;
     /** Blank Session per workspace used for candidate queries and then the dispatch. */
     draftSessions = new Map();
     draftCreating = new Map();
@@ -1713,7 +1716,7 @@ class Board {
         // A board publication is only worth re-rendering when something a surface
         // reads changed; identical state must not churn the feed. Settings are part
         // of that state: the settings popover reads them through the same snapshot.
-        const signature = `${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+        const signature = `${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
             const turn = currentTurn(thread);
             return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}`;
         }).join(';')}`;
@@ -1732,6 +1735,7 @@ class Board {
             ...(this.agents === null ? {} : { agents: this.agents }),
             ...(this.permissions === null ? {} : { permissions: this.permissions }),
             ...(this.permissionDefault.length === 0 ? {} : { permissionDefault: this.permissionDefault }),
+            ...(this.focus === null ? {} : { focus: this.focus }),
         };
         for (const listener of this.listeners) {
             try {
@@ -2670,6 +2674,7 @@ class Board {
         // Bring it back where the user is looking instead of its old slot deep in
         // the feed.
         this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)];
+        this.focusThread(thread);
         this.emit();
         this.save();
         this.notify(this.ctx.locale.bind(NS)('restored'));
@@ -2706,6 +2711,7 @@ class Board {
             turns: [this.createTurn(options.task, options)],
         };
         this.threads = [thread, ...this.threads].slice(0, MAX_THREADS);
+        this.focusThread(thread);
         this.emit();
         this.save();
         // Resolves once the Session exists and the prompt is accepted; a rejected
@@ -2751,9 +2757,21 @@ class Board {
         }
         return target;
     }
-    /** Move a card to the head of the feed, where the user just acted. */
+    /**
+     * Move a card to the head of the feed, where the user just acted, and ask the
+     * panel to show it.
+     *
+     * The card the user dispatched into is where their attention went: the panel
+     * scrolls it into view and folds the answers of the cards around it.
+     * @param thread - card the user acted on.
+     */
     moveToTop(thread) {
         this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)];
+        this.focusThread(thread);
+    }
+    /** Point the panel at one card; a fresh nonce re-runs the fold and the scroll. */
+    focusThread(thread) {
+        this.focus = { threadId: thread.id, nonce: this.focusNonce += 1 };
     }
     /** Record one more turn on an existing card and admit it. */
     async appendTurn(thread, options) {
@@ -6959,7 +6977,7 @@ function ForkConfirm(props) {
                 React.createElement("button", { type: "button", className: "db-confirm-btn is-go", onClick: onNew }, t('forkConfirmNew')))) : (React.createElement("button", { type: "button", className: "db-confirm-btn is-primary", onClick: onFork }, t('forkConfirmFork'))))), document.body);
 }
 function ThreadCard(props) {
-    const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, onSelectWorkspace, onReuse, onQuote } = props;
+    const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, onSelectWorkspace, onReuse, onQuote } = props;
     const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined;
     const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault);
     const replyPermissionCurrent = permissionOf(sessions, thread.sessionId);
@@ -6990,6 +7008,20 @@ function ThreadCard(props) {
     const replyRef = useRef(null);
     /** Sink the open question box lends the card; see `quoteFromCard`. */
     const answerQuote = useRef(null);
+    const focused = focus !== null && focus.threadId === thread.id;
+    // Bring the card the user just acted on into view: a dispatch lands at the top
+    // of the feed, but the feed itself may be scrolled anywhere.
+    useEffect(() => {
+        if (!focused)
+            return;
+        const node = cardRef.current;
+        if (node === null || typeof node.scrollIntoView !== 'function')
+            return;
+        node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, [focused, focus]);
+    // Every other card folds its answers: the new dispatch is what the panel is
+    // about now, and a page of open replies buries it.
+    const foldAnswers = focus === null || focused ? 0 : focus.nonce;
     useEffect(() => {
         if (replyText.trim().length === 0 && draft.attachments.length === 0 && replyQuotes.length === 0 && !replying) {
             board.clearDraft(replyDraftKey);
@@ -7145,7 +7177,7 @@ function ThreadCard(props) {
                     React.createElement("path", { d: "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" }),
                     React.createElement("path", { d: "M10 13h4" })),
                 t('fileAway'))) : null),
-        React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: turns.indexOf(candidate) + 1, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t, quoteSink: answerQuote })))),
+        React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: turns.indexOf(candidate) + 1, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t, fold: foldAnswers, quoteSink: answerQuote })))),
         queued.length > 0 ? (React.createElement("div", { className: "db-queue" },
             React.createElement("div", { className: "db-queue-head" },
                 React.createElement("span", { className: "db-queue-title" }, t('queueTitle', { n: queued.length })),
@@ -7242,12 +7274,22 @@ function RunningProgress(props) {
  * is expanded, newest first.
  */
 function TurnBlock(props) {
-    const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, quoteSink } = props;
+    const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, quoteSink } = props;
     const [open, setOpen] = useState(false);
     // Older turns open with their answer folded: the card stays scannable while
     // the whole history is in reach.
     const [reportOpen, setReportOpen] = useState(latest);
     const long = turn.task.length > 260 || turn.task.split('\n').length > 4;
+    // A dispatch elsewhere folds this answer; the user can open it again. Only a
+    // change of the signal counts: a turn that mounts after the dispatch (the
+    // card was expanded later, or the panel was remounted) starts where it was.
+    const seenFold = useRef(fold);
+    useEffect(() => {
+        if (fold === seenFold.current)
+            return;
+        seenFold.current = fold;
+        setReportOpen(false);
+    }, [fold]);
     // The queue row and the running line are one state apart: a prompt the Host
     // starts next is presented as running even before its own event lands.
     const shown = turnShown(thread, turn);
@@ -8620,6 +8662,9 @@ function Panel(props) {
             window.clearTimeout(folderTimer.current);
     }, []);
     const ui = board.getUi();
+    // The card the user just dispatched into, or restored: it is scrolled into
+    // view and every other card folds its answers.
+    const focus = snapshot.focus ?? null;
     const workspaces = workspacesSnapshot?.items ?? [];
     const threads = snapshot.threads;
     // Filing moves a card out of the feed; the folder strip above keeps it.
@@ -8764,7 +8809,7 @@ function Panel(props) {
                     React.createElement("strong", null, workspaces.length === 0 ? t('emptyWorkspaces') : threads.length === 0 ? t('emptyTitle') : t('emptyFiledTitle')),
                     workspaces.length === 0 ? null : React.createElement("span", null, threads.length === 0 ? t('emptyBody') : t('emptyFiledBody')))) : visibleThreads.length === 0 ? (React.createElement("div", { className: "db-empty is-inline" },
                     React.createElement("strong", null, t('searchEmptyTasks')),
-                    React.createElement("span", null, `「${taskQuery.trim()}」`))) : visibleThreads.map(thread => (React.createElement(ThreadCard, { key: thread.id, thread: thread, sessions: sessions, board: board, t: t, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', suggestNewAbove: settings.suggestNewAbove, onSelectWorkspace: workspaceId => board.selectWorkspace(workspaceId), onReuse: reuseSetup, onQuote: text => setComposerQuote({ text, nonce: quoteNonce.current += 1 }) }))))),
+                    React.createElement("span", null, `「${taskQuery.trim()}」`))) : visibleThreads.map(thread => (React.createElement(ThreadCard, { key: thread.id, thread: thread, sessions: sessions, board: board, t: t, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', suggestNewAbove: settings.suggestNewAbove, focus: focus, onSelectWorkspace: workspaceId => board.selectWorkspace(workspaceId), onReuse: reuseSetup, onQuote: text => setComposerQuote({ text, nonce: quoteNonce.current += 1 }) }))))),
         React.createElement("div", { className: "db-composer-wrap" },
             snapshot.toast ? (React.createElement("div", { className: "db-toast", key: snapshot.toast.id, role: "status" }, snapshot.toast.text)) : null,
             React.createElement(Composer, { t: t, board: board, workspaces: workspaces, sessions: sessions, settings: settings, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', agents: snapshot.agents ?? null, workspaceId: ui.selectedWorkspaceId, onWorkspace: workspaceId => board.selectWorkspace(workspaceId), prefill: prefill, quote: composerQuote })),
