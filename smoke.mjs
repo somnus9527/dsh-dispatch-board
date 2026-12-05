@@ -119,6 +119,51 @@ function publishStatus(sessionId, pendingInteraction) {
   for (const listener of statusListeners) listener()
 }
 
+// -- Background jobs ---------------------------------------------------------
+// The badge reads the jobs client service: a per-session roster, an
+// output observer, and the kill action.
+const jobRows = []
+const jobKills = []
+const jobObserved = []
+const jobWatched = new Set()
+const jobsStore = (() => {
+  let snapshot = { rows: {}, observed: {} }
+  const listeners = new Set()
+  return {
+    current: () => snapshot,
+    publish(next) {
+      snapshot = next
+      for (const listener of listeners) listener()
+    },
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+})()
+function publishJobs(sessionId) {
+  jobsStore.publish({ rows: { [sessionId]: jobRows.slice() }, observed: {} })
+}
+const jobsService = {
+  state: { getSnapshot: jobsStore.getSnapshot, subscribe: jobsStore.subscribe },
+  watchRows(sessionId) {
+    jobWatched.add(sessionId)
+    return () => { jobWatched.delete(sessionId) }
+  },
+  observe(sessionId, id) {
+    jobObserved.push([sessionId, id])
+    return () => {}
+  },
+  async kill(sessionId, id) {
+    jobKills.push([sessionId, id])
+    const row = jobRows.find(candidate => candidate.id === id)
+    if (row) row.status = 'killed'
+    publishJobs(sessionId)
+    return { ok: true }
+  },
+}
+
 const approvals = []
 function makeApproval(sessionId, toolName, options = {}) {
   const pending = {
@@ -278,6 +323,43 @@ const agentPresetsRemote = {
   ] } }),
 }
 
+// -- Workspace files --------------------------------------------------------
+// The viewer stats a path for its absolute spelling, then reads it a page at a
+// time; the double serves four lines in two-line pages to exercise 加载更多.
+const workspaceFilesCalls = []
+const workspaceFileLines = new Map([
+  ['/repo/web-architecture-skeleton/src/pay/callback.ts', [
+    'export function callback() {',
+    '  return sign(order)',
+    '}',
+    'export const done = true',
+  ]],
+])
+function absoluteWorkspacePath(path) {
+  return path.startsWith('/') ? path : `/repo/web-architecture-skeleton/${path}`
+}
+const workspaceFiles = {
+  async stat(sessionId, path) {
+    workspaceFilesCalls.push(['stat', sessionId, path])
+    const absolutePath = absoluteWorkspacePath(path)
+    return { ok: true, value: { absolutePath, version: 'v1', bytes: 96 } }
+  },
+  async read(sessionId, path, range) {
+    workspaceFilesCalls.push(['read', sessionId, path, range])
+    const absolutePath = absoluteWorkspacePath(path)
+    const lines = workspaceFileLines.get(absolutePath) ?? []
+    const offset = range?.offset ?? 1
+    const page = lines.slice(offset - 1, offset + 1)
+    return {
+      ok: true,
+      value: {
+        absolutePath, version: 'v1', bytes: 96, offset,
+        text: page.join('\n'), lines: page.length, eof: offset - 1 + page.length >= lines.length,
+      },
+    }
+  },
+}
+
 const ctx = {
   effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },
   // Cordis reads optional services through ctx.get; fileUpload is one of them.
@@ -285,6 +367,8 @@ const ctx = {
     if (name === 'fileUpload') return ctx.fileUpload
     if (name === 'layout') return ctx.layout
     if (name === 'remote.agentPresets') return ctx.remote.agentPresets
+    if (name === 'jobs') return ctx.jobs
+    if (name === 'remote.workspaceFiles') return ctx.remote.workspaceFiles
     return undefined
   },
   layout: {
@@ -312,6 +396,7 @@ const ctx = {
   },
   workspaces: { list: { getSnapshot: () => ({ items: workspaces }), subscribe: () => () => {} } },
   uiSession: { sessionStatus },
+  jobs: jobsService,
   fileUpload: {
     async upload(sessionId, data, name) {
       uploads.push({ sessionId, name, bytes: data?.size ?? data?.byteLength ?? 0 })
@@ -319,6 +404,7 @@ const ctx = {
     },
   },
   remote: {
+    workspaceFiles,
     agentPresets: agentPresetsRemote,
     session: {
       modelCatalog: async () => ({
@@ -475,6 +561,26 @@ const ctx = {
         const records = [
           { type: 'event', event: { type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: '支付重构：把回调改成分账后再落库' }] } } },
           { type: 'event', event: { type: 'tool/call', seq: 1, data: { name: 'edit', callId: 'c1', arguments: JSON.stringify({ path: '/repo/web-architecture-skeleton/src/pay/callback.ts' }) } } },
+          {
+            type: 'event',
+            event: {
+              type: 'tool/result',
+              seq: 4,
+              time: Date.now(),
+              data: {
+                turn: 1,
+                step: 1,
+                message: { role: 'tool', content: [{ type: 'text', text: 'edited' }] },
+                meta: {
+                  diffs: [{
+                    path: '/repo/web-architecture-skeleton/src/pay/callback.ts',
+                    oldText: 'return 1',
+                    newText: 'return sign(order)',
+                  }],
+                },
+              },
+            },
+          },
           { type: 'event', event: { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: '回调已拆成分账与落库两步，等我跑完单测。' }] } } } },
           { type: 'event', event: { type: 'user/message', seq: 3, data: { content: [{ type: 'text', text: '单测先跳过，先把幂等补上' }] } } },
         ]
@@ -601,6 +707,15 @@ function interpolate(key, params) {
     allowOnce: '允许一次', reject: '拒绝', needsAnswer: '需要你回答', answerSubmit: '提交回答',
     answerOpen: '在会话里作答', pendingWaiting: '会话停在你的输入上',
     pendingCountdown: '剩余 {time}', headerPending: '{n} 个待确认', railPending: '{n} 待确认',
+    jobsBadge: '后台任务', jobsTitle: '后台任务：{running} 个在跑 · {done} 个已结束', jobsPanelTitle: '后台任务（{n}）',
+    jobsRunning: '运行中', jobsStopping: '停止中', jobsDone: '已完成', jobsKilled: '已停止', jobsFailed: '失败',
+    jobsStop: '停止', jobsStopAll: '全部停止', jobsStopAllHint: '停掉所有后台任务', jobsStopFailed: '停止失败：{message}',
+    jobsExpandOutput: '查看输出', jobsCollapseOutput: '收起输出', jobsNoOutput: '（还没有输出）', jobsElapsed: '已运行 {time}',
+    filePreviewLoading: '正在读取文件…', filePreviewFailed: '打不开这个文件：{message}', filePreviewMore: '加载更多',
+    filePreviewContent: '内容', filePreviewDiff: '本轮改动', filePreviewNoDiff: '这一轮没有记录到这个文件的改动',
+    filePreviewBinary: '二进制文件，不能预览', filePreviewTooLarge: '文件太大', filePreviewLines: '{n} 行',
+    filePreviewClose: '关闭预览', diffCollapse: '收起', diffExpand: '展开 {n} 行',
+    diffCollapseAria: '收起差异', diffExpandAria: '展开差异',
     noTarget: '没有可续接的会话', runningCount: '{n} 个在跑', timeMinutes: '{n} 分钟前', timeHours: '{n} 小时前', timeDays: '{n} 天前',
     stepPrev: '上一题', stepNext: '下一题', stepProgress: '{index} / {total}', answerCustom: '输入你的答案',
     pendingElsewhere: '这个会话的确认在「{title}」卡片上', attachmentsLabel: '{n} 个附件',
@@ -673,12 +788,38 @@ window.__ModuleLoader__ = {
       if (name === 'react-dom') return globalThis.__reactDom
       if (name === '@deepseek-ai/dsh-client-ui-primitives') {
         // The shell's real renderer needs its browser stylesheet and shiki
-        // assets, so the keyless run only proves the card hands it the reply.
+        // assets, so the keyless run only proves the card hands the reply. These
+        // stubs keep the two contracts the card depends on: navigation scoped by
+        // a delegate, and inline-code tokens the owner turns into file openers.
+        const delegate = React.createContext({})
+        const MarkdownDelegateProvider = ({ children, ...rest }) =>
+          React.createElement(delegate.Provider, { value: rest }, children)
+        const MarkdownText = (props) => {
+          markdownCalls.push(props)
+          const owner = React.useContext(delegate)
+          const nodes = [React.createElement('span', { key: 'text' }, props.text)]
+          const tokens = [...new Set([...String(props.text).matchAll(/`([^`]+)`/g)].map(match => match[1]))]
+          for (const token of tokens) {
+            const mention = props.fileMentions?.resolve(token)
+              ?? (owner.openFile ? { label: token, title: token, open: () => owner.openFile(token) } : undefined)
+            if (!mention) continue
+            nodes.push(React.createElement('button', {
+              key: `mention-${token}`,
+              type: 'button',
+              className: 'stub-file',
+              'data-path': token,
+              onClick: () => mention.open(),
+            }, token))
+          }
+          return React.createElement('div', { 'data-markdown-stub': '' }, ...nodes)
+        }
         return {
-          MarkdownText: (props) => {
-            markdownCalls.push(props)
-            return React.createElement('div', { 'data-markdown-stub': '' }, props.text)
-          },
+          MarkdownText,
+          MarkdownDelegateProvider,
+          CodeBlock: (props) => React.createElement('pre', { 'data-code-block': '', 'data-lang': props.lang ?? '' }, props.code),
+          DiffBlock: (props) => React.createElement('pre', { 'data-diff-block': '' },
+            props.diffs.map(diff => `${diff.oldText ?? ''}\n${diff.newText}`).join('\n\n')),
+          languageForPath: () => 'ts',
         }
       }
       throw new Error(`unexpected require: ${name}`)
@@ -2250,6 +2391,100 @@ expect(scrolledIntoView.at(-1).element === freshCard,
   'the scroll should target the card the dispatch just created')
 expect(!freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
   'the dispatched card keeps its own answer open')
+
+// 10. The card counts the Session's background jobs and can stop them from the
+//     panel: one row each, one stop per row, and one action for all live rows.
+const jobAt = Date.now() - 60_000
+const jobCase = await reseed({
+  v: 4,
+  threads: [{
+    id: 'job-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '后台任务的卡',
+    mode: 'continue', createdAt: jobAt, updatedAt: jobAt, sessionId: 's1',
+    turns: [{
+      id: 'job-1:1', task: '后台任务的卡', status: 'done',
+      createdAt: jobAt, startedAt: jobAt, endedAt: jobAt,
+      report: '后台任务还在跑', requestId: 'rq-job',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+expect(!jobCase.host.querySelector('.db-jobs'), 'a Session with no jobs shows no badge')
+expect(jobWatched.has('s1'), 'the card should watch its Session roster while mounted')
+jobRows.push(
+  { id: 'job-a', kind: 'bash', label: 'pnpm run build', status: 'running', startedAt: Date.now() - 42_000, output: { total: 12 } },
+  { id: 'job-b', kind: 'bash', label: 'pnpm run test', status: 'completed', startedAt: Date.now() - 300_000, finishedAt: Date.now() - 200_000, detail: 'exit code: 0', output: { total: 40 } },
+)
+await act(async () => { publishJobs('s1') })
+await flush()
+const jobBadge = jobCase.host.querySelector('.db-jobs')
+expect(Boolean(jobBadge), 'a Session with jobs should show the badge')
+expect(jobBadge.textContent.includes('1'), 'the badge should count the running job')
+expect(jobBadge.querySelectorAll('.db-dot').length === 2, 'the badge should carry one dot per state it counts')
+expect((jobBadge.getAttribute('title') ?? '').includes('1 个在跑'), `the badge title should spell out both counts, saw ${jobBadge.getAttribute('title')}`)
+await click(jobBadge)
+const jobPop = [...document.querySelectorAll('.db-jobs-pop')].at(-1)
+expect(Boolean(jobPop), 'clicking the badge should open its popover')
+expect(jobPop.textContent.includes('pnpm run build'), 'the popover should list the running job')
+expect(jobPop.textContent.includes('pnpm run test'), 'the popover should list the finished job')
+expect(jobPop.querySelectorAll('.db-job').length === 2, 'the popover should list one row per job')
+expect(jobPop.textContent.includes('已完成'), 'a settled job should name its state')
+await click([...jobPop.querySelectorAll('.db-job-stop')][0])
+expect(jobKills.length === 1 && jobKills[0][0] === 's1' && jobKills[0][1] === 'job-a',
+  `one row stop should kill that job: ${JSON.stringify(jobKills)}`)
+expect(!jobCase.host.querySelector('.db-jobs') || !jobCase.host.querySelector('.db-jobs .db-dot.is-running'),
+  'the killed job should leave the running count')
+jobRows.push({ id: 'job-c', kind: 'bash', label: 'pnpm run lint', status: 'running', startedAt: Date.now() - 5_000, output: { total: 3 } })
+await act(async () => { publishJobs('s1') })
+await flush()
+if (!document.querySelector('.db-jobs-pop')) await click(jobCase.host.querySelector('.db-jobs'))
+const jobPop2 = [...document.querySelectorAll('.db-jobs-pop')].find(node => node.textContent.includes('pnpm run lint'))
+expect(Boolean(jobPop2), 'the newly live job should be listed')
+const stopAll = jobPop2.querySelector('.db-jobs-stop-all')
+expect(Boolean(stopAll), 'a live job should offer 全部停止')
+await click(stopAll)
+expect(jobKills.some(([, id]) => id === 'job-c'), `全部停止 should kill every live job: ${JSON.stringify(jobKills)}`)
+
+// 11. A path in a turn's answer opens the panel's own viewer: text through the
+//     shell's code renderer, the turn's recorded change on its own tab, and the
+//     dialog closes without touching the card.
+const viewAt = Date.now() - 30_000
+const viewing = await reseed({
+  v: 4,
+  threads: [{
+    id: 'view-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '文件预览的卡',
+    mode: 'continue', createdAt: viewAt, updatedAt: viewAt, sessionId: 's1',
+    turns: [{
+      id: 'view-1:1', task: '文件预览的卡', status: 'done',
+      createdAt: viewAt, startedAt: viewAt, endedAt: viewAt,
+      report: '改好了 `src/pay/callback.ts`', requestId: 'rq-view',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const fileButton = viewing.host.querySelector('.stub-file')
+expect(Boolean(fileButton), 'a path in an answer should be offered as a file opener')
+await click(fileButton)
+const viewer = () => document.querySelector('.db-view')
+expect(Boolean(viewer()), 'clicking the path should open the file viewer')
+await waitFor(() => Boolean(viewer()?.querySelector('[data-code-block]')), 'the file content to load')
+expect(viewer().querySelector('.db-modal-titles strong').textContent === 'callback.ts', 'the viewer should name the file it renders')
+expect(viewer().querySelector('[data-code-block]').textContent.includes('export function callback'),
+  'the viewer should render the file through the shell code renderer')
+expect(workspaceFilesCalls.some(([kind]) => kind === 'stat'), 'the viewer should stat the file for its absolute path')
+const moreButton = () => [...viewer().querySelectorAll('button')].find(node => node.textContent === '加载更多')
+expect(Boolean(moreButton()), 'a partial file should offer 加载更多')
+await click(moreButton())
+await waitFor(() => (viewer()?.querySelector('[data-code-block]')?.textContent ?? '').includes('export const done'),
+  'the next page to load into the same view')
+const diffTab = () => [...viewer().querySelectorAll('.db-view-tab')].find(node => node.textContent === '本轮改动')
+expect(Boolean(diffTab()), 'a text file should offer the turn changes')
+await click(diffTab())
+await waitFor(() => Boolean(viewer()?.querySelector('[data-diff-block]')), 'the recorded diff to render')
+expect(viewer().querySelector('[data-diff-block]').textContent.includes('return sign(order)'),
+  'the diff should show the change the turn recorded')
+await click(viewer().querySelector('.db-modal-close'))
+expect(!document.querySelector('.db-view'), 'closing the viewer should dismiss it')
+expect(Boolean(viewing.host.querySelector('.db-card')), 'closing the viewer must leave the card alone')
 
 console.log(JSON.stringify({
   ok: true,

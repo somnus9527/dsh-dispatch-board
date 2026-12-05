@@ -410,6 +410,37 @@ const ZH = {
     permissionFailed: '权限切换失败',
     previewMissing: '这张卡片创建时还没有缩略图',
     previewMissingHint: '重新派发一次即可预览截图',
+    jobsBadge: '后台任务',
+    jobsTitle: '后台任务：{running} 个在跑 · {done} 个已结束',
+    jobsPanelTitle: '后台任务（{n}）',
+    jobsEmpty: '没有后台任务',
+    jobsRunning: '运行中',
+    jobsStopping: '停止中',
+    jobsDone: '已完成',
+    jobsKilled: '已停止',
+    jobsFailed: '失败',
+    jobsStop: '停止',
+    jobsStopAll: '全部停止',
+    jobsStopAllHint: '停掉这个会话里所有正在跑的后台任务',
+    jobsStopFailed: '停止后台任务失败：{message}',
+    jobsExpandOutput: '查看输出',
+    jobsCollapseOutput: '收起输出',
+    jobsNoOutput: '（还没有输出）',
+    jobsElapsed: '已运行 {time}',
+    filePreviewLoading: '正在读取文件…',
+    filePreviewFailed: '打不开这个文件：{message}',
+    filePreviewMore: '加载更多',
+    filePreviewContent: '内容',
+    filePreviewDiff: '本轮改动',
+    filePreviewNoDiff: '这一轮没有记录到这个文件的改动',
+    filePreviewBinary: '这是二进制文件，不能在面板里预览',
+    filePreviewTooLarge: '文件太大，面板里只显示文字内容',
+    filePreviewLines: '{n} 行',
+    filePreviewClose: '关闭预览',
+    diffCollapse: '收起',
+    diffExpand: '展开 {n} 行',
+    diffCollapseAria: '收起差异',
+    diffExpandAria: '展开 {n} 行被折叠的差异',
 };
 const EN = {
     panel: 'Dispatch board',
@@ -646,6 +677,37 @@ const EN = {
     permissionFailed: 'Could not switch the permission preset',
     previewMissing: 'This card predates attachment previews',
     previewMissingHint: 'Dispatch once more to preview screenshots',
+    jobsBadge: 'Background jobs',
+    jobsTitle: 'Background jobs: {running} running · {done} finished',
+    jobsPanelTitle: 'Background jobs ({n})',
+    jobsEmpty: 'No background jobs',
+    jobsRunning: 'Running',
+    jobsStopping: 'Stopping',
+    jobsDone: 'Finished',
+    jobsKilled: 'Stopped',
+    jobsFailed: 'Failed',
+    jobsStop: 'Stop',
+    jobsStopAll: 'Stop all',
+    jobsStopAllHint: 'Stop every running background job in this session',
+    jobsStopFailed: 'Could not stop the background job: {message}',
+    jobsExpandOutput: 'Output',
+    jobsCollapseOutput: 'Hide output',
+    jobsNoOutput: '(no output yet)',
+    jobsElapsed: 'Running for {time}',
+    filePreviewLoading: 'Reading the file…',
+    filePreviewFailed: 'Could not open this file: {message}',
+    filePreviewMore: 'Load more',
+    filePreviewContent: 'Content',
+    filePreviewDiff: 'This turn',
+    filePreviewNoDiff: 'This turn recorded no change to this file',
+    filePreviewBinary: 'Binary file: it cannot be previewed here',
+    filePreviewTooLarge: 'The file is too large; only its text is shown',
+    filePreviewLines: '{n} lines',
+    filePreviewClose: 'Close preview',
+    diffCollapse: 'Collapse',
+    diffExpand: 'Expand {n} lines',
+    diffCollapseAria: 'Collapse the diff',
+    diffExpandAria: 'Expand {n} collapsed diff lines',
 };
 const DICTS = {
     en: EN, zh: ZH, ja: EN, es: EN, fr: EN, de: EN, ru: EN, pt: EN,
@@ -2198,6 +2260,130 @@ class Board {
         catch {
             return false;
         }
+    }
+    jobsOnce = null;
+    /** Recorded diffs per Session, agent turn, and path; the session log is read once. */
+    diffCache = new Map();
+    /**
+     * The background-job service, when this deployment composes the job domain.
+     *
+     * Read through the reflective lookup: a profile without `ui-jobs` has no such
+     * service, and a card then simply shows no job badge.
+     * @returns the jobs service, or undefined when it is not composed.
+     */
+    jobsService() {
+        if (this.jobsOnce === null) {
+            let service = undefined;
+            try {
+                service = this.ctx.get?.('jobs') ?? undefined;
+            }
+            catch {
+                service = undefined;
+            }
+            this.jobsOnce = { service };
+        }
+        return this.jobsOnce.service;
+    }
+    /**
+     * Stop one background job on the user's behalf.
+     *
+     * A refusal belongs to the panel, not to the card: the job row already shows
+     * its own state, and the notice says why the stop did not take.
+     * @param sessionId - Session that owns the job.
+     * @param jobId - registry id of the job to stop.
+     */
+    async stopJob(sessionId, jobId) {
+        const jobs = this.jobsService();
+        if (!jobs || typeof jobs.kill !== 'function')
+            return;
+        try {
+            const result = await jobs.kill(sessionId, jobId);
+            if (result?.ok === false)
+                throw new Error(result.error?.message ?? result.error?.code ?? 'kill failed');
+        }
+        catch (error) {
+            this.notify(this.ctx.locale.bind(NS)('jobsStopFailed', { message: errorMessage(error) }));
+        }
+    }
+    /**
+     * Stop every live job of one Session, oldest row first.
+     * @param sessionId - Session whose jobs are stopped.
+     * @param rows - the Session's job rows as the panel is showing them.
+     */
+    async stopJobs(sessionId, rows) {
+        for (const row of rows) {
+            if (!jobLive(row))
+                continue;
+            await this.stopJob(sessionId, String(row.id));
+        }
+    }
+    /**
+     * Stat one workspace file through the Session that owns it.
+     * @param sessionId - Session whose workspace resolves a relative path.
+     * @param path - absolute or workspace-relative file path.
+     * @param signal - cancels the call.
+     * @returns the file's absolute path and freshness data.
+     */
+    async workspaceFileStat(sessionId, path, signal) {
+        // The control scope is where the remote namespaces were resolved for the
+        // pickers; the panel scope is the fallback when that scope does not carry
+        // this one.
+        const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx);
+        if (!files || typeof files.stat !== 'function')
+            throw new Error('workspace-files-unavailable');
+        return await this.call(() => files.stat(sessionId, path, signal));
+    }
+    /**
+     * Read one page of a workspace text file.
+     * @param sessionId - Session whose workspace resolves a relative path.
+     * @param path - absolute or workspace-relative file path.
+     * @param offset - first line of the page, 1-based.
+     * @param signal - cancels the call.
+     * @returns the page, with its line count and whether it reaches the end.
+     */
+    async workspaceFilePage(sessionId, path, offset, signal) {
+        const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx);
+        if (!files || typeof files.read !== 'function')
+            throw new Error('workspace-files-unavailable');
+        return await this.call(() => files.read(sessionId, path, { offset }, signal));
+    }
+    /**
+     * The diffs a turn recorded for one path.
+     *
+     * The file tools attach their applied hunks to the `tool/result` metadata, so
+     * the viewer can show what this turn actually changed instead of guessing a
+     * baseline. The read is cached per Session, agent turn, and path: the same
+     * file reopened does not walk the log again.
+     * @param sessionId - Session whose log is read.
+     * @param agentTurn - Host turn number, when the card knows it; undefined reads every turn.
+     * @param path - the file the diffs must name.
+     * @returns diff hunks in `{ path, oldText, newText }` form, oldest first.
+     */
+    async fileDiffs(sessionId, agentTurn, path) {
+        const key = `${sessionId}:${agentTurn ?? '-'}:${path}`;
+        const cached = this.diffCache.get(key);
+        if (cached !== undefined)
+            return cached;
+        const { events } = await this.readSessionEvents(sessionId);
+        const hunks = [];
+        for (const event of events) {
+            if (event?.type !== 'tool/result')
+                continue;
+            if (agentTurn !== undefined && event.data?.turn !== agentTurn)
+                continue;
+            const diffs = Array.isArray(event.data?.meta?.diffs) ? event.data.meta.diffs : [];
+            for (const diff of diffs) {
+                if (typeof diff?.newText !== 'string' || !samePath(String(diff?.path ?? ''), path))
+                    continue;
+                hunks.push({
+                    path: String(diff.path),
+                    oldText: typeof diff.oldText === 'string' ? diff.oldText : null,
+                    newText: diff.newText,
+                });
+            }
+        }
+        this.diffCache.set(key, hunks);
+        return hunks;
     }
     /** Pending interaction of one Session, when the Session UI reports one. */
     pendingOf(sessionId) {
@@ -4063,6 +4249,108 @@ const CSS = `
   font-weight: 600;
 }
 .db-badge.is-workspace:hover { background: var(--dsw-alias-button-ghost-active-hover, var(--dsw-alias-state-business-tertiary)); }
+/* File viewer: the folder dialog's chrome, sized for code, diffs, and media. */
+.db-modal-icon.is-file { background: var(--dsw-alias-state-business-tertiary); color: var(--dsw-alias-state-business-primary); }
+.db-view { width: min(1000px, 100%); height: min(78vh, 780px); }
+.db-view-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+}
+.db-view-tab {
+  padding: 2px 9px;
+  border: 0;
+  border-radius: calc(var(--dsw-radius-sm) - 1px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-view-tab:hover { color: var(--dsw-alias-label-primary); }
+.db-view-tab.is-active { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); box-shadow: var(--dsw-elevation-soft); }
+.db-view-body { flex: 1; min-height: 0; overflow: auto; background: var(--dsw-alias-bg-base); }
+.db-view-note { padding: 18px 16px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.db-view-media { display: block; margin: 0 auto; }
+.db-view-body img.db-view-media { max-width: 100%; max-height: 100%; padding: 16px; box-sizing: border-box; }
+.db-view-body video.db-view-media { width: 100%; max-height: 100%; padding: 16px; box-sizing: border-box; }
+.db-view-code { margin: 0 !important; border: 0 !important; border-radius: 0 !important; min-height: 100%; }
+.db-view-diff { padding: 10px; }
+
+/* Background-job badge: the header tally's dot grammar, sized for the card
+   head beside the context meter. */
+.db-jobs-wrap { display: inline-flex; flex: none; }
+.db-jobs {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 1px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.db-jobs:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-jobs.is-open { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-primary); }
+.db-jobs-count { display: inline-flex; align-items: center; gap: 4px; line-height: 1; }
+.db-jobs-pop { width: min(420px, calc(100vw - 24px)); }
+.db-jobs-pop-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px 4px; }
+.db-jobs-pop-title { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.db-jobs-stop-all {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid var(--dsw-alias-state-error-secondary, var(--dsw-alias-border-l2));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-state-error-primary);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.db-jobs-stop-all:hover { background: var(--dsw-alias-state-error-tertiary); }
+.db-jobs-list { margin: 0; padding: 0; list-style: none; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.db-job { padding: 6px 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.db-job:first-child { border-top: 0; }
+.db-job-head { display: flex; align-items: center; gap: 6px; }
+.db-job-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--dsw-alias-label-primary); }
+.db-job-status { flex: none; font-size: 10.5px; color: var(--dsw-alias-label-tertiary); }
+.db-job-stop {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--dsw-alias-state-error-secondary, var(--dsw-alias-border-l2));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-state-error-primary);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.db-job-stop:hover { background: var(--dsw-alias-state-error-tertiary); }
+.db-job-meta { display: flex; align-items: center; gap: 8px; margin-top: 2px; font-size: 10.5px; color: var(--dsw-alias-label-tertiary); }
+.db-job-progress { font-variant-numeric: tabular-nums; }
+.db-job-toggle { padding: 0; border: 0; background: none; color: var(--dsw-alias-state-business-primary); font: inherit; font-size: 10.5px; cursor: pointer; }
+.db-job-toggle:hover { color: var(--dsw-alias-label-primary); }
+.db-job-out {
+  margin: 6px 0 0;
+  max-height: 160px;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .db-stop-btn {
   display: inline-flex;
   align-items: center;
@@ -5590,6 +5878,10 @@ const primitives = (() => {
     }
 })();
 const MarkdownText = primitives?.MarkdownText ?? null;
+const MarkdownDelegateProvider = primitives?.MarkdownDelegateProvider ?? null;
+const CodeBlock = primitives?.CodeBlock ?? null;
+const DiffBlock = primitives?.DiffBlock ?? null;
+const languageForPath = primitives?.languageForPath ?? null;
 /**
  * Project selected text as one Markdown blockquote, per line.
  *
@@ -5661,18 +5953,74 @@ function markdownLabels(t) {
     };
 }
 /**
+ * Whether two recorded paths name the same file, tolerating absolute and
+ * workspace-relative spellings of one path.
+ * @param left - first path, either spelling.
+ * @param right - second path, either spelling.
+ * @returns whether both end at the same path segments.
+ */
+function samePath(left, right) {
+    const clean = (value) => value.replace(/\\/gu, '/').replace(/^\.\//u, '');
+    const a = clean(left);
+    const b = clean(right);
+    if (a.length === 0 || b.length === 0)
+        return false;
+    if (a === b)
+        return true;
+    return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+}
+/**
+ * A Markdown-file token: a separator plus a file extension, never a URL, a
+ * command, or a bare word. Inline code that matches is offered as a file opener.
+ */
+const FILE_TOKEN = /^(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![~{}$*<>|])(?!-)[^\s`\\]*(?:[\\/][^\\s`\\/]+)+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?$/u;
+/**
+ * Split one authored inline-code token into a path and an optional line.
+ * @param token - inline code exactly as written.
+ * @returns the opener coordinates, or undefined when the token names no file.
+ */
+function fileTokenOf(token) {
+    const value = token.trim();
+    if (value.length === 0 || !FILE_TOKEN.test(value))
+        return undefined;
+    const match = /^(.*?):(\d+)(?::\d+)?$/u.exec(value);
+    if (match === null)
+        return { path: value };
+    return { path: match[1], ...(Number(match[2]) > 0 ? { line: Number(match[2]) } : {}) };
+}
+/**
  * Render the turn's final assistant text.
  *
  * The native chat renders this text as GFM Markdown; the card reuses the
  * shell's renderer when it is available so headings, lists, tables, code and
  * absolute-path images look the same here. A shell without the platform module
  * falls back to plain text with fenced code blocks.
+ *
+ * File paths open in this card's own viewer instead of the native sidebar: the
+ * delegate is what turns Markdown links and inline-code paths into buttons.
  */
-function ReportBody({ text, t }) {
+function ReportBody({ text, t, onOpenFile }) {
     const labels = useMemo(() => markdownLabels(t), [t]);
+    const openFile = useCallback((path, options) => {
+        onOpenFile?.(path, options?.line);
+    }, [onOpenFile]);
+    const fileMentions = useMemo(() => (onOpenFile === undefined ? undefined : {
+        resolve: (token) => {
+            const file = fileTokenOf(token);
+            if (file === undefined)
+                return undefined;
+            return {
+                open: () => onOpenFile(file.path, file.line),
+                label: token,
+                title: token,
+            };
+        },
+    }), [onOpenFile]);
     if (MarkdownText !== null) {
-        return (React.createElement("div", { className: "db-report-body db-report-md", "data-db-quote-source": true },
-            React.createElement(MarkdownText, { text: text, labels: labels, pathImages: PATH_IMAGES })));
+        const body = React.createElement(MarkdownText, { text: text, labels: labels, pathImages: PATH_IMAGES, fileMentions: fileMentions });
+        return (React.createElement("div", { className: "db-report-body db-report-md", "data-db-quote-source": true }, MarkdownDelegateProvider !== null && onOpenFile !== undefined
+            ? React.createElement(MarkdownDelegateProvider, { openFile: openFile }, body)
+            : body));
     }
     const parts = String(text).split('```');
     return (React.createElement("div", { className: "db-report-body", "data-db-quote-source": true }, parts.map((part, index) => index % 2 === 1
@@ -6976,8 +7324,382 @@ function ForkConfirm(props) {
                 React.createElement("button", { type: "button", className: "db-confirm-btn is-danger", onClick: onFork }, t('forkConfirmFork')),
                 React.createElement("button", { type: "button", className: "db-confirm-btn is-go", onClick: onNew }, t('forkConfirmNew')))) : (React.createElement("button", { type: "button", className: "db-confirm-btn is-primary", onClick: onFork }, t('forkConfirmFork'))))), document.body);
 }
+/** Stable empty job snapshot: a profile without the job domain still renders its cards. */
+const EMPTY_JOBS_SNAPSHOT = { rows: {}, observed: {} };
+const EMPTY_JOBS_SOURCE = {
+    getSnapshot: () => EMPTY_JOBS_SNAPSHOT,
+    subscribe: () => () => { },
+};
+/** Whether a job is still doing work; `stopping` counts, its process has not exited yet. */
+function jobLive(row) {
+    return row?.status === 'running' || row?.status === 'stopping';
+}
+/**
+ * Caption of one job status.
+ * @param row - job row from the jobs roster.
+ * @param t - locale lookup.
+ * @returns the localized status.
+ */
+function jobStatusLabel(row, t) {
+    if (row?.status === 'running')
+        return t('jobsRunning');
+    if (row?.status === 'stopping')
+        return t('jobsStopping');
+    if (row?.status === 'completed')
+        return t('jobsDone');
+    if (row?.status === 'killed')
+        return t('jobsKilled');
+    return t('jobsFailed');
+}
+/** Dot tone of one job status, matching the dot the status caption carries. */
+function jobStatusClass(row) {
+    if (jobLive(row))
+        return 'is-running';
+    if (row?.status === 'completed')
+        return 'is-ok';
+    return 'is-error';
+}
+/**
+ * Background jobs of one card's Session, beside the context meter.
+ *
+ * The badge counts the two things a person waiting on this card cares about:
+ * jobs still running and jobs that already ended. Opening it lists every job of
+ * the Session with its own stop, plus one action that stops all the live ones —
+ * the same roster the Session header shows, reachable without leaving the board.
+ * @param props.sessionId - Session whose jobs are shown.
+ * @param props.board - panel owner carrying the jobs service and its actions.
+ * @param props.t - locale lookup.
+ */
+function JobBadge(props) {
+    const { sessionId, board, t } = props;
+    const jobs = board.jobsService();
+    const source = jobs?.state ?? EMPTY_JOBS_SOURCE;
+    const subscribe = useCallback((listener) => source.subscribe(listener), [source]);
+    const getSnapshot = useCallback(() => source.getSnapshot(), [source]);
+    const snapshot = useSyncExternalStore(subscribe, getSnapshot);
+    const rows = Array.isArray(snapshot.rows[sessionId]) ? snapshot.rows[sessionId] : [];
+    const [open, setOpen] = useState(false);
+    const root = useRef(null);
+    const popup = useRef(null);
+    const [position, setPosition] = useState(undefined);
+    // The roster arrives from the Host, so a card must ask for its Session while
+    // it is on screen and release the watch when it leaves; the service
+    // reference-counts these.
+    useEffect(() => {
+        if (!jobs || typeof jobs.watchRows !== 'function')
+            return undefined;
+        try {
+            return jobs.watchRows(sessionId);
+        }
+        catch {
+            return undefined;
+        }
+    }, [jobs, sessionId]);
+    useEffect(() => {
+        if (!open)
+            return undefined;
+        const onDown = (event) => {
+            const target = event.target;
+            if (!(target instanceof Node))
+                return;
+            if (root.current?.contains(target) === true)
+                return;
+            if (popup.current?.contains(target) === true)
+                return;
+            setOpen(false);
+        };
+        document.addEventListener('mousedown', onDown);
+        return () => { document.removeEventListener('mousedown', onDown); };
+    }, [open]);
+    useEffect(() => {
+        if (open)
+            return;
+        setPosition(undefined);
+    }, [open]);
+    useEffect(() => {
+        if (!open)
+            return undefined;
+        const measure = () => {
+            const anchor = root.current?.getBoundingClientRect() ?? null;
+            if (anchor === null)
+                return;
+            const box = popup.current?.getBoundingClientRect() ?? null;
+            const next = placePopup(anchor, box === null ? null : { width: box.width });
+            if (next === undefined)
+                return;
+            setPosition(current => current?.left === next.left && current.top === next.top
+                && current.bottom === next.bottom && current.maxHeight === next.maxHeight
+                ? current
+                : next);
+        };
+        let initial = window.requestAnimationFrame(() => {
+            initial = null;
+            measure();
+        });
+        window.addEventListener('scroll', measure, true);
+        window.addEventListener('resize', measure);
+        return () => {
+            if (initial !== null)
+                window.cancelAnimationFrame(initial);
+            window.removeEventListener('scroll', measure, true);
+            window.removeEventListener('resize', measure);
+        };
+    }, [open]);
+    if (rows.length === 0)
+        return null;
+    const running = rows.filter(jobLive).length;
+    const finished = rows.length - running;
+    return (React.createElement("span", { className: "db-jobs-wrap", ref: root },
+        React.createElement("button", { type: "button", className: `db-jobs${open ? ' is-open' : ''}`, "aria-haspopup": "dialog", "aria-expanded": open, title: t('jobsTitle', { running, done: finished }), onClick: () => setOpen(value => !value), onKeyDown: (event) => { if (event.key === 'Escape')
+                setOpen(false); } },
+            running > 0 ? (React.createElement("span", { className: "db-jobs-count" },
+                React.createElement("span", { className: "db-dot is-running", "aria-hidden": true }),
+                running)) : null,
+            finished > 0 ? (React.createElement("span", { className: "db-jobs-count" },
+                React.createElement("span", { className: "db-dot is-ok", "aria-hidden": true }),
+                finished)) : null),
+        open && runtimeCreatePortal !== null ? runtimeCreatePortal(React.createElement("div", { className: "db-popup is-wide db-jobs-pop", ref: popup, role: "dialog", "aria-label": t('jobsBadge'), style: position === undefined
+                ? { left: 0, top: 0, visibility: 'hidden' }
+                : {
+                    left: position.left,
+                    ...(position.top === undefined ? {} : { top: position.top }),
+                    ...(position.bottom === undefined ? {} : { bottom: position.bottom }),
+                    maxHeight: position.maxHeight,
+                }, onKeyDown: (event) => {
+                if (event.key !== 'Escape')
+                    return;
+                event.preventDefault();
+                setOpen(false);
+                root.current?.querySelector('.db-jobs')?.focus();
+            } },
+            React.createElement("div", { className: "db-jobs-pop-head" },
+                React.createElement("span", { className: "db-jobs-pop-title" }, t('jobsPanelTitle', { n: rows.length })),
+                React.createElement("span", { className: "db-spacer" }),
+                running > 0 ? (React.createElement("button", { type: "button", className: "db-jobs-stop-all", title: t('jobsStopAllHint'), onClick: () => { void board.stopJobs(sessionId, rows); } }, t('jobsStopAll'))) : null),
+            React.createElement("ul", { className: "db-jobs-list" }, rows.map(row => (React.createElement(JobRow, { key: String(row.id), row: row, observed: snapshot.observed[String(row.id)], jobs: jobs, sessionId: sessionId, board: board, t: t }))))), document.body) : null));
+}
+/**
+ * One background job inside the badge's list.
+ * @param props.row - job row from the roster.
+ * @param props.observed - accumulated output of this job, when it is being watched.
+ * @param props.jobs - jobs service; absent means no output stream.
+ * @param props.sessionId - Session that owns the job.
+ * @param props.board - panel owner carrying the kill action.
+ * @param props.t - locale lookup.
+ */
+function JobRow(props) {
+    const { row, observed, jobs, sessionId, board, t } = props;
+    const [expanded, setExpanded] = useState(false);
+    const live = jobLive(row);
+    useSecondTick(live);
+    // Output is only observed while the row is open: the service accumulates a
+    // bounded tail per job and reference-counts the stream.
+    useEffect(() => {
+        if (!expanded || !jobs || typeof jobs.observe !== 'function')
+            return undefined;
+        try {
+            return jobs.observe(sessionId, row.id);
+        }
+        catch {
+            return undefined;
+        }
+    }, [expanded, jobs, sessionId, row.id]);
+    const output = typeof observed?.text === 'string' ? observed.text : '';
+    return (React.createElement("li", { className: "db-job", "data-status": row.status },
+        React.createElement("div", { className: "db-job-head" },
+            React.createElement("span", { className: `db-dot ${jobStatusClass(row)}`, "aria-hidden": true }),
+            React.createElement("span", { className: "db-job-label", title: row.label }, row.label),
+            React.createElement("span", { className: "db-spacer" }),
+            React.createElement("span", { className: "db-job-status" }, jobStatusLabel(row, t)),
+            live ? (React.createElement("button", { type: "button", className: "db-job-stop", title: t('jobsStop'), onClick: () => { void board.stopJob(sessionId, String(row.id)); } }, t('jobsStop'))) : null),
+        React.createElement("div", { className: "db-job-meta" },
+            React.createElement("span", null, live ? t('jobsElapsed', { time: elapsedText(row.startedAt) }) : (typeof row.detail === 'string' ? row.detail : '')),
+            typeof row.progress === 'string' && row.progress.length > 0
+                ? React.createElement("span", { className: "db-job-progress" }, row.progress)
+                : null,
+            React.createElement("span", { className: "db-spacer" }),
+            React.createElement("button", { type: "button", className: "db-job-toggle", "aria-expanded": expanded, onClick: () => setExpanded(value => !value) }, expanded ? t('jobsCollapseOutput') : t('jobsExpandOutput'))),
+        expanded ? (React.createElement("pre", { className: "db-job-out" },
+            observed?.gapBefore === true ? `${t('jobsNoOutput')}\n` : '',
+            output.length > 0 ? output : t('jobsNoOutput'))) : null));
+}
+/** Extensions the viewer shows as media instead of text. */
+const IMAGE_FILE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'ico', 'svg']);
+const VIDEO_FILE_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv', 'ogg']);
+/** Pages one open may load before the footer stops offering more. */
+const FILE_MAX_PAGES = 10;
+/** Lowercase extension of one path, without its dot. */
+function fileExtensionOf(path) {
+    const name = path.split(/[\\/]/u).pop() ?? path;
+    const dot = name.lastIndexOf('.');
+    return dot < 0 ? '' : name.slice(dot + 1).toLowerCase();
+}
+/** How the viewer shows one path: inline media, or syntax-highlighted text. */
+function filePreviewKind(path) {
+    const extension = fileExtensionOf(path);
+    if (IMAGE_FILE_EXTENSIONS.has(extension))
+        return 'image';
+    if (VIDEO_FILE_EXTENSIONS.has(extension))
+        return 'video';
+    return 'text';
+}
+/** Basename of one path, for the dialog title. */
+function fileBaseName(path) {
+    const parts = path.split(/[\\/]/u);
+    return parts[parts.length - 1] || path;
+}
+/** Localized chrome the shell's diff renderer needs. */
+function diffLabels(t) {
+    return {
+        copy: t('mdCopy'),
+        copied: t('mdCopied'),
+        codeLabel: t('mdCode'),
+        wrapLabel: t('mdWrap'),
+        unwrapLabel: t('mdUnwrap'),
+        collapse: t('diffCollapse'),
+        collapseAria: t('diffCollapseAria'),
+        expand: (hidden) => t('diffExpand', { n: hidden }),
+        expandAria: (hidden) => t('diffExpandAria', { n: hidden }),
+    };
+}
+/**
+ * The card's own file viewer.
+ *
+ * Paths in a turn's answer open here instead of the native right sidebar, so the
+ * card stays the place the work is read: text renders through the shell's own
+ * shiki code renderer (Monaco is not part of the shell, and a client plugin can
+ * only require what the module table exposes), media renders inline, and the
+ * turn's recorded file-tool hunks render through the shell's diff renderer.
+ * @param props.sessionId - Session whose workspace resolves relative paths.
+ * @param props.path - the file to show.
+ * @param props.line - line the source Markdown linked to, when it named one.
+ * @param props.agentTurn - Host turn whose recorded diffs are offered, when known.
+ * @param props.board - panel owner carrying the file reads and diff lookup.
+ * @param props.t - locale lookup.
+ * @param props.onClose - dismisses the dialog.
+ */
+function FilePreview(props) {
+    const { sessionId, path, line, agentTurn, board, t, onClose } = props;
+    const kind = filePreviewKind(path);
+    const [meta, setMeta] = useState({ loading: true });
+    const [page, setPage] = useState({
+        lines: [], eof: false, next: 1, pages: 0, loading: kind === 'text',
+    });
+    const [tab, setTab] = useState('content');
+    const [diffs, setDiffs] = useState(null);
+    useEffect(() => {
+        const abort = new AbortController();
+        setMeta({ loading: true });
+        void board.workspaceFileStat(sessionId, path, abort.signal).then((value) => {
+            if (abort.signal.aborted)
+                return;
+            setMeta({
+                loading: false,
+                ...(typeof value?.absolutePath === 'string' ? { absolutePath: value.absolutePath } : {}),
+                ...(typeof value?.bytes === 'number' ? { bytes: value.bytes } : {}),
+            });
+        }).catch((error) => {
+            if (abort.signal.aborted)
+                return;
+            setMeta({ loading: false, error: errorMessage(error) });
+        });
+        return () => abort.abort();
+    }, [board, sessionId, path]);
+    useEffect(() => {
+        if (kind !== 'text')
+            return undefined;
+        const abort = new AbortController();
+        setPage({ lines: [], eof: false, next: 1, pages: 0, loading: true });
+        void board.workspaceFilePage(sessionId, path, 1, abort.signal).then((value) => {
+            if (abort.signal.aborted)
+                return;
+            const text = typeof value?.text === 'string' ? value.text : '';
+            const lines = text.length > 0 ? text.split('\n') : [];
+            return setPage({
+                lines,
+                eof: value?.eof !== false,
+                next: 1 + lines.length,
+                pages: 1,
+                loading: false,
+            });
+        }).catch((error) => {
+            if (abort.signal.aborted)
+                return;
+            setPage({ lines: [], eof: true, next: 1, pages: 0, loading: false, error: errorMessage(error) });
+        });
+        return () => abort.abort();
+    }, [board, sessionId, path, kind]);
+    // The diff is read only when it is asked for: most previews never switch tabs.
+    useEffect(() => {
+        if (tab !== 'diff' || diffs !== null)
+            return undefined;
+        let cancelled = false;
+        void board.fileDiffs(sessionId, agentTurn, path)
+            .then((hunks) => { if (!cancelled)
+            setDiffs(hunks); })
+            .catch(() => { if (!cancelled)
+            setDiffs([]); });
+        return () => { cancelled = true; };
+    }, [tab, diffs, board, sessionId, agentTurn, path]);
+    useEffect(() => {
+        const onKey = (event) => { if (event.key === 'Escape')
+            onClose(); };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+    }, [onClose]);
+    const loadMore = () => {
+        if (page.loading || page.eof)
+            return;
+        const offset = page.next;
+        setPage(current => ({ ...current, loading: true }));
+        void board.workspaceFilePage(sessionId, path, offset).then((value) => {
+            const text = typeof value?.text === 'string' ? value.text : '';
+            const lines = text.length > 0 ? text.split('\n') : [];
+            setPage(current => ({
+                lines: [...current.lines, ...lines],
+                eof: value?.eof !== false,
+                next: offset + lines.length,
+                pages: current.pages + 1,
+                loading: false,
+            }));
+        }).catch((error) => {
+            setPage(current => ({ ...current, loading: false, error: errorMessage(error) }));
+        });
+    };
+    const mediaUrl = meta.absolutePath === undefined ? undefined : localImageUrl(meta.absolutePath);
+    const code = page.lines.join('\n');
+    return (React.createElement("div", { className: "db-modal-mask", onMouseDown: onClose },
+        React.createElement("div", { className: "db-modal db-view", role: "dialog", "aria-modal": "true", "aria-label": fileBaseName(path), onMouseDown: event => event.stopPropagation() },
+            React.createElement("header", { className: "db-modal-head" },
+                React.createElement("span", { className: "db-modal-icon is-file", "aria-hidden": true },
+                    React.createElement("svg", { width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.7", strokeLinecap: "round", strokeLinejoin: "round" },
+                        React.createElement("path", { d: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" }),
+                        React.createElement("path", { d: "M14 3v5h5" }))),
+                React.createElement("span", { className: "db-modal-titles" },
+                    React.createElement("strong", { title: path }, fileBaseName(path)),
+                    React.createElement("span", { title: path }, path)),
+                React.createElement("span", { className: "db-spacer" }),
+                kind === 'text' ? (React.createElement("div", { className: "db-view-tabs", role: "tablist" },
+                    React.createElement("button", { type: "button", role: "tab", "aria-selected": tab === 'content', className: `db-view-tab${tab === 'content' ? ' is-active' : ''}`, onClick: () => setTab('content') }, t('filePreviewContent')),
+                    React.createElement("button", { type: "button", role: "tab", "aria-selected": tab === 'diff', className: `db-view-tab${tab === 'diff' ? ' is-active' : ''}`, onClick: () => setTab('diff') }, t('filePreviewDiff')))) : null,
+                React.createElement("button", { type: "button", className: "db-modal-close", "aria-label": t('filePreviewClose'), onClick: onClose }, "\u00D7")),
+            React.createElement("div", { className: "db-view-body" }, meta.error !== undefined ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewFailed', { message: meta.error }))) : kind === 'image' ? (mediaUrl === undefined
+                ? React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))
+                : React.createElement("img", { className: "db-view-media", src: mediaUrl, alt: path })) : kind === 'video' ? (mediaUrl === undefined
+                ? React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))
+                : React.createElement("video", { className: "db-view-media", src: mediaUrl, controls: true, preload: "metadata" })) : tab === 'diff' ? (diffs === null ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))) : diffs.length === 0 ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewNoDiff'))) : DiffBlock !== null ? (React.createElement("div", { className: "db-view-diff" },
+                React.createElement(DiffBlock, { diffs: diffs, labels: diffLabels(t) }))) : (React.createElement("pre", { className: "db-code db-view-code" }, diffs.map(diff => `--- ${diff.path}\n${diff.oldText ?? ''}\n+++\n${diff.newText}`).join('\n\n')))) : page.loading ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewLoading'))) : page.error !== undefined ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewFailed', { message: page.error }))) : page.lines.length === 0 ? (React.createElement("div", { className: "db-view-note" }, t('filePreviewBinary'))) : CodeBlock !== null ? (React.createElement(CodeBlock, { code: code, lang: languageForPath?.(path), lineNumbers: true, copyLabel: t('mdCopy'), copiedLabel: t('mdCopied'), showHeader: false })) : (React.createElement("pre", { className: "db-code db-view-code" }, code))),
+            React.createElement("footer", { className: "db-modal-foot" },
+                React.createElement("span", null, t('filePreviewLines', { n: page.lines.length })),
+                line === undefined ? null : React.createElement("span", null,
+                    ":",
+                    line),
+                React.createElement("span", { className: "db-spacer" }),
+                kind === 'text' && tab === 'content' && !page.eof && page.pages < FILE_MAX_PAGES ? (React.createElement("button", { type: "button", className: "db-btn", disabled: page.loading, onClick: loadMore }, t('filePreviewMore'))) : null,
+                React.createElement("button", { type: "button", className: "db-btn", onClick: onClose }, t('close'))))));
+}
 function ThreadCard(props) {
-    const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, onSelectWorkspace, onReuse, onQuote } = props;
+    const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props;
     const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined;
     const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault);
     const replyPermissionCurrent = permissionOf(sessions, thread.sessionId);
@@ -7166,6 +7888,7 @@ function ThreadCard(props) {
                         board.openSessionFromBoard(thread.sessionId); } }, title)) : (React.createElement("span", { className: "db-card-title", title: title }, title)),
                 ask === undefined ? null : React.createElement("span", { className: "db-card-ask", title: ask }, ask)),
             React.createElement("span", { className: "db-spacer" }),
+            thread.sessionId ? React.createElement(JobBadge, { sessionId: thread.sessionId, board: board, t: t }) : null,
             context ? React.createElement(ContextMeter, { session: session, t: t }) : null,
             React.createElement("span", { className: "db-status" },
                 React.createElement("span", { className: `db-dot ${statusClass(status)}` }),
@@ -7177,7 +7900,7 @@ function ThreadCard(props) {
                     React.createElement("path", { d: "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" }),
                     React.createElement("path", { d: "M10 13h4" })),
                 t('fileAway'))) : null),
-        React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: turns.indexOf(candidate) + 1, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t, fold: foldAnswers, quoteSink: answerQuote })))),
+        React.createElement("div", { className: "db-turns" }, visible.map(candidate => (React.createElement(TurnBlock, { key: candidate.id, thread: thread, turn: candidate, index: turns.indexOf(candidate) + 1, latest: candidate.id === turn?.id, pending: candidate.id === waiting?.id ? pending : undefined, elsewhere: candidate.id === waiting?.id ? elsewhere : false, elsewhereOwner: candidate.id === waiting?.id ? elsewhereOwner : undefined, board: board, t: t, fold: foldAnswers, onPreviewFile: path => onPreviewFile(thread, candidate, path), quoteSink: answerQuote })))),
         queued.length > 0 ? (React.createElement("div", { className: "db-queue" },
             React.createElement("div", { className: "db-queue-head" },
                 React.createElement("span", { className: "db-queue-title" }, t('queueTitle', { n: queued.length })),
@@ -7238,19 +7961,18 @@ function ThreadCard(props) {
                 React.createElement("button", { className: "db-btn", onClick: () => { setReplying(false); setReplyText(''); setReplyQuotes([]); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear(); } }, t('close'))))) : null));
 }
 /**
- * Elapsed clock of the turn that is running.
+ * Re-render the calling component once per whole second while `active`.
  *
- * One-second timer aligned to the wall clock's second boundary: the panel's own
- * ticker is far coarser, so the number used to sit still and then jump several
- * seconds at once. Only this line re-renders on a tick.
- * @param props.turn - running turn whose clock is shown.
- * @param props.t - locale lookup.
+ * The timer is aligned to the wall clock's second boundary, so a clock reading
+ * changes exactly once per second instead of stalling and then jumping several
+ * seconds; only the component that uses the hook re-renders on a tick.
+ * @param active - whether the caller shows a live clock right now.
  */
-function RunningProgress(props) {
-    const { turn, t } = props;
-    const anchor = turnAnchor(turn);
+function useSecondTick(active) {
     const [, setTick] = useState(0);
     useEffect(() => {
+        if (!active)
+            return undefined;
         let timer = 0;
         const schedule = () => {
             timer = window.setTimeout(() => {
@@ -7260,7 +7982,17 @@ function RunningProgress(props) {
         };
         schedule();
         return () => window.clearTimeout(timer);
-    }, [anchor]);
+    }, [active]);
+}
+/**
+ * Elapsed clock of the turn that is running.
+ * @param props.turn - running turn whose clock is shown.
+ * @param props.t - locale lookup.
+ */
+function RunningProgress(props) {
+    const { turn, t } = props;
+    const anchor = turnAnchor(turn);
+    useSecondTick(true);
     return (React.createElement("div", { className: "db-progress" },
         React.createElement("span", { className: "db-spinner" }),
         React.createElement("span", null,
@@ -7274,7 +8006,7 @@ function RunningProgress(props) {
  * is expanded, newest first.
  */
 function TurnBlock(props) {
-    const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, quoteSink } = props;
+    const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, onPreviewFile, quoteSink } = props;
     const [open, setOpen] = useState(false);
     // Older turns open with their answer folded: the card stays scannable while
     // the whole history is in reach.
@@ -7338,7 +8070,7 @@ function TurnBlock(props) {
                         React.createElement("path", { d: "m6 9 6 6 6-6" }))),
                 React.createElement("div", { className: "db-report-wrap" },
                     React.createElement("div", { className: "db-report-inner" },
-                        React.createElement(ReportBody, { text: turn.report, t: t }))))) : null,
+                        React.createElement(ReportBody, { text: turn.report, t: t, onOpenFile: onPreviewFile }))))) : null,
             turn.error ? React.createElement("div", { className: "db-error-text", "data-db-quote-source": true }, turn.error) : null,
             turn.status === 'stopped' && !turn.report && !turn.error ? (React.createElement("div", { className: "db-turn-note" }, t('turnStopped'))) : null)));
 }
@@ -8617,6 +9349,8 @@ function Panel(props) {
     const [folderId, setFolderId] = useState(null);
     const [folderClosing, setFolderClosing] = useState(false);
     const [prefill, setPrefill] = useState(null);
+    /** File the panel is previewing, with the turn whose recorded diffs it offers. */
+    const [preview, setPreview] = useState(null);
     // A monotonic counter, not the clock: the same card can be picked twice within
     // one millisecond, and an unchanged nonce would leave the composer untouched.
     const prefillNonce = useRef(0);
@@ -8809,10 +9543,20 @@ function Panel(props) {
                     React.createElement("strong", null, workspaces.length === 0 ? t('emptyWorkspaces') : threads.length === 0 ? t('emptyTitle') : t('emptyFiledTitle')),
                     workspaces.length === 0 ? null : React.createElement("span", null, threads.length === 0 ? t('emptyBody') : t('emptyFiledBody')))) : visibleThreads.length === 0 ? (React.createElement("div", { className: "db-empty is-inline" },
                     React.createElement("strong", null, t('searchEmptyTasks')),
-                    React.createElement("span", null, `「${taskQuery.trim()}」`))) : visibleThreads.map(thread => (React.createElement(ThreadCard, { key: thread.id, thread: thread, sessions: sessions, board: board, t: t, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', suggestNewAbove: settings.suggestNewAbove, focus: focus, onSelectWorkspace: workspaceId => board.selectWorkspace(workspaceId), onReuse: reuseSetup, onQuote: text => setComposerQuote({ text, nonce: quoteNonce.current += 1 }) }))))),
+                    React.createElement("span", null, `「${taskQuery.trim()}」`))) : visibleThreads.map(thread => (React.createElement(ThreadCard, { key: thread.id, thread: thread, sessions: sessions, board: board, t: t, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', suggestNewAbove: settings.suggestNewAbove, focus: focus, onPreviewFile: (card, turn, path, line) => {
+                        if (!card.sessionId)
+                            return;
+                        setPreview({
+                            sessionId: card.sessionId,
+                            path,
+                            ...(line === undefined ? {} : { line }),
+                            ...(turn.agentTurn === undefined ? {} : { agentTurn: turn.agentTurn }),
+                        });
+                    }, onSelectWorkspace: workspaceId => board.selectWorkspace(workspaceId), onReuse: reuseSetup, onQuote: text => setComposerQuote({ text, nonce: quoteNonce.current += 1 }) }))))),
         React.createElement("div", { className: "db-composer-wrap" },
             snapshot.toast ? (React.createElement("div", { className: "db-toast", key: snapshot.toast.id, role: "status" }, snapshot.toast.text)) : null,
             React.createElement(Composer, { t: t, board: board, workspaces: workspaces, sessions: sessions, settings: settings, models: snapshot.models ?? null, modelDefault: snapshot.modelDefault ?? null, permissions: snapshot.permissions ?? null, permissionDefault: snapshot.permissionDefault ?? '', agents: snapshot.agents ?? null, workspaceId: ui.selectedWorkspaceId, onWorkspace: workspaceId => board.selectWorkspace(workspaceId), prefill: prefill, quote: composerQuote })),
+        preview !== null ? (React.createElement(FilePreview, { key: `${preview.sessionId}:${preview.path}`, sessionId: preview.sessionId, path: preview.path, ...(preview.line === undefined ? {} : { line: preview.line }), ...(preview.agentTurn === undefined ? {} : { agentTurn: preview.agentTurn }), board: board, t: t, onClose: () => setPreview(null) })) : null,
         shownFolder ? (React.createElement(FolderDialog, { key: shownFolder.workspaceId, t: t, folder: shownFolder, closing: folderClosing, onClose: closeFolder, onPick: pickFiled, onRestore: restoreFiled })) : null));
 }
 /**
