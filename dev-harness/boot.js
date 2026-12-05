@@ -282,6 +282,44 @@
       }],
     },
     {
+      // A running turn with replies waiting behind it: the live turn stays on
+      // top, and the queue has its own strip below it.
+      id: 't-live',
+      workspaceId: 'w-deepseek',
+      workspaceTitle: 'deepseek-harness',
+      title: '调度台插件现在 steer 为什么没做，问题在哪里，给我理由',
+      mode: 'continue',
+      sessionId: 's1',
+      sessionTitle: '调度台：steer 与排队',
+      createdAt: now - minutes(76),
+      updatedAt: now - minutes(1),
+      turns: [
+        {
+          id: 't-live:1',
+          task: '先不聊 steer，看一下截图：\n1. 第一轮还在执行，后续轮次在排队的时候，应该是 running 态的展示在最上面，而不是排队的展示在上面\n2. 第一轮在 running，这时候直接取消正在排队的，直接删了就行，不需要展示“本轮已停止”，没啥意义\n3. 我觉得排队应该是一个独立的队列展示，排队的没必要直接进入 turn 卡片\n4. turn 卡片不好看，优化一下展示\n5. 原生 session 就有排队和插话的原生逻辑吧？我们不能直接利用原生的能力吗，我们只做 UI 交互可不可以',
+          status: 'running',
+          createdAt: now - minutes(76),
+          startedAt: now - minutes(76),
+          requestId: 'rq-fixture-live',
+        },
+        {
+          id: 't-live:2',
+          task: '测试 running 态继续，不用回复我',
+          status: 'queued',
+          createdAt: now - minutes(2),
+          requestId: 'rq-fixture-q1',
+        },
+        {
+          id: 't-live:3',
+          task: '再补一条排队，确认队列只占一行、不挤进任务卡',
+          status: 'queued',
+          createdAt: now - minutes(1),
+          requestId: 'rq-fixture-q2',
+          attachments: [{ kind: 'image', name: 'before.png', bytes: 180_224 }],
+        },
+      ],
+    },
+    {
       // Two finished turns: the newest answer is open, the earlier one folded.
       id: 't-done',
       workspaceId: 'w-b2b',

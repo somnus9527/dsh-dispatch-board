@@ -250,6 +250,22 @@ interface AttachmentSummary {
   thumb?: string
 }
 
+/** One composer's unsent input, kept so leaving the panel does not drop it. */
+interface DraftState {
+  text: string
+  attachments: OutgoingAttachment[]
+  /** Reply boxes only: whether the box was left open. */
+  open?: boolean
+  mode?: Mode
+  targetSessionId?: string
+  model?: string
+  effort?: string
+  permission?: string
+  agent?: string
+  /** A generated handoff brief the composer would attach on send. */
+  handoff?: { source: HandoffSource; text: string }
+}
+
 /** One attachment staged in a composer, ready to travel with the next prompt. */
 interface OutgoingAttachment {
   id: string
@@ -526,6 +542,8 @@ const ZH: Dict = {
   collapseTurns: '收起较早的 {n} 轮',
   turnsTrimmed: '更早的 {n} 轮未保留',
   turnQueuedHint: '已排队，等当前回合结束',
+  queueTitle: '排队 {n} 条',
+  queueHint: '等当前回合结束',
   cancelQueued: '取消排队',
   turnStopped: '（本轮已停止）',
   queueLost: '排队未执行（会话已不在运行）',
@@ -760,6 +778,8 @@ const EN: Dict = {
   collapseTurns: 'Hide the {n} earlier turns',
   turnsTrimmed: '{n} earlier turns were not kept',
   turnQueuedHint: 'Queued behind the current turn',
+  queueTitle: '{n} queued',
+  queueHint: 'starts after this turn',
   cancelQueued: 'Remove from queue',
   turnStopped: '(this turn was stopped)',
   queueLost: 'Never ran: the session is no longer running',
@@ -1446,6 +1466,47 @@ function currentTurn(thread: Thread): Turn | undefined {
   return thread.turns[thread.turns.length - 1]
 }
 
+/** The turn a card presents: its last one that already left the Host queue. */
+function shownTurn(thread: Thread): Turn | undefined {
+  for (let index = thread.turns.length - 1; index >= 0; index -= 1) {
+    const turn = thread.turns[index]
+    if (turn !== undefined && turn.status !== 'queued') return turn
+  }
+  return undefined
+}
+
+/**
+ * Turns still waiting in the Host inbox.
+ *
+ * A card whose first dispatch has not started yet keeps that turn on the card
+ * itself; the queue only lists work that waits behind a turn already running or
+ * finished, because that is what the row means to the person reading it.
+ * @param thread - card whose turns to partition.
+ * @returns queued turns, oldest first.
+ */
+function queuedTurns(thread: Thread): Turn[] {
+  const started = thread.turns.filter(turn => turn.status !== 'queued')
+  if (started.length === 0) return []
+  return thread.turns.filter(turn => turn.status === 'queued')
+}
+
+/** Turns that already left the Host queue, in the order they were dispatched. */
+function startedTurns(thread: Thread): Turn[] {
+  const started = thread.turns.filter(turn => turn.status !== 'queued')
+  return started.length === 0 ? thread.turns.slice() : started
+}
+
+/** Whether a turn is running or waiting on the user right now. */
+function turnLive(turn: Turn): boolean {
+  return turn.status === 'running' || turn.status === 'needs-input'
+}
+
+/** Card order: the live turn first, then the newest turn first. */
+function orderTurns(turns: readonly Turn[]): Turn[] {
+  return turns.slice().sort((left, right) => Number(turnLive(right)) - Number(turnLive(left))
+    || right.createdAt - left.createdAt)
+}
+
 /**
  * Status a card presents.
  *
@@ -1672,6 +1733,8 @@ class Board {
   private threads: Thread[] = []
   private settings: Settings = { ...DEFAULT_SETTINGS }
   private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null }
+  /** Unsent input per composer; in-memory, so a panel switch keeps it. */
+  private readonly drafts = new Map<string, DraftState>()
   private unread = 0
   private lastError: string | null = null
   private errorTimer: any = null
@@ -2768,6 +2831,7 @@ class Board {
     thread.filed = true
     thread.filedAt = Date.now()
     thread.updatedAt = Date.now()
+    this.clearDraft(`reply:${thread.id}`)
     this.emit()
     this.save()
   }
@@ -3198,6 +3262,7 @@ class Board {
       return
     }
     const rows = thread.sessionId === undefined ? null : await this.readQueue(thread.sessionId)
+    const withdrawn = new Set<Turn>()
     for (const turn of turns) {
       const row = rows?.find((item: any) => turn.requestId !== undefined && item.rpcId === turn.requestId)
       if (row !== undefined && thread.sessionId !== undefined) {
@@ -3207,6 +3272,10 @@ class Board {
             itemId: row.id,
             action: { kind: 'remove' },
           }))
+          // The Host no longer holds this prompt, so it can never start: the
+          // row leaves the card instead of closing into a stopped turn.
+          withdrawn.add(turn)
+          continue
         } catch (error: any) {
           // The row may have started or gone already; the card still closes it.
           turn.error = errorMessage(error)
@@ -3214,6 +3283,14 @@ class Board {
       }
       turn.status = 'stopped'
       turn.endedAt = Date.now()
+    }
+    if (withdrawn.size > 0) {
+      const kept = thread.turns.filter(turn => !withdrawn.has(turn))
+      if (kept.length === 0) {
+        this.remove(thread)
+        return
+      }
+      thread.turns = kept
     }
     thread.updatedAt = Date.now()
     this.emit()
@@ -3238,7 +3315,7 @@ class Board {
    * otherwise the turn keeps its slot and the card keeps the turns before it.
    */
   retry(thread: Thread): void {
-    const turn = currentTurn(thread)
+    const turn = shownTurn(thread)
     if (!turn) return
     if (!thread.sessionId) {
       const mode: Mode = thread.mode
@@ -3276,9 +3353,33 @@ class Board {
     const poll = this.inputPolls.get(thread.id)
     if (poll !== undefined) window.clearTimeout(poll)
     this.inputPolls.delete(thread.id)
+    this.clearDraft(`reply:${thread.id}`)
     this.threads = this.threads.filter(candidate => candidate.id !== thread.id)
     this.emit()
     this.save()
+  }
+
+  /** Unsent input one composer left behind, by draft key. */
+  draftOf(key: string): DraftState | undefined {
+    return this.drafts.get(key)
+  }
+
+  /**
+   * Remember one composer's input while the panel is closed.
+   *
+   * Drafts live on the board, not in the component: switching panels unmounts
+   * the composer, and attachments (including pasted screenshots and file
+   * contents) cannot be rebuilt from the ledger.
+   * @param key - `composer`, or `reply:<thread id>` for a card's reply box.
+   * @param draft - text, attachments, and the picks that belong to this draft.
+   */
+  saveDraft(key: string, draft: DraftState): void {
+    this.drafts.set(key, { ...draft, attachments: [...draft.attachments] })
+  }
+
+  /** Drop one draft once it was sent, or its box closed. */
+  clearDraft(key: string): void {
+    this.drafts.delete(key)
   }
 
   private async call<T>(operation: () => Promise<any>): Promise<any> {
@@ -3612,7 +3713,7 @@ class Board {
    */
   redispatch(thread: Thread, mode: Mode): void {
     // 新开 / 分叉 carry the ask the user is looking at, not the card's first one.
-    const task = currentTurn(thread)?.task ?? thread.title
+    const task = shownTurn(thread)?.task ?? thread.title
     void this.dispatch({
       workspaceId: thread.workspaceId,
       workspaceTitle: thread.workspaceTitle,
@@ -3664,7 +3765,7 @@ class Board {
     void this.dispatch({
       workspaceId: thread.workspaceId,
       workspaceTitle: thread.workspaceTitle,
-      task: currentTurn(thread)?.task ?? thread.title,
+      task: shownTurn(thread)?.task ?? thread.title,
       mode: 'new',
       handoff: { text },
       ...(thread.agentPreset === undefined ? {} : { agentPreset: thread.agentPreset }),
@@ -4052,25 +4153,45 @@ const CSS = `
 }
 .db-task.is-clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .db-task-toggle {
+  align-self: flex-start;
   margin-top: 2px;
   border: none;
   background: none;
   padding: 0;
+  text-align: left;
   color: var(--dsw-alias-state-business-primary);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
 }
 /* One card holds its turns; only the latest shows until the card is expanded. */
-.db-turns { display: flex; flex-direction: column; min-width: 0; }
-.db-turn { display: flex; flex-direction: column; min-width: 0; }
-/* Dashed between turns is lighter than the dashed split inside one turn. */
-.db-turn + .db-turn { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--dsw-alias-border-l3); }
+.db-turns { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin-top: 10px; }
+/* Each turn is its own surface, so a card reads as a stack of rounds. */
+.db-turn {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px 12px 11px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--dsw-shadow-lv1);
+}
+.db-turn[data-status="running"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 40%, var(--dsw-alias-border-l2));
+  box-shadow: var(--dsw-shadow-lv1), inset 2px 0 0 var(--dsw-alias-state-business-primary);
+}
+.db-turn[data-status="needs-input"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));
+  box-shadow: var(--dsw-shadow-lv1), inset 2px 0 0 var(--dsw-alias-state-warn-primary);
+}
+.db-turn[data-status="failed"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, var(--dsw-alias-border-l2));
+}
 .db-turn-meta {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 6px;
   color: var(--dsw-alias-label-tertiary);
   font-size: 11px;
 }
@@ -4087,6 +4208,47 @@ const CSS = `
   border-top: 1px dashed var(--dsw-alias-border-l2);
 }
 .db-turn-answer > .db-progress { margin-top: 0; }
+.db-queue {
+  margin-top: 10px;
+  padding: 8px 10px 7px;
+  border: 1px dashed var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+}
+.db-queue-head { display: flex; align-items: baseline; gap: 8px; font-size: 11.5px; }
+.db-queue-title { font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.db-queue-hint { color: var(--dsw-alias-label-tertiary); }
+.db-queue-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.db-queue-row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; }
+.db-queue-no {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.db-queue-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-primary); }
+.db-queue-attach { flex: none; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.db-queue-cancel {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-queue-cancel:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .db-turn-answer > .db-report { margin-top: 0; padding-top: 0; border-top: 0; }
 .db-turn-note { margin-top: 6px; font-size: 12px; color: var(--dsw-alias-label-tertiary); }
 .db-turns-toggle {
@@ -6481,8 +6643,8 @@ function AgentPicker(props: {
  * @param t - locale lookup for those reports.
  * @returns the staged list and the handlers a composer wires to its box.
  */
-function useAttachmentDraft(board: Board, t: Locale) {
-  const [attachments, setAttachments] = useState<OutgoingAttachment[]>([])
+function useAttachmentDraft(board: Board, t: Locale, initial: readonly OutgoingAttachment[] = []) {
+  const [attachments, setAttachments] = useState<OutgoingAttachment[]>(() => [...initial])
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   const addFiles = async (files: ArrayLike<File>): Promise<void> => {
@@ -6519,6 +6681,7 @@ function useAttachmentDraft(board: Board, t: Locale) {
     addFiles,
     remove: (id: string) => setAttachments(previous => previous.filter(item => item.id !== id)),
     clear: () => setAttachments([]),
+    restore: (items: readonly OutgoingAttachment[]) => setAttachments([...items]),
     pick: () => inputRef.current?.click(),
     inputRef,
     /** Paste handler: a screenshot on the clipboard becomes an image part. */
@@ -7228,19 +7391,43 @@ function ThreadCard(props: {
   const pending = board.pendingFor(thread)
   const elsewhere = board.pendingElsewhere(thread)
   const elsewhereOwner = elsewhere ? board.ownerOf(thread.sessionId) : undefined
-  const draft = useAttachmentDraft(board, t)
-  const [replying, setReplying] = useState(false)
-  const [replyText, setReplyText] = useState('')
-  const [replyModel, setReplyModel] = useState('')
-  const [replyEffort, setReplyEffort] = useState('')
-  const [replyPermission, setReplyPermission] = useState('')
+  const replyDraftKey = `reply:${thread.id}`
+  // The panel unmounts when the user opens a Session, so an unsent reply lives
+  // on the board: text, attachments (pasted screenshots included), and whether
+  // the box was left open.
+  const savedReply = board.draftOf(replyDraftKey)
+  const draft = useAttachmentDraft(board, t, savedReply?.attachments)
+  const [replying, setReplying] = useState(savedReply?.open === true)
+  const [replyText, setReplyText] = useState(savedReply?.text ?? '')
+  const [replyModel, setReplyModel] = useState(savedReply?.model ?? '')
+  const [replyEffort, setReplyEffort] = useState(savedReply?.effort ?? '')
+  const [replyPermission, setReplyPermission] = useState(savedReply?.permission ?? '')
   const [replySending, setReplySending] = useState(false)
   const [allTurns, setAllTurns] = useState(false)
   const [filing, setFiling] = useState(false)
   const [forkAsk, setForkAsk] = useState(false)
   const forkTrigger = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (replyText.trim().length === 0 && draft.attachments.length === 0 && !replying) {
+      board.clearDraft(replyDraftKey)
+      return
+    }
+    board.saveDraft(replyDraftKey, {
+      text: replyText,
+      attachments: draft.attachments,
+      open: replying,
+      model: replyModel,
+      effort: replyEffort,
+      permission: replyPermission,
+    })
+  }, [board, replyDraftKey, replyText, draft.attachments, replying, replyModel, replyEffort, replyPermission])
   const context = contextOf(session)
-  const turn = currentTurn(thread)
+  // Queued turns wait in their own strip; only turns that left the queue are
+  // cards. A card whose every turn is still queued (the first dispatch before
+  // the Host picked it up) keeps those turns on the card.
+  const queued = queuedTurns(thread)
+  const turns = startedTurns(thread)
+  const turn = turns[turns.length - 1]
   const status = threadStatus(thread)
   const active = hasActiveTurn(thread)
   const waiting = liveTurn(thread) ?? turn
@@ -7252,18 +7439,19 @@ function ThreadCard(props: {
   const sessionTitle = realSessionTitle(session) ?? thread.sessionTitle
   const continued = thread.mode !== 'new'
   const title = thread.title
-  const earlier = Math.max(0, thread.turns.length - 1)
-  // The latest turn is what the card shows. When it is already closed but an
-  // earlier turn is still live (the newest queued ask was withdrawn), that
-  // live turn joins it so the card never hides what is actually running.
+  const earlier = Math.max(0, turns.length - 1)
+  // The latest turn is what the card shows, and a live one always comes first:
+  // a reply queued behind a running turn must never push that turn down. When
+  // the latest turn is closed but an earlier one is still live (a withdrawal
+  // that has not settled yet), the live turn joins it.
   const shownTurns = new Set<Turn>()
   if (turn) shownTurns.add(turn)
-  if (turn && !turnActive(turn)) {
-    for (const candidate of thread.turns) if (turnActive(candidate)) shownTurns.add(candidate)
+  if (turn && !turnLive(turn)) {
+    for (const candidate of turns) if (turnLive(candidate)) shownTurns.add(candidate)
   }
   const visible = allTurns
-    ? thread.turns.slice().reverse()
-    : thread.turns.filter(candidate => shownTurns.has(candidate))
+    ? orderTurns(turns)
+    : orderTurns(turns.filter(candidate => shownTurns.has(candidate)))
 
   // The reply box names the Session's own model; load its fold when the list
   // summary has not carried it yet, so the control does not fall back to the
@@ -7284,10 +7472,18 @@ function ThreadCard(props: {
     setReplyPermission('')
     draft.clear()
     try {
-      // The reply box stays open until the Session accepted the prompt, so a
-      // rejected model or permission leaves the picked controls in place.
       await board.reply(thread, text, attachments, controls)
       setReplying(false)
+      board.clearDraft(replyDraftKey)
+    } catch (error: any) {
+      // A rejected model or permission happens before the turn exists, so the
+      // draft and the picked controls come back for another try.
+      setReplyText(text)
+      setReplyModel(controls.model)
+      setReplyEffort(controls.effort)
+      setReplyPermission(controls.permission)
+      draft.restore(attachments)
+      board.notify(errorMessage(error))
     } finally {
       setReplySending(false)
     }
@@ -7349,8 +7545,7 @@ function ThreadCard(props: {
             key={candidate.id}
             thread={thread}
             turn={candidate}
-            index={thread.turns.indexOf(candidate) + 1}
-            total={thread.turns.length}
+            index={turns.indexOf(candidate) + 1}
             latest={candidate.id === turn?.id}
             pending={candidate.id === waiting?.id ? pending : undefined}
             elsewhere={candidate.id === waiting?.id ? elsewhere : false}
@@ -7361,9 +7556,38 @@ function ThreadCard(props: {
         ))}
       </div>
 
+      {queued.length > 0 ? (
+        <div className="db-queue">
+          <div className="db-queue-head">
+            <span className="db-queue-title">{t('queueTitle', { n: queued.length })}</span>
+            <span className="db-queue-hint">{t('queueHint')}</span>
+          </div>
+          <ol className="db-queue-list">
+            {queued.map((item, index) => (
+              <li className="db-queue-row" key={item.id}>
+                <span className="db-queue-no">{index + 1}</span>
+                <span className="db-queue-text" title={item.task}>{firstLine(item.task, 120)}</span>
+                {item.attachments && item.attachments.length > 0 ? (
+                  <span className="db-queue-attach">{t('attachmentsLabel', { n: item.attachments.length })}</span>
+                ) : null}
+                <button
+                  type="button"
+                  className="db-queue-cancel"
+                  title={t('cancelQueued')}
+                  aria-label={t('cancelQueued')}
+                  onClick={() => board.cancelQueuedTurn(thread, item)}
+                >
+                  ×
+                </button>
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+
       {earlier > 0 ? (
         <button type="button" className="db-turns-toggle" onClick={() => setAllTurns(value => !value)}>
-          {allTurns ? t('collapseTurns', { n: earlier }) : t('expandTurns', { n: thread.turns.length })}
+          {allTurns ? t('collapseTurns', { n: earlier }) : t('expandTurns', { n: turns.length })}
         </button>
       ) : null}
       {thread.turnsTrimmed !== undefined ? (
@@ -7490,7 +7714,6 @@ function TurnBlock(props: {
   turn: Turn
   /** 1-based position of the turn inside the card. */
   index: number
-  total: number
   latest: boolean
   pending: any
   elsewhere: boolean
@@ -7498,7 +7721,7 @@ function TurnBlock(props: {
   board: Board
   t: Locale
 }) {
-  const { thread, turn, index, total, latest, pending, elsewhere, elsewhereOwner, board, t } = props
+  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t } = props
   const [open, setOpen] = useState(false)
   // Older turns open with their answer folded: the card stays scannable while
   // the whole history is in reach.
@@ -7506,16 +7729,12 @@ function TurnBlock(props: {
   const long = turn.task.length > 260 || turn.task.split('\n').length > 4
   return (
     <section className="db-turn" data-status={turn.status}>
-      {total > 1 ? (
-        <div className="db-turn-meta">
-          <span className="db-turn-no">{t('turnNo', { n: index })}</span>
-          <span className="db-turn-time">{relativeTime(turn.createdAt, t)}</span>
-          <span className="db-spacer" />
-          {latest ? null : (
-            <span className="db-turn-status"><span className={`db-dot ${statusClass(turn.status)}`} />{statusLabel(turn.status, t)}</span>
-          )}
-        </div>
-      ) : null}
+      <div className="db-turn-meta">
+        <span className="db-turn-no">{t('turnNo', { n: index })}</span>
+        <span className="db-turn-time">{relativeTime(turn.createdAt, t)}</span>
+        <span className="db-spacer" />
+        <span className="db-turn-status"><span className={`db-dot ${statusClass(turn.status)}`} />{statusLabel(turn.status, t)}</span>
+      </div>
       <div className={`db-task${long && !open ? ' is-clamped' : ''}`}>{turn.task}</div>
       {long ? (
         <button className="db-task-toggle" onClick={() => setOpen(value => !value)}>
@@ -8175,9 +8394,12 @@ function Composer(props: {
   prefill: ComposerPrefill | null
 }) {
   const { t, board, workspaces, sessions, settings, models, modelDefault, permissions, permissionDefault, agents, workspaceId, onWorkspace, prefill } = props
-  const [text, setText] = useState('')
-  const [mode, setMode] = useState<Mode>(settings.defaultMode)
-  const [targetSessionId, setTargetSessionId] = useState('')
+  // Opening a Session unmounts the panel, so an unsent dispatch is restored
+  // from the board: text, attachments, and the target the user picked.
+  const savedComposer = board.draftOf('composer')
+  const [text, setText] = useState(savedComposer?.text ?? '')
+  const [mode, setMode] = useState<Mode>(savedComposer?.mode ?? settings.defaultMode)
+  const [targetSessionId, setTargetSessionId] = useState(savedComposer?.targetSessionId ?? '')
   const [trigger, setTrigger] = useState<TriggerState | null>(null)
   const [triggerIndex, setTriggerIndex] = useState(0)
   /** `@` candidates; the workspace-scoped query owns the list. */
@@ -8189,18 +8411,24 @@ function Composer(props: {
   /** One-shot request to open a panel control from `/model`, `/file`, or `/permission`. */
   const [pickerRequest, setPickerRequest] = useState<{ kind: 'model' | 'permission'; nonce: number } | null>(null)
   // Opening the board always starts with no handoff: a new session attaches a
-  // brief only after the user picks one for this dispatch.
-  const [handoff, setHandoff] = useState<HandoffState>({ status: 'idle' })
+  // brief only after the user picks one for this dispatch. A restored draft
+  // brings back a brief that was already built, so leaving the panel cannot
+  // quietly send the task without the context the user picked.
+  const [handoff, setHandoff] = useState<HandoffState>(
+    savedComposer?.handoff === undefined
+      ? { status: 'idle' }
+      : { status: 'ready', source: savedComposer.handoff.source, text: savedComposer.handoff.text },
+  )
   const [previewOpen, setPreviewOpen] = useState(false)
   const handoffRequest = useRef(0)
-  const [modelChoice, setModelChoice] = useState('')
-  const [modelEffort, setModelEffort] = useState('')
-  const [permissionChoice, setPermissionChoice] = useState('')
-  const [agentChoice, setAgentChoice] = useState('')
+  const [modelChoice, setModelChoice] = useState(savedComposer?.model ?? '')
+  const [modelEffort, setModelEffort] = useState(savedComposer?.effort ?? '')
+  const [permissionChoice, setPermissionChoice] = useState(savedComposer?.permission ?? '')
+  const [agentChoice, setAgentChoice] = useState(savedComposer?.agent ?? '')
   const [sending, setSending] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [handoffOpen, setHandoffOpen] = useState(false)
-  const draft = useAttachmentDraft(board, t)
+  const draft = useAttachmentDraft(board, t, savedComposer?.attachments)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const lastWorkspace = useRef(workspaceId)
 
@@ -8233,6 +8461,38 @@ function Composer(props: {
     setCommandItems([])
     setSkillItems([])
   }, [workspaceId])
+
+  // Keep the draft current on every edit. The idle check keeps a composer that
+  // was never used from leaving an empty draft behind.
+  useEffect(() => {
+    const idle = text.trim().length === 0 && draft.attachments.length === 0
+      && targetSessionId.length === 0 && mode === settings.defaultMode
+      && agentChoice.length === 0 && handoff.status === 'idle'
+    if (idle) {
+      board.clearDraft('composer')
+      return
+    }
+    board.saveDraft('composer', {
+      text,
+      attachments: draft.attachments,
+      mode,
+      targetSessionId,
+      model: modelChoice,
+      effort: modelEffort,
+      permission: permissionChoice,
+      agent: agentChoice,
+      ...(handoff.status === 'ready' ? { handoff: { source: handoff.source, text: handoff.text } } : {}),
+    })
+  }, [board, text, draft.attachments, mode, targetSessionId, modelChoice, modelEffort, permissionChoice, agentChoice, handoff, settings.defaultMode])
+
+  // A restored target can name a Session that no longer exists; drop it once
+  // the list is loaded instead of dispatching into nothing.
+  useEffect(() => {
+    if (targetSessionId.length === 0) return
+    if (Object.keys(sessions.byId).length === 0) return
+    if (sessions.byId[targetSessionId]) return
+    setTargetSessionId('')
+  }, [sessions, targetSessionId])
 
   /** Every non-blank Session with its workspace, newest activity first. */
   const allSessions = useMemo(() => {
@@ -8794,6 +9054,7 @@ function Composer(props: {
       setText('')
       setTrigger(null)
       draft.clear()
+      board.clearDraft('composer')
       clearHandoff()
     } catch {
       // `run` already failed the card; keeping the draft lets the user retry

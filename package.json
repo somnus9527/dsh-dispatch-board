@@ -1,6 +1,6 @@
 {
   "name": "dsh-dispatch-board",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Dispatch board for DeepSeek Harness: one panel to dispatch tasks across workspaces and sessions, with attachments, session handoffs, replies, and in-panel approvals",
   "type": "module",
   "main": "index.js",

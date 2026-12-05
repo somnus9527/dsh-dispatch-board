@@ -565,7 +565,7 @@ function interpolate(key, params) {
     pendingElsewhere: '这个会话的确认在「{title}」卡片上', attachmentsLabel: '{n} 个附件',
     noOutput: '（本轮完成，没有文本输出）', turnNo: '第 {n} 轮', expandTurns: '展开全部 {n} 轮',
     collapseTurns: '收起较早的 {n} 轮', turnsTrimmed: '更早的 {n} 轮未保留',
-    turnQueuedHint: '已排队，等当前回合结束', cancelQueued: '取消排队', turnStopped: '（本轮已停止）',
+    turnQueuedHint: '已排队，等当前回合结束', queueTitle: '排队 {n} 条', queueHint: '等当前回合结束', cancelQueued: '取消排队', turnStopped: '（本轮已停止）',
     queueLost: '排队未执行（会话已不在运行）', turnFailed: '本轮出错', queuedHint: '正在创建会话…',
     attachAdd: '附加', attachRemove: '移除附件', attachHint: '可粘贴截图、拖入文件',
     attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}',
@@ -1626,8 +1626,8 @@ expect(allTurns[2].textContent.includes('本轮回声：改一下支付回调'),
 await click(turnCard.querySelector('.db-turns-toggle'))
 expect(turnsOf().length === 1, 'collapsing should go back to the latest turn')
 
-// 6c. A reply sent while the card works waits in the Host queue, and its own
-//     row can be withdrawn without touching the other turns.
+// 6c. A reply sent while the card works waits in its own queue strip, not as a
+//     turn card; withdrawing it removes the row instead of leaving a tombstone.
 const replyInto = async (prompt) => {
   await click([...turnCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
   await typeInto(turnCard.querySelector('.db-reply textarea'), prompt)
@@ -1637,29 +1637,26 @@ const replyInto = async (prompt) => {
 holdPrompts = 2
 await replyInto('排队一')
 await replyInto('排队二')
-await waitFor(() => turnCard.querySelector('.db-turn')?.textContent.includes('排队二'), 'the queued turn to show')
-const queuedTurn = () => turnCard.querySelector('.db-turn')
-expect(queuedTurn().textContent.includes('已排队，等当前回合结束'), 'a queued turn should say it waits')
-expect(queuedTurn().querySelectorAll('.db-turn-answer button').length === 1,
-  'a queued turn should offer its own removal')
+const queueRows = () => [...turnCard.querySelectorAll('.db-queue-row')]
+await waitFor(() => queueRows().length === 2, 'both queued replies to join the queue strip')
+expect(queueRows()[0].textContent.includes('排队一'), 'the strip should list the first queued reply')
+expect(queueRows()[1].textContent.includes('排队二'), 'the strip should list the second queued reply')
+expect(![...turnCard.querySelectorAll('.db-turn')].some(node => node.textContent.includes('排队')),
+  'a queued reply must not become a turn card')
+expect(turnCard.querySelector('.db-queue-title')?.textContent.includes('2'), 'the strip should count the queue')
+expect(turnCard.getAttribute('data-status') === 'queued', 'the card should show it waits on the queue')
 expect(calls.some(([name]) => name === 'updateQueue') === false, 'nothing should be withdrawn yet')
-// Expanding shows the turn it waits behind as well.
-await click(turnCard.querySelector('.db-turns-toggle'))
-const queuedTurns = () => [...turnCard.querySelectorAll('.db-turn')].filter(node => node.textContent.includes('已排队'))
-expect(queuedTurns().length === 2, 'both queued turns should be listed')
-await click([...turnCard.querySelectorAll('.db-turn')].find(node => node.textContent.includes('排队二')).querySelector('.db-turn-answer button'))
+await click(queueRows()[1].querySelector('.db-queue-cancel'))
 expect(calls.some(([name, request]) => name === 'updateQueue' && request?.action?.kind === 'remove'),
-  'cancelling a queued turn should withdraw its Host row')
-// The card still has an older queued turn, so the card as a whole waits; the
-// withdrawn turn itself is the one that closed and it stays on screen.
-expect(turnCard.getAttribute('data-status') === 'queued', 'the card should still show the queue behind the withdrawn turn')
-expect(queuedTurns().length === 1, 'the withdrawn turn should leave the queue')
-expect([...turnCard.querySelectorAll('.db-turn')].find(node => node.textContent.includes('排队二'))
-  .textContent.includes('（本轮已停止）'), 'the withdrawn turn should say it stopped')
-// The older queued turn still runs when the Host gets to it.
+  'cancelling a queued reply should withdraw its Host row')
+await waitFor(() => queueRows().length === 1, 'the withdrawn reply to leave the strip')
+expect(!turnCard.textContent.includes('排队二'), 'a withdrawn reply should leave no trace')
+expect(!turnCard.textContent.includes('（本轮已停止）'), 'a withdrawn reply is not a stopped turn')
+expect(turnCard.getAttribute('data-status') === 'queued', 'the card should still show the remaining queue')
+// The older queued reply still runs when the Host gets to it.
 releaseHeld()
-await waitFor(() => turnCard.textContent.includes('本轮回声：排队一'), 'the remaining queued turn to run')
-expect(turnCard.textContent.includes('（本轮已停止）'), 'the withdrawn turn should say it was stopped')
+await waitFor(() => turnCard.textContent.includes('本轮回声：排队一'), 'the remaining queued reply to run')
+await waitFor(() => queueRows().length === 0, 'the strip to empty once the reply starts')
 
 // 6d. A turn the Host ends with an error reports the failure itself.
 waitScript.push('error')
@@ -1786,7 +1783,7 @@ const reseed = async (payload) => {
     }))
   })
   await flush()
-  return { host, root }
+  return { host, root, injected }
 }
 const LEDGER_SHELL = {
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
@@ -1858,6 +1855,56 @@ await waitFor(() => cut.host.querySelector('.db-card')?.getAttribute('data-statu
   'a page cut after the turn boundaries to close its running turn')
 expect(cut.host.textContent.includes('长轮里已经写了一半的结论'), 'the replayed assistant text should land on the turn')
 expect(!cut.host.textContent.includes('已派发，等待结果'), 'a resolved turn must not keep running')
+
+// 6j. Unsent input survives leaving the panel: the board holds the draft, so a
+//     remount restores the text, the attachments, and an open reply box.
+const draftSeedAt = Date.now()
+const draftCase = await reseed({
+  v: 4,
+  threads: [{
+    id: 'draft-card', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '草稿测试',
+    mode: 'continue', sessionId: 's1', createdAt: draftSeedAt - 60_000, updatedAt: draftSeedAt - 30_000,
+    turns: [{
+      id: 'draft-card:1', task: '草稿测试', status: 'done', createdAt: draftSeedAt - 60_000,
+      startedAt: draftSeedAt - 60_000, endedAt: draftSeedAt - 50_000, report: '旧回复',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const draftMain = registrations.get('main')
+const draftRemount = async () => {
+  await act(async () => { draftCase.root.render(null) })
+  await act(async () => {
+    draftCase.root.render(React.createElement(draftMain.component, {
+      t: (key, params) => interpolate(key, params),
+      runtime: draftCase.injected.runtime,
+      useWorkspaces,
+      useSessions,
+      useSessionStatus,
+    }))
+  })
+  await flush()
+}
+const draftPng = new window.File([new Uint8Array([137, 80, 78, 71])], 'draft.png', { type: 'image/png' })
+await typeInto(composerTextarea(), '还没发出去的草稿')
+await firePaste(composerTextarea(), [draftPng])
+await waitFor(() => document.querySelectorAll('.db-composer .db-attach').length === 1,
+  'the composer draft attachment to stage')
+await draftRemount()
+expect(composerTextarea().value === '还没发出去的草稿', 'the composer text should come back after remounting')
+expect(document.querySelectorAll('.db-composer .db-attach').length === 1, 'the composer attachment should come back')
+expect(draftCase.host.textContent.includes('draft.png'), 'the restored attachment should keep its name')
+
+const draftCard = draftCase.host.querySelector('.db-card')
+await click([...draftCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+await typeInto(draftCard.querySelector('.db-reply textarea'), '回复草稿')
+await firePaste(draftCard.querySelector('.db-reply textarea'), [draftPng])
+await flush()
+await draftRemount()
+const restoredCard = draftCase.host.querySelector('.db-card')
+expect(Boolean(restoredCard.querySelector('.db-reply')), 'the reply box should reopen with its draft')
+expect(restoredCard.querySelector('.db-reply textarea')?.value === '回复草稿', 'the reply text should come back')
+expect(restoredCard.querySelectorAll('.db-reply .db-attach').length === 1, 'the reply attachment should come back')
 
 console.log(JSON.stringify({
   ok: true,
