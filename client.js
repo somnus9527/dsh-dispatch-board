@@ -129,8 +129,16 @@ const MAX_THREADS = 160;
  * dropped first, and the card says how many are no longer in the ledger.
  */
 const MAX_TURNS = 40;
-/** How many messages one follow opening may pull back to re-derive turns. */
-const FOLLOW_TAIL_MESSAGES = 240;
+/**
+ * How many messages one follow opening may pull back to re-derive turns.
+ *
+ * The opening page is cut by message count, so it can land after a turn's own
+ * `user/message` in a long turn; the attribution fallback covers that, and the
+ * wider window keeps the ordinary case (reload mid-turn) complete.
+ */
+const FOLLOW_TAIL_MESSAGES = 500;
+/** Error kept on a stored turn that no Session event can ever be matched to. */
+const TURN_UNATTRIBUTED = '这条记录缺少可核对的请求，旧版本没有收尾；会话可能已经结束，请重试';
 /** How often a card with still-queued turns compares them with the Host inbox. */
 const QUEUE_POLL_MS = 2_500;
 /** Reconnect attempts for the event stream of one active card. */
@@ -1169,6 +1177,21 @@ function hasActiveTurn(thread) {
 function hasQueuedTurn(thread) {
     return thread.turns.some(turn => turn.status === 'queued');
 }
+/**
+ * Close a stored turn that no Session event can be matched to.
+ *
+ * Attribution needs either the prompt identity (`requestId`) or the agent turn
+ * number; a turn with neither can never be closed by the event stream, so the
+ * card reports it once instead of counting elapsed time forever.
+ * @param turn - stored turn carried over from a record the stream cannot identify.
+ */
+function closeUnattributedTurn(turn) {
+    if (!turnActive(turn))
+        return;
+    turn.status = 'failed';
+    turn.error = TURN_UNATTRIBUTED;
+    turn.endedAt ??= Date.now();
+}
 /** Drop the oldest finished turns beyond {@link MAX_TURNS}. */
 function trimTurns(thread) {
     while (thread.turns.length > MAX_TURNS) {
@@ -1238,6 +1261,7 @@ function normalizeTurn(raw, index) {
         ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
         ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
         ...(typeof raw.agentTurn === 'number' ? { agentTurn: raw.agentTurn } : {}),
+        ...(typeof raw.promptSeq === 'number' ? { promptSeq: raw.promptSeq } : {}),
         ...(typeof raw.endReason === 'string' ? { endReason: raw.endReason } : {}),
     };
 }
@@ -1272,8 +1296,13 @@ function normalizeThread(raw) {
             error: raw.error,
             attachments: raw.attachments,
         }, 0);
-        if (legacy)
+        if (legacy) {
+            // The old card closed its turn from an in-memory watcher that died with
+            // that page, and it carried no request id: no Session event can be
+            // matched to this turn, so leaving it active would spin forever.
+            closeUnattributedTurn(legacy);
             turns.push(legacy);
+        }
     }
     if (turns.length === 0)
         return undefined;
@@ -1338,6 +1367,8 @@ class Board {
     inputPolls = new Map();
     /** Card turn the latest owned `user/message` opened, per card; null when a foreign prompt did. */
     activeTurn = new Map();
+    /** Latest prompt position another client sent into the card's Session, per card. */
+    foreignPrompt = new Map();
     /** Latest `turn/start` number seen per card, used to label its turns. */
     agentTurns = new Map();
     snapshot = { threads: [], unread: 0, error: null, ready: false, toast: null };
@@ -2146,7 +2177,9 @@ class Board {
      *
      * A turn whose prompt never reached the Host cannot be resumed; one that did
      * is resolved from the Session's own log (or its queue row), so a reload
-     * neither loses the turn nor leaves it spinning.
+     * neither loses the turn nor leaves it spinning. A turn carried over without
+     * either identity is reported instead of waiting on events that cannot name
+     * it.
      */
     resumeAll() {
         for (const thread of this.threads) {
@@ -2165,6 +2198,10 @@ class Board {
                     turn.endedAt = Date.now();
                 }
                 continue;
+            }
+            for (const turn of thread.turns) {
+                if (turn.requestId === undefined && turn.agentTurn === undefined)
+                    closeUnattributedTurn(turn);
             }
             if (hasActiveTurn(thread))
                 this.ensureTracking(thread);
@@ -2959,6 +2996,7 @@ class Board {
             window.clearTimeout(poll);
         this.queuePolls.delete(thread.id);
         this.activeTurn.delete(thread.id);
+        this.foreignPrompt.delete(thread.id);
         this.agentTurns.delete(thread.id);
     }
     /**
@@ -3036,14 +3074,21 @@ class Board {
             return;
         }
         if (event.type === 'user/message') {
-            const rpcId = event.data?.source?.rpcId;
+            const source = event.data?.source;
+            const rpcId = source?.rpcId;
             const turn = typeof rpcId === 'string'
                 ? thread.turns.find(candidate => candidate.requestId === rpcId)
                 : undefined;
             if (!turn) {
-                // A prompt this card did not send opens its own turn; its output must
-                // not land in one of this card's turns.
-                this.activeTurn.set(thread.id, null);
+                // A prompt a person sent opens its own turn; its output must not land in
+                // one of this card's turns. Runtime context (`time-context`, injected
+                // instructions, the skill catalog) belongs to the turn already running,
+                // so it must leave that turn's ownership alone.
+                if (source?.kind === 'user') {
+                    this.activeTurn.set(thread.id, null);
+                    if (typeof event.seq === 'number')
+                        this.foreignPrompt.set(thread.id, event.seq);
+                }
                 return;
             }
             // A reopened stream replays the tail: a turn the card already closed
@@ -3051,6 +3096,8 @@ class Board {
             if (!turnActive(turn))
                 return;
             this.activeTurn.set(thread.id, turn.id);
+            if (typeof event.seq === 'number')
+                turn.promptSeq = event.seq;
             turn.status = 'running';
             turn.startedAt = typeof event.time === 'number' ? event.time : Date.now();
             const agentTurn = this.agentTurns.get(thread.id);
@@ -3090,9 +3137,33 @@ class Board {
                 return active;
         }
         const agentTurn = event.data?.turn;
-        if (typeof agentTurn !== 'number')
+        if (typeof agentTurn === 'number') {
+            const byAgentTurn = thread.turns.find(candidate => candidate.agentTurn === agentTurn && turnActive(candidate));
+            if (byAgentTurn)
+                return byAgentTurn;
+        }
+        // The opening page is cut by message count, so it can start after this
+        // turn's own `turn/start` (leaving no agent turn number); and a context
+        // message a Session injects mid-turn once detached `activeTurn` entirely.
+        // Event order still names the turn: the only open one whose own prompt
+        // precedes this event, with no prompt from another client after it.
+        const seq = typeof event.seq === 'number' ? event.seq : undefined;
+        if (seq === undefined)
             return undefined;
-        return thread.turns.find(candidate => candidate.agentTurn === agentTurn && turnActive(candidate));
+        const time = typeof event.time === 'number' ? event.time : undefined;
+        const foreign = this.foreignPrompt.get(thread.id);
+        const candidates = thread.turns.filter(turn => {
+            // A queued turn has admitted nothing yet: no Session event can be its.
+            if (!turnActive(turn) || turn.requestId === undefined || turn.status === 'queued')
+                return false;
+            // A replayed event older than the turn itself belongs to an earlier one.
+            if (turn.startedAt !== undefined && time !== undefined && time < turn.startedAt)
+                return false;
+            if (turn.promptSeq === undefined)
+                return foreign === undefined;
+            return turn.promptSeq < seq && (foreign === undefined || turn.promptSeq > foreign);
+        });
+        return candidates.length === 1 ? candidates[0] : undefined;
     }
     /** Close one turn from its `turn/end` boundary. */
     finishTurn(thread, turn, event) {
@@ -7103,10 +7174,13 @@ function Composer(props) {
         if (trigger.kind === '@') {
             return fileItems.filter(item => match(item.path));
         }
-        const client = [
+        // The literal is typed before it is filtered: narrowing a `kind` through a
+        // `.filter()` call would widen it back to `string`.
+        const builtinCommands = [
             { kind: 'command', name: 'model', description: t('commandModelHint'), attachments: false },
             { kind: 'command', name: 'file', description: t('commandFileHint'), attachments: false },
-        ].filter(item => match(`${item.name} ${item.description ?? ''}`));
+        ];
+        const client = builtinCommands.filter(item => match(`${item.name} ${item.description ?? ''}`));
         const commands = commandItems
             .filter(item => match(`${item.name} ${item.description ?? ''}`))
             .map((item) => item);

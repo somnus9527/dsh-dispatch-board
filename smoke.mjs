@@ -364,6 +364,24 @@ const ctx = {
           queueMicrotask(() => endTurn(sessionId, turn, text, 'error'))
           return { ok: true, value: { accepted: true } }
         }
+        if (scripted === 'context-then-end') {
+          // The runtime injects a time-context message mid-turn; the turn must
+          // keep its owner and still close from its own `turn/end`. The opening
+          // page is cut by message count, so this turn's `turn/start` is left
+          // out: only the context message and the boundary arrive.
+          const log = sessionLog(sessionId)
+          const startAt = log.findLastIndex(event => event.type === 'turn/start' && event.data?.turn === turn)
+          if (startAt >= 0) log.splice(startAt, 1)
+          queueMicrotask(() => {
+            pushEvent(sessionId, 'user/message', {
+              role: 'user',
+              source: { kind: 'time-context' },
+              content: [{ type: 'text', text: 'Time sampled while preparing this turn' }],
+            })
+            endTurn(sessionId, turn, text)
+          })
+          return { ok: true, value: { accepted: true } }
+        }
         queueMicrotask(() => endTurn(sessionId, turn, text))
         return { ok: true, value: { accepted: true } }
       },
@@ -1744,6 +1762,102 @@ await waitFor(() => resumeHost.querySelector('.db-card')?.getAttribute('data-sta
   'the reopened card to resolve its running turn')
 expect(resumeHost.textContent.includes('断线前已经跑完'), 'the turn should show the reply it already had')
 expect(!resumeHost.textContent.includes('已派发，等待结果'), 'a resolved turn must not keep running')
+
+// -- 6g. Cards the old ledger left running ---------------------------------
+// Both cases below mount a fresh panel over a seeded ledger, so only one panel
+// stays in the document (the earlier hosts are removed, not just unmounted).
+const reseed = async (payload) => {
+  for (const node of [...document.body.children]) if (node.id !== 'root') node.remove()
+  window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify(payload))
+  exported.apply(ctx)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+  const main = registrations.get('main')
+  const injected = main.options.inject()
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const root = ReactDOMClient.createRoot(host)
+  await act(async () => {
+    root.render(React.createElement(main.component, {
+      t: (key, params) => interpolate(key, params),
+      runtime: injected.runtime,
+      useWorkspaces,
+      useSessions,
+      useSessionStatus,
+    }))
+  })
+  await flush()
+  return { host, root }
+}
+const LEDGER_SHELL = {
+  settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, overviewOpen: true, selectedWorkspaceId: null },
+}
+
+// A v3 card left `running` by the old watcher carries no prompt identity, so no
+// Session event can ever close its turn: it reports the leftover instead.
+const orphan = await reseed({
+  v: 3,
+  threads: [{
+    id: 'legacy-running', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '旧版没跑完的卡',
+    task: '旧版继续之后没等到结果', mode: 'continue', status: 'running',
+    createdAt: 1_700_000_000_000, updatedAt: 1_700_001_000_000,
+    startedAt: 1_700_000_900_000, endedAt: 1_700_000_500_000,
+    sessionId: 's-orphan',
+  }],
+  ...LEDGER_SHELL,
+})
+expect(orphan.host.querySelector('.db-card')?.getAttribute('data-status') === 'failed',
+  'a migrated running card must report instead of spinning')
+expect(orphan.host.textContent.includes('旧版本没有收尾'), 'the leftover turn should say why it cannot be resolved')
+expect(!orphan.host.textContent.includes('已派发，等待结果'), 'a migrated running card must not keep counting elapsed time')
+
+// The same guard covers a v4 ledger entry that lost its identities.
+const lost = await reseed({
+  v: 4,
+  threads: [{
+    id: 'lost-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '没有身份的轮',
+    mode: 'continue', createdAt: 1_700_000_000_000, updatedAt: 1_700_000_500_000, sessionId: 's-lost',
+    turns: [{ id: 'lost-1:1', task: '没有身份的轮', status: 'running', createdAt: 1_700_000_000_000, startedAt: 1_700_000_400_000 }],
+  }],
+  ...LEDGER_SHELL,
+})
+expect(lost.host.querySelector('.db-card')?.getAttribute('data-status') === 'failed',
+  'a turn with neither a request id nor an agent turn must not keep running')
+
+// 6h. A context message the runtime injects mid-turn keeps the turn attached to
+//     its card, so its reply and its `turn/end` still land there.
+waitScript.push('context-then-end')
+await dispatchInto('支付重构', '带上下文的一轮')
+await waitFor(() => cardFor('带上下文的一轮')?.getAttribute('data-status') === 'done',
+  'a turn with injected context to close')
+expect(text().includes('本轮回声：带上下文的一轮'), 'the reply should land on the turn the context message interrupted')
+
+// 6i. A reattached stream whose page starts after the turn's own boundaries
+//     (cut by message count) still closes it from the event order.
+const cutAt = Date.now() - 60_000
+sessionLog('s-cut').push(
+  {
+    type: 'assistant/message', seq: 500, time: cutAt + 30_000,
+    data: { turn: 7, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '长轮里已经写了一半的结论' }] } },
+  },
+  { type: 'turn/end', seq: 501, time: cutAt + 31_000, data: { turn: 7, reason: { kind: 'completed' } } },
+)
+const cut = await reseed({
+  v: 4,
+  threads: [{
+    id: 'cut-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '断线在一轮中间',
+    mode: 'continue', createdAt: cutAt - 10_000, updatedAt: cutAt, sessionId: 's-cut',
+    turns: [{
+      id: 'cut-1:1', task: '很长的一轮', status: 'running',
+      createdAt: cutAt - 10_000, startedAt: cutAt, requestId: 'rq-cut',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+await waitFor(() => cut.host.querySelector('.db-card')?.getAttribute('data-status') === 'done',
+  'a page cut after the turn boundaries to close its running turn')
+expect(cut.host.textContent.includes('长轮里已经写了一半的结论'), 'the replayed assistant text should land on the turn')
+expect(!cut.host.textContent.includes('已派发，等待结果'), 'a resolved turn must not keep running')
 
 console.log(JSON.stringify({
   ok: true,
