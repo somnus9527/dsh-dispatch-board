@@ -18,6 +18,8 @@
  */
 import * as React from 'react'
 import * as ReactDOM from 'react-dom'
+import { BoardInput } from './editor.tsx'
+import type { BoardInputHandle, InlineChip } from './editor.tsx'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -283,7 +285,10 @@ interface QuoteDraft {
 interface DraftState {
   text: string
   attachments: OutgoingAttachment[]
-  /** Quoted excerpts, sent ahead of the text as Markdown blockquotes. */
+  /**
+   * Quotes a record saved before they lived inside the editor; read once when
+   * that draft is restored, never written again.
+   */
   quotes?: QuoteDraft[]
   /** Reply boxes only: whether the box was left open. */
   open?: boolean
@@ -335,6 +340,11 @@ interface Snapshot {
   agents?: AgentChoice[]
   /** Card the user just acted on: scroll it into view and fold the other answers. */
   focus?: FocusTarget
+  /**
+   * Non-zero once the user collapsed every card's reply at once; a fresh value
+   * folds the answers again, so the control stays repeatable.
+   */
+  replyFold?: number
 }
 
 /**
@@ -685,6 +695,8 @@ const ZH: Dict = {
   clearWorkspace: '移除工作区',
   clearSession: '移除会话（保留工作区，切到新开）',
   tasksZone: '任务',
+  collapseAll: '收起全部',
+  collapseAllHint: '收起所有任务卡的回复',
   handoffChip: '交接 ·「{title}」',
   handoffPick: '选择交接',
   handoffClear: '移除交接',
@@ -955,6 +967,8 @@ const EN: Dict = {
   clearWorkspace: 'Clear the workspace',
   clearSession: 'Clear the session (keep the workspace, switch to New)',
   tasksZone: 'Tasks',
+  collapseAll: 'Collapse all',
+  collapseAllHint: 'Fold every task card’s reply',
   handoffChip: 'Handoff · "{title}"',
   handoffPick: 'Pick a handoff',
   handoffClear: 'Clear the handoff',
@@ -1993,6 +2007,8 @@ class Board {
   /** Card the panel should scroll to after the last action, with a fresh nonce. */
   private focus: FocusTarget | null = null
   private focusNonce = 0
+  /** Nonce the panel folds every card's reply on; see `collapseReplies`. */
+  private replyFold = 0
   /** Blank Session per workspace used for candidate queries and then the dispatch. */
   private readonly draftSessions = new Map<string, string>()
   private readonly draftCreating = new Map<string, Promise<string | null>>()
@@ -2033,6 +2049,18 @@ class Board {
     this.ui = { ...this.ui, filedCollapsed: collapsed }
     this.emit()
     this.save()
+  }
+
+  /**
+   * Fold the reply body of every card at once.
+   *
+   * Each card owns whether its answers are open, so the request travels as a
+   * nonce: every card folds on a value it has not seen, and a later dispatch
+   * still folds only the cards around the one the user just acted on.
+   */
+  collapseReplies(): void {
+    this.replyFold += 1
+    this.emit()
   }
 
   /**
@@ -2159,7 +2187,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+    const signature = `${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}`
     }).join(';')}`
@@ -2178,6 +2206,7 @@ class Board {
       ...(this.permissions === null ? {} : { permissions: this.permissions }),
       ...(this.permissionDefault.length === 0 ? {} : { permissionDefault: this.permissionDefault }),
       ...(this.focus === null ? {} : { focus: this.focus }),
+      ...(this.replyFold === 0 ? {} : { replyFold: this.replyFold }),
     }
     for (const listener of this.listeners) {
       try {
@@ -4487,6 +4516,29 @@ const CSS = `
   line-height: 16px;
 }
 .db-zone-note { min-width: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A control that acts on the whole list sits beside the count, not with the
+   right-edge search and filter: it belongs to the items, not to finding one. */
+.db-zone-lead { display: inline-flex; flex: none; align-items: center; }
+.db-fold-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 8px 2px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, color .16s ease;
+}
+.db-fold-all:hover:not(:disabled) { border-color: var(--dsw-alias-border-l4); background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-fold-all:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.db-fold-all:disabled { opacity: .5; cursor: default; }
+.db-fold-all svg { flex: none; opacity: .85; }
 /* Search and filter controls sit at the right edge of every zone header, so
    the three sections read as one column of the same header. */
 .db-search {
@@ -5288,7 +5340,7 @@ const CSS = `
   color: inherit;
   font: inherit;
   line-height: 1.55;
-  padding: 7px 10px;
+  padding: var(--db-input-inset-y, 7px) var(--db-input-inset-x, 10px);
   outline: none;
 }
 .db-ta:focus { border-color: var(--dsw-alias-state-business-primary); }
@@ -5409,8 +5461,88 @@ const CSS = `
   color: inherit;
   font: inherit;
   line-height: 1.55;
-  padding: 2px 0;
+  padding: var(--db-input-inset-y, 2px) var(--db-input-inset-x, 0px);
 }
+/* The board's text boxes are contenteditable editors now, so the surface has to
+   carry what a textarea gave for free: scroll instead of growing, and room for
+   the inline quote blocks. */
+.db-input-box {
+  position: relative;
+  /* The surface's own text insets, declared once: the framed boxes use them for
+     their padding and the empty-state placeholder uses them for its position, so
+     the prompt sits exactly where the first typed character will. */
+  --db-input-inset-x: 10px;
+  --db-input-inset-y: 7px;
+}
+/* A box whose surface sits flush inside a card of its own, like the composer. */
+.db-input-box.is-flush { --db-input-inset-x: 0px; --db-input-inset-y: 2px; }
+.db-input { overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+.db-input p { margin: 0; }
+.db-input:focus { outline: none; }
+.db-input-placeholder {
+  position: absolute;
+  top: var(--db-input-inset-y, 7px);
+  left: var(--db-input-inset-x, 10px);
+  right: var(--db-input-inset-x, 10px);
+  color: var(--dsw-alias-label-tertiary);
+  line-height: 1.55;
+  pointer-events: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* One quoted excerpt, sitting where it will be sent from. */
+.db-quote-block {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  padding: 3px 8px;
+  border-left: 2px solid var(--dsw-alias-state-business-primary);
+  border-radius: var(--dsw-radius-xs, 3px);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.db-quote-block-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-quote-block-x {
+  flex: none;
+  border: none;
+  background: none;
+  padding: 0 2px;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  line-height: 1.1;
+  opacity: .55;
+}
+.db-quote-block-x:hover { opacity: 1; color: var(--dsw-alias-label-primary); }
+/* One picked reference, session, workspace, skill, or command inside the draft. */
+.db-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 260px;
+  margin: 0 1px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 12px;
+  line-height: 19px;
+  vertical-align: baseline;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.db-chip:hover { background: var(--dsw-alias-state-business-tertiary); }
+.db-chip.is-session { color: var(--dsw-alias-label-secondary); }
+.db-chip.is-workspace { color: var(--dsw-alias-label-secondary); }
+.db-chip.is-command { color: var(--dsw-alias-label-secondary); font-family: var(--dsw-font-mono, ui-monospace, monospace); }
+.db-chip.is-skill { color: var(--dsw-alias-label-secondary); }
 .db-composer-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
 /* Attach circle: the Session composer's own control — 28px, selector fill,
    primary glyph — so the row opens the way the composer above it does. */
@@ -5920,50 +6052,20 @@ const CSS = `
   width: 100%;
   box-sizing: border-box;
   margin-top: 7px;
-  padding: 7px 10px;
+  padding: var(--db-input-inset-y, 7px) var(--db-input-inset-x, 10px);
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-base);
   color: inherit;
   font: inherit;
   font-size: 12.5px;
+  line-height: 1.55;
   outline: none;
 }
 .db-q-custom:focus { border-color: var(--dsw-alias-state-business-primary); }
 .db-q-pager { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
 /* Quoted excerpts travel above the box they belong to: the chip is the shell's
    own, so a quote made on a card is removed the same way it is inside a Session. */
-.db-quote-rail { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; margin: 0 0 6px; }
-.db-quote-fallback {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  padding: 2px 4px 2px 7px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-overlay);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 11px;
-}
-.db-quote-fallback-text { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.db-quote-fallback-x {
-  flex: none;
-  width: 15px;
-  height: 15px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: 0;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary);
-  font: inherit;
-  line-height: 1;
-  cursor: pointer;
-}
-.db-quote-fallback-x:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 /* The pill is fixed to the viewport and portaled to <body>: a card clips its own
    box, so an in-flow button would be cut at the card edge. */
 .db-quote-pill-wrap { position: fixed; z-index: 60; display: inline-flex; pointer-events: auto; }
@@ -6351,6 +6453,15 @@ const CSS = `
 @keyframes db-dialog-out { from { opacity: 1; transform: none } to { opacity: 0; transform: translateY(6px) scale(.99) } }
 @media (max-width: 1180px) {
   .db-zone-note { display: none; }
+}
+/* A narrow panel keeps the control as an icon: the label is what takes the room
+   the search box needs. Below the last breakpoint even the icon gives way. */
+@media (max-width: 700px) {
+  .db-fold-all-label { display: none; }
+  .db-fold-all { padding: 2px 5px; }
+}
+@media (max-width: 540px) {
+  .db-zone-lead { display: none; }
 }
 @media (max-width: 860px) {
   .db-zone, .db-folders { padding-left: 16px; padding-right: 16px; }
@@ -6745,9 +6856,9 @@ function QuestionSteps(props: {
   const [index, setIndex] = useState(0)
   const [selected, setSelected] = useState<Record<string, string[]>>({})
   const [custom, setCustom] = useState<Record<string, string>>({})
-  // Quotes belong to the question they were taken for: a batch asks several
-  // things and one excerpt usually answers only one of them.
-  const [quotes, setQuotes] = useState<Record<string, QuoteDraft[]>>({})
+  // Each question keeps its own draft; the editor is keyed by question id, so
+  // switching back restores what that answer already holds.
+  const answerInput = useRef<BoardInputHandle | null>(null)
   const [openDetail, setOpenDetail] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -6760,7 +6871,7 @@ function QuestionSteps(props: {
     if (current === undefined) return
     const id = String(current.id)
     const take = (text: string): boolean => {
-      setQuotes(previous => ({ ...previous, [id]: [...previous[id] ?? [], { id: newId(), text }] }))
+      answerInput.current?.insertQuote(text)
       return true
     }
     quoteSink.current = take
@@ -6772,14 +6883,12 @@ function QuestionSteps(props: {
   if (current === undefined) return null
 
   const active = selected[current.id] ?? []
-  const activeQuotes = quotes[current.id] ?? []
   const multi = current?.multiSelect === true
   const options: any[] = Array.isArray(current?.options) ? current.options : []
   const detail = typeof current?.detail === 'string' ? current.detail : ''
   const answered = (question: any): boolean =>
     (selected[question?.id]?.length ?? 0) > 0
     || (custom[question?.id] ?? '').trim().length > 0
-    || (quotes[question?.id]?.length ?? 0) > 0
   const allAnswered = total > 0 && questions.every(answered)
 
   const pick = (label: string): void => {
@@ -6795,9 +6904,8 @@ function QuestionSteps(props: {
   const submit = (): void => {
     if (!allAnswered || busy) return
     const batch = questions.map((question) => {
-      // A quoted answer travels as Markdown ahead of what was typed, exactly
-      // like a quoted prompt in the composer.
-      const text = composeQuoted(quotes[question.id] ?? [], custom[question.id] ?? '')
+      // A quoted answer already sits inside the draft as a blockquote block.
+      const text = (custom[question.id] ?? '').trim()
       const picks = selected[question.id] ?? []
       return { id: String(question.id), selected: picks, ...(text.length > 0 ? { custom: text } : {}) }
     })
@@ -6840,17 +6948,18 @@ function QuestionSteps(props: {
           ))}
         </div>
       ) : null}
-      <QuoteTray
-        quotes={activeQuotes}
-        t={t}
-        onRemove={id => setQuotes(previous => ({ ...previous, [current.id]: activeQuotes.filter(quote => quote.id !== id) }))}
-      />
-      <input
-        className="db-q-custom"
-        value={custom[current.id] ?? ''}
+      <BoardInput
+        key={String(current.id)}
+        ref={answerInput}
+        initialText={custom[current.id] ?? ''}
         placeholder={t('answerCustom')}
-        onChange={event => setCustom(previous => ({ ...previous, [current.id]: event.target.value }))}
-        onKeyDown={(event) => { if (event.key === 'Enter' && last) submit() }}
+        label={t('answerCustom')}
+        className="db-q-custom db-input"
+        boxClassName="db-input-box"
+        minHeight={38}
+        removeQuoteLabel={t('quoteRemove')}
+        onChange={value => setCustom(previous => ({ ...previous, [current.id]: value }))}
+        onSubmit={() => { if (last) submit() }}
       />
       <div className="db-q-pager">
         {index > 0 ? (
@@ -7738,31 +7847,6 @@ function AttachmentTray(props: { items: readonly OutgoingAttachment[]; t: Locale
  * the conversation composer renders, so a quote made on a card is removable the
  * same way it would be inside a Session.
  */
-function QuoteChip(props: { text: string; label: string; onRemove: () => void }) {
-  const { text, label, onRemove } = props
-  const Shared = primitives?.QuotePreview
-  if (Shared !== undefined) return <Shared text={text} removal={{ label, onRemove }} />
-  return (
-    <span className="db-quote-fallback">
-      <span className="db-quote-fallback-text" title={text}>{text}</span>
-      <button type="button" className="db-quote-fallback-x" aria-label={label} title={label} onClick={onRemove}>×</button>
-    </span>
-  )
-}
-
-/** The quotes a draft carries, above the box they will travel with. */
-function QuoteTray(props: { quotes: readonly QuoteDraft[]; t: Locale; onRemove: (id: string) => void }) {
-  const { quotes, t, onRemove } = props
-  if (quotes.length === 0) return null
-  return (
-    <div className="db-quote-rail">
-      {quotes.map(quote => (
-        <QuoteChip key={quote.id} text={quote.text} label={t('quoteRemove')} onRemove={() => onRemove(quote.id)} />
-      ))}
-    </div>
-  )
-}
-
 /**
  * Viewport rect of a selection's last line.
  *
@@ -8019,7 +8103,9 @@ function TasksGlyph({ size = 13 }: { size?: number }) {
  * controls the zone puts at its right edge.
  *
  * A zone that cannot collapse renders the same geometry as static text, so the
- * sections share one axis and one height.
+ * sections share one axis and one height. `lead` sits beside the title, where a
+ * control that acts on the listed items belongs, instead of the right edge with
+ * the search and filter controls.
  */
 function ZoneHead(props: {
   title: string
@@ -8028,9 +8114,11 @@ function ZoneHead(props: {
   collapsed?: boolean
   onToggle?: () => void
   note?: string
+  /** Control rendered right after the count, before the flexible gap. */
+  lead?: React.ReactNode
   children?: React.ReactNode
 }) {
-  const { title, count, glyph, collapsed, onToggle, note, children } = props
+  const { title, count, glyph, collapsed, onToggle, note, lead, children } = props
   const content = (
     <>
       {onToggle ? (
@@ -8050,6 +8138,7 @@ function ZoneHead(props: {
       ) : (
         <span className="db-zone-static">{content}</span>
       )}
+      {lead === undefined ? null : <span className="db-zone-lead">{lead}</span>}
       <span className="db-spacer" />
       {note ? <span className="db-zone-note">{note}</span> : null}
       {children}
@@ -9259,6 +9348,8 @@ function ThreadCard(props: {
   suggestNewAbove: number
   /** Card the user just acted on; only that one scrolls and keeps its answers open. */
   focus: FocusTarget | null
+  /** Zone-wide fold signal; a value this card has not seen folds its answers. */
+  replyFold: number
   /** Open one file the card's answer names, in the panel's own viewer. */
   onPreviewFile: (thread: Thread, turn: Turn, path: string, line?: number) => void
   onSelectWorkspace: (workspaceId: string) => void
@@ -9267,7 +9358,7 @@ function ThreadCard(props: {
   /** Send one quoted excerpt to the panel composer, when this card's box is closed. */
   onQuote: (text: string) => void
 }) {
-  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props
+  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, replyFold, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props
   const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined
   const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault)
   const replyPermissionCurrent = permissionOf(sessions, thread.sessionId)
@@ -9284,7 +9375,9 @@ function ThreadCard(props: {
   const draft = useAttachmentDraft(board, t, savedReply?.attachments)
   const [replying, setReplying] = useState(savedReply?.open === true)
   const [replyText, setReplyText] = useState(savedReply?.text ?? '')
-  const [replyQuotes, setReplyQuotes] = useState<QuoteDraft[]>(savedReply?.quotes ?? [])
+  // A draft saved before quotes lived inside the editor kept them beside the
+  // text; seeding the composed string keeps that draft intact on restore.
+  const replySeed = useRef(composeQuoted(savedReply?.quotes ?? [], savedReply?.text ?? '')).current
   const [replyModel, setReplyModel] = useState(savedReply?.model ?? '')
   const [replyEffort, setReplyEffort] = useState(savedReply?.effort ?? '')
   const [replyPermission, setReplyPermission] = useState(savedReply?.permission ?? '')
@@ -9295,7 +9388,7 @@ function ThreadCard(props: {
   const forkTrigger = useRef<HTMLButtonElement | null>(null)
   /** The card owns the quote gesture: its text is outside the conversation transcript. */
   const cardRef = useRef<HTMLElement | null>(null)
-  const replyRef = useRef<HTMLTextAreaElement | null>(null)
+  const replyInput = useRef<BoardInputHandle | null>(null)
   /** Sink the open question box lends the card; see `quoteFromCard`. */
   const answerQuote = useRef<((text: string) => boolean) | null>(null)
   const focused = focus !== null && focus.threadId === thread.id
@@ -9318,23 +9411,23 @@ function ThreadCard(props: {
     return flashFocus(node)
   }, [focused, focus])
   // Every other card folds its answers: the new dispatch is what the panel is
-  // about now, and a page of open replies buries it.
-  const foldAnswers = focus === null || focused ? 0 : focus.nonce
+  // about now, and a page of open replies buries it. The zone-wide control
+  // raises `replyFold`, which folds this card too.
+  const foldAnswers = Math.max(focus === null || focused ? 0 : focus.nonce, replyFold)
   useEffect(() => {
-    if (replyText.trim().length === 0 && draft.attachments.length === 0 && replyQuotes.length === 0 && !replying) {
+    if (replyText.trim().length === 0 && draft.attachments.length === 0 && !replying) {
       board.clearDraft(replyDraftKey)
       return
     }
     board.saveDraft(replyDraftKey, {
       text: replyText,
       attachments: draft.attachments,
-      quotes: replyQuotes,
       open: replying,
       model: replyModel,
       effort: replyEffort,
       permission: replyPermission,
     })
-  }, [board, replyDraftKey, replyText, draft.attachments, replyQuotes, replying, replyModel, replyEffort, replyPermission])
+  }, [board, replyDraftKey, replyText, draft.attachments, replying, replyModel, replyEffort, replyPermission])
   const context = contextOf(session)
   // Queued turns wait in their own strip; only turns that left the queue are
   // cards. A card whose every turn is still queued (the first dispatch before
@@ -9392,16 +9485,15 @@ function ThreadCard(props: {
     board.adoptSessionTitle(thread, liveSessionTitle)
   }, [board, thread, liveSessionTitle])
 
-  const replyBody = composeQuoted(replyQuotes, replyText)
+  const replyBody = replyText
   const sendReply = async (): Promise<void> => {
     if (replySending || (replyBody.length === 0 && draft.attachments.length === 0)) return
     const text = replyBody
-    const quotes = replyQuotes
     const attachments = draft.attachments
     const controls = { model: replyModel, effort: replyEffort, permission: replyPermission }
     setReplySending(true)
     setReplyText('')
-    setReplyQuotes([])
+    replyInput.current?.setText('')
     setReplyModel('')
     setReplyEffort('')
     setReplyPermission('')
@@ -9413,8 +9505,8 @@ function ThreadCard(props: {
     } catch (error: any) {
       // A rejected model or permission happens before the turn exists, so the
       // draft and the picked controls come back for another try.
-      setReplyText(replyText)
-      setReplyQuotes(quotes)
+      setReplyText(text)
+      replyInput.current?.setText(text)
       setReplyModel(controls.model)
       setReplyEffort(controls.effort)
       setReplyPermission(controls.permission)
@@ -9450,8 +9542,8 @@ function ThreadCard(props: {
     // modal in practice), then this card's reply box, then the composer.
     if (answerQuote.current !== null && answerQuote.current(text)) return
     if (replying) {
-      setReplyQuotes(list => [...list, { id: newId(), text }])
-      replyRef.current?.focus()
+      replyInput.current?.insertQuote(text)
+      replyInput.current?.focus()
       return
     }
     onQuote(text)
@@ -9644,21 +9736,19 @@ function ThreadCard(props: {
 
       {replying ? (
         <div className="db-reply" onDragOver={event => event.preventDefault()} onDrop={draft.onDrop}>
-          <QuoteTray quotes={replyQuotes} t={t} onRemove={id => setReplyQuotes(list => list.filter(quote => quote.id !== id))} />
-          <textarea
-            ref={replyRef}
-            className="db-ta"
-            rows={3}
-            value={replyText}
+          <BoardInput
+            ref={replyInput}
+            initialText={replySeed}
             placeholder={t('replyPlaceholder')}
-            onChange={event => setReplyText(event.target.value)}
-            onPaste={draft.onPaste}
-            onKeyDown={event => {
-              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                event.preventDefault()
-                sendReply()
-              }
-            }}
+            label={t('replyPlaceholder')}
+            className="db-input db-ta"
+            boxClassName="db-input-box"
+            minHeight={62}
+            onChange={setReplyText}
+            removeQuoteLabel={t('quoteRemove')}
+            onSubmit={() => { void sendReply() }}
+            onFiles={files => draft.addFiles(files)}
+            disabled={replySending}
           />
           <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
           <div className="db-actions" style={{ marginTop: 0 }}>
@@ -9678,7 +9768,7 @@ function ThreadCard(props: {
               onPermission={setReplyPermission}
             />
             <button className="db-btn is-primary" disabled={replySending || (replyBody.length === 0 && draft.attachments.length === 0)} onClick={sendReply}>{t('reply')}</button>
-            <button className="db-btn" onClick={() => { setReplying(false); setReplyText(''); setReplyQuotes([]); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear() }}>{t('close')}</button>
+            <button className="db-btn" onClick={() => { setReplying(false); setReplyText(''); replyInput.current?.setText(''); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear() }}>{t('close')}</button>
           </div>
         </div>
       ) : null}
@@ -10485,8 +10575,10 @@ function Composer(props: {
   const [pickerOpen, setPickerOpen] = useState(false)
   const [handoffOpen, setHandoffOpen] = useState(false)
   const draft = useAttachmentDraft(board, t, savedComposer?.attachments)
-  const [quotes, setQuotes] = useState<QuoteDraft[]>(savedComposer?.quotes ?? [])
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  // A draft saved before quotes lived inside the editor kept them beside the
+  // text; seeding the composed string keeps that draft intact on restore.
+  const composerSeed = useRef(composeQuoted(savedComposer?.quotes ?? [], savedComposer?.text ?? '')).current
+  const composerInput = useRef<BoardInputHandle | null>(null)
   const lastWorkspace = useRef(workspaceId)
 
   const workspace = workspaces.find(item => item.workspaceId === workspaceId)
@@ -10504,13 +10596,22 @@ function Composer(props: {
     return () => document.removeEventListener('mousedown', close)
   }, [pickerOpen, handoffOpen])
 
+  // The draft state is the source of truth the send path reads, so any change
+  // made outside the editor (a sent draft, a stripped `@` token, a restored
+  // record) has to reach the editor too. A no-op while the user is typing,
+  // because the editor already reports exactly this string.
+  useEffect(() => {
+    const handle = composerInput.current
+    if (handle === null) return
+    if (handle.text() !== text) handle.setText(text)
+  }, [text])
+
   // A card hands over quoted text when its own reply box is closed. The nonce
   // makes the same excerpt quotable twice, and focus stays here so the user can
   // keep typing the ask it belongs to.
   useEffect(() => {
     if (quote === null) return
-    setQuotes(list => [...list, { id: newId(), text: quote.text }])
-    textareaRef.current?.focus()
+    composerInput.current?.insertQuote(quote.text)
   }, [quote])
 
   // A file reference is relative to the workspace it was picked in; after a
@@ -10531,7 +10632,7 @@ function Composer(props: {
   // Keep the draft current on every edit. The idle check keeps a composer that
   // was never used from leaving an empty draft behind.
   useEffect(() => {
-    const idle = text.trim().length === 0 && draft.attachments.length === 0 && quotes.length === 0
+    const idle = text.trim().length === 0 && draft.attachments.length === 0
       && targetSessionId.length === 0 && mode === settings.defaultMode
       && agentChoice.length === 0 && handoff.status === 'idle'
     if (idle) {
@@ -10541,7 +10642,6 @@ function Composer(props: {
     board.saveDraft('composer', {
       text,
       attachments: draft.attachments,
-      quotes,
       mode,
       targetSessionId,
       model: modelChoice,
@@ -10550,7 +10650,7 @@ function Composer(props: {
       agent: agentChoice,
       ...(handoff.status === 'ready' ? { handoff: { source: handoff.source, text: handoff.text } } : {}),
     })
-  }, [board, text, draft.attachments, quotes, mode, targetSessionId, modelChoice, modelEffort, permissionChoice, agentChoice, handoff, settings.defaultMode])
+  }, [board, text, draft.attachments, mode, targetSessionId, modelChoice, modelEffort, permissionChoice, agentChoice, handoff, settings.defaultMode])
 
   // A restored target can name a Session that no longer exists; drop it once
   // the list is loaded instead of dispatching into nothing.
@@ -10723,7 +10823,7 @@ function Composer(props: {
         void loadHandoff(source)
       }
     }
-    window.requestAnimationFrame(() => { textareaRef.current?.focus() })
+    window.requestAnimationFrame(() => { composerInput.current?.focus() })
   }, [prefill?.nonce])
 
   const hashItems = useMemo<MentionItem[]>(() => {
@@ -10886,12 +10986,7 @@ function Composer(props: {
       quoted: trigger.quoted === true,
     })
     setTriggerIndex(0)
-    window.requestAnimationFrame(() => {
-      const element = textareaRef.current
-      if (!element) return
-      element.focus()
-      element.setSelectionRange(trigger.start + insertion.length, trigger.start + insertion.length)
-    })
+    composerInput.current?.focus()
   }
 
   const pickTrigger = async (picked: TriggerItem): Promise<void> => {
@@ -10899,18 +10994,22 @@ function Composer(props: {
     const start = trigger.start
     const caret = trigger.caret
     const close = (): void => { setTrigger(null); setTriggerIndex(0) }
-    const replace = (insertion: string): string => {
-      const next = text.slice(0, start) + insertion + text.slice(caret)
-      setText(next)
+    /** Replace the typed token with one atomic chip carrying the same text. */
+    const replaceChip = (insertion: string, chip: InlineChip): string => {
+      const paragraph = composerInput.current?.paragraph()
+      const before = paragraph?.text.slice(0, start) ?? ''
+      const after = paragraph?.text.slice(caret) ?? ''
+      composerInput.current?.replaceWithChip(start, caret, chip)
       close()
-      window.requestAnimationFrame(() => {
-        const element = textareaRef.current
-        if (!element) return
-        element.focus()
-        const position = start + insertion.length
-        element.setSelectionRange(position, position)
-      })
-      return next
+      return `${before}${insertion}${after}`
+    }
+    const replaceText = (insertion: string): string => {
+      const paragraph = composerInput.current?.paragraph()
+      const before = paragraph?.text.slice(0, start) ?? ''
+      const after = paragraph?.text.slice(caret) ?? ''
+      composerInput.current?.replaceWithText(start, caret, insertion)
+      close()
+      return `${before}${insertion}${after}`
     }
     if (picked.kind === 'file') {
       const mentionText = fileMentionText(picked.path, picked.fileKind, trigger.quoted === true)
@@ -10918,29 +11017,21 @@ function Composer(props: {
       if (picked.fileKind === 'directory') {
         // A directory is a scope, not a reference: keep the menu open and
         // replace the token with `@dir/` so the next pass lists its children.
-        const next = text.slice(0, start) + mentionText + text.slice(caret)
-        setText(next)
-        setTrigger({
-          kind: '@',
-          start,
-          caret: start + mentionText.length,
-          query: `${picked.path}/`,
-          quoted: mentionText.startsWith('@"'),
-        })
+        // The rewritten token re-scans as `@dir/`, so the menu stays open on
+        // that directory without a second source of truth for the query.
+        composerInput.current?.replaceWithText(start, caret, mentionText)
         setTriggerIndex(0)
-        window.requestAnimationFrame(() => {
-          const element = textareaRef.current
-          if (!element) return
-          element.focus()
-          element.setSelectionRange(start + mentionText.length, start + mentionText.length)
-        })
         return
       }
-      replace(mentionText)
+      replaceChip(mentionText, {
+        kind: 'file',
+        text: mentionText,
+        label: picked.path.split('/').at(-1) ?? picked.path,
+      })
       return
     }
     if (picked.kind === 'skill') {
-      replace(`/${picked.name} `)
+      replaceChip(`/${picked.name} `, { kind: 'skill', text: `/${picked.name} `, label: `/${picked.name}` })
       return
     }
     if (picked.kind === 'command') {
@@ -10951,17 +11042,17 @@ function Composer(props: {
       // Client-side commands open the panel's own control; they never create a
       // card and never travel to the Host as text.
       if (picked.name === 'model') {
-        replace('')
+        replaceText('')
         openPanelPicker('model')
         return
       }
       if (picked.name === 'file') {
-        replace('')
+        replaceText('')
         draft.pick()
         return
       }
       if (picked.name === 'permission') {
-        replace('')
+        replaceText('')
         openPanelPicker('permission')
         return
       }
@@ -10976,7 +11067,7 @@ function Composer(props: {
           board.notify(t('commandNeedsWorkspace'))
           return
         }
-        const next = replace('')
+        const next = replaceText('')
         try {
           const result = await board.executeCommand(sessionId, `/${picked.name}`, draft.attachments)
           if (result.length > 0) board.notify(result)
@@ -10986,12 +11077,12 @@ function Composer(props: {
         }
         return
       }
-      replace(`/${picked.name} `)
+      replaceChip(`/${picked.name} `, { kind: 'command', text: `/${picked.name} `, label: `/${picked.name}` })
       return
     }
-    // `#` still chooses the dispatch target.
+    // `#` still chooses the dispatch target, and leaves no token behind.
     const next = text.slice(0, start) + text.slice(caret)
-    setText(next)
+    composerInput.current?.replaceWithText(start, caret, '')
     close()
     if (picked.kind === 'session') {
       // A Session already names its workspace, and picking it means continue.
@@ -11004,12 +11095,7 @@ function Composer(props: {
       setTargetSessionId('')
       setMode('new')
     }
-    window.requestAnimationFrame(() => {
-      const element = textareaRef.current
-      if (!element) return
-      element.focus()
-      element.setSelectionRange(start, start)
-    })
+    composerInput.current?.focus()
   }
 
   /**
@@ -11034,14 +11120,17 @@ function Composer(props: {
   }
 
   const send = async (): Promise<void> => {
-    const typed = text.trim()
-    // Quotes lead the prompt; a command line stays command-only, because the
-    // Host parses the first token and a blockquote in front would hide it.
-    const task = composeQuoted(quotes, typed)
+    // Quotes already sit inside the draft as blockquote blocks, so this string
+    // is the whole prompt; a command line stays command-only because the Host
+    // parses its first token.
+    const task = text.trim()
+    const typed = task
     if (sending || !workspace) return
     if (task.length === 0 && draft.attachments.length === 0) return
     const attachments = draft.attachments
-    const quoted = quotes
+    // A command line is never a quoted prompt: the quote block would hide the
+    // command from the Host's first-token parse.
+    const quoted = text.startsWith('> ') ? [task] : []
     setSending(true)
     try {
       if (quoted.length === 0 && typed.startsWith('/')) {
@@ -11123,7 +11212,6 @@ function Composer(props: {
       // draft so the text, pasted images, and the brief cannot be sent twice:
       // the next dispatch starts from no handoff unless the user picks one.
       setText('')
-      setQuotes([])
       setTrigger(null)
       draft.clear()
       board.clearDraft('composer')
@@ -11156,7 +11244,7 @@ function Composer(props: {
   const canSend = Boolean(workspace)
     && !sending
     && !handoffBlocked
-    && (text.trim().length > 0 || draft.attachments.length > 0 || quotes.length > 0)
+    && (text.trim().length > 0 || draft.attachments.length > 0)
     && (mode === 'new' || Boolean(targetSessionId || autoTarget))
 
   let hint = ''
@@ -11315,29 +11403,25 @@ function Composer(props: {
             ) : null}
           </span>
         ) : null}
-        <QuoteTray quotes={quotes} t={t} onRemove={id => setQuotes(list => list.filter(item => item.id !== id))} />
         <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
-        <textarea
-          ref={textareaRef}
-          className="db-composer-ta"
-          rows={2}
-          value={text}
+        <BoardInput
+          ref={composerInput}
+          initialText={composerSeed}
           placeholder={t('composerPlaceholder')}
-          onPaste={draft.onPaste}
-          onChange={event => {
-            const value = event.target.value
+          label={t('composerPlaceholder')}
+          className="db-composer-ta db-input"
+          boxClassName="db-input-box is-flush"
+          minHeight={52}
+          removeQuoteLabel={t('quoteRemove')}
+          onChange={(value, _caret, paragraph) => {
             setText(value)
-            // An IME composition owns the keystrokes; opening a candidate menu
-            // on a half-composed character is the native composer's own rule.
-            if ((event.nativeEvent as InputEvent).isComposing) {
-              setTrigger(null)
-              setTriggerIndex(0)
-              return
-            }
-            const caret = event.target.selectionStart ?? value.length
-            setTrigger(findTrigger(value, caret))
+            // A candidate token can only be typed in the paragraph being
+            // edited, so the menu reads that paragraph, not the whole draft.
+            setTrigger(paragraph === null ? null : findTrigger(paragraph.text, paragraph.caret))
             setTriggerIndex(0)
           }}
+          onSubmit={send}
+          onFiles={files => draft.addFiles(files)}
           onKeyDown={event => {
             if (trigger) {
               if (event.key === 'ArrowDown') {
@@ -11700,6 +11784,8 @@ function Panel(props: any) {
   // The card the user just dispatched into, or restored: it is scrolled into
   // view and every other card folds its answers.
   const focus = snapshot.focus ?? null
+  /** Zone-wide fold signal behind the header's 收起全部 control. */
+  const replyFold = snapshot.replyFold ?? 0
   const workspaces: WorkspaceRow[] = workspacesSnapshot?.items ?? []
   const threads = snapshot.threads
   // Filing moves a card out of the feed; the folder strip above keeps it.
@@ -11869,6 +11955,22 @@ function Panel(props: any) {
           title={t('tasksZone')}
           count={visibleThreads.length}
           glyph={<TasksGlyph />}
+          lead={(
+            <button
+              type="button"
+              className="db-fold-all"
+              title={t('collapseAllHint')}
+              aria-label={t('collapseAll')}
+              disabled={visibleThreads.length === 0}
+              onClick={() => board.collapseReplies()}
+            >
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="m7 15 5-5 5 5" />
+                <path d="m7 10 5-5 5 5" />
+              </svg>
+              <span className="db-fold-all-label">{t('collapseAll')}</span>
+            </button>
+          )}
         >
           <StatusTally t={t} running={tally.running} waiting={tally.waiting} done={tally.done} failed={tally.failed} stopped={tally.stopped} />
           <SearchBox value={taskQuery} placeholder={t('taskSearch')} clearLabel={t('searchClear')} onChange={setTaskQuery} />
@@ -11901,6 +12003,7 @@ function Panel(props: any) {
               permissionDefault={snapshot.permissionDefault ?? ''}
               suggestNewAbove={settings.suggestNewAbove}
               focus={focus}
+              replyFold={replyFold}
               onPreviewFile={(card, turn, path, line) => {
                 if (!card.sessionId) return
                 setPreview({

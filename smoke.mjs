@@ -44,6 +44,43 @@ global.Event = window.Event
 global.File = window.File
 global.FileReader = window.FileReader
 global.Blob = window.Blob
+// The editor drives itself from DOM mutation records, needs the node filter for
+// its selection walks, and reads the document selection; jsdom has all of them,
+// but only on the window object.
+global.MutationObserver = window.MutationObserver
+global.NodeFilter = window.NodeFilter
+global.DOMParser = window.DOMParser
+global.Range = window.Range
+global.InputEvent = window.InputEvent
+// The editor's paste handler tests `event instanceof ClipboardEvent`, and jsdom
+// exposes no such global, so the check throws before it reads the payload. The
+// paste events this harness dispatches are plain `Event`s, which keeps files on
+// the box's own handler instead of the editor's text insertion.
+class JsdomClipboardEvent extends window.Event {}
+global.ClipboardEvent = JsdomClipboardEvent
+window.ClipboardEvent = JsdomClipboardEvent
+global.getSelection = () => window.getSelection()
+global.getComputedStyle = window.getComputedStyle.bind(window)
+// Lexical asks the node under the caret for its rect while restoring a
+// selection; jsdom implements that on elements only, so a text node would throw.
+// Lexical writes the caret back into the DOM selection; jsdom has no
+// setBaseAndExtent, so without this the DOM selection stays where it was and
+// the next sync drags the model's caret back to it.
+const selectionProto = Object.getPrototypeOf(window.getSelection())
+if (typeof selectionProto.setBaseAndExtent !== 'function') {
+  selectionProto.setBaseAndExtent = function setBaseAndExtent(baseNode, baseOffset, extentNode, extentOffset) {
+    const range = window.document.createRange()
+    range.setStart(baseNode, baseOffset)
+    range.setEnd(extentNode, extentOffset)
+    this.removeAllRanges()
+    this.addRange(range)
+  }
+}
+if (typeof window.Node.prototype.getBoundingClientRect !== 'function') {
+  window.Node.prototype.getBoundingClientRect = function getBoundingClientRect() {
+    return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 }
+  }
+}
 global.IS_REACT_ACT_ENVIRONMENT = true
 // React's change-event polyfill probes the IE-only attachEvent API once an input
 // is focused; jsdom has no such API, so stub it to keep the run's stderr clean.
@@ -774,6 +811,7 @@ function interpolate(key, params) {
     folderSearchEmpty: '没有匹配的已收纳任务', pagePrev: '上一页', pageNext: '下一页',
     pageOf: '第 {page} / {total} 页', fileAway: '收纳', fileAwayHint: '收进「{title}」的文件夹',
     filedTag: '已收纳', tasksZone: '任务', tasksCount: '{n} 个任务',
+    collapseAll: '收起全部', collapseAllHint: '收起所有任务卡的回复',
     handoffChip: '交接 ·「{title}」', handoffPick: '选择交接',
     handoffSources: '可交接的会话', handoffEmpty: '还没有可交接的会话',
     handoffEmptySession: '这个会话里还没有可交接的内容',
@@ -928,6 +966,12 @@ const waitFor = async (predicate, label, timeoutMs = 4000) => {
 const cards = () => [...document.querySelectorAll('.db-card')]
 const cardFor = (taskText) => cards().find(card => card.textContent.includes(taskText))
 const composerTextarea = () => document.querySelector('.db-composer-ta')
+const composerValue = () => {
+  const surface = composerTextarea()
+  // A chip renders its short face while the draft carries the full token, so
+  // the value a prompt would travel with is what the editor reports.
+  return surface?.__boardInput?.text() ?? surface?.textContent ?? ''
+}
 const firePaste = async (target, files) => {
   const event = new window.Event('paste', { bubbles: true, cancelable: true })
   Object.defineProperty(event, 'clipboardData', { value: { files } })
@@ -941,9 +985,59 @@ const fireDrop = async (target, files) => {
   await flush()
 }
 const typeInto = async (element, value) => {
+  const input = element?.__boardInput
+  if (input !== undefined) {
+    // A textarea replaced its value; the editor keeps what is already there
+    // (a quote above the caret), so text is added the way typing does.
+    await act(async () => { input.setText(value) })
+    await flush()
+    return
+  }
   await act(async () => {
     Simulate.change(element, { target: { value, selectionStart: value.length, selectionEnd: value.length } })
   })
+}
+/**
+ * Add text to a Lexical box without disturbing what is already there, which is
+ * what typing beside an inserted quote does.
+ */
+const appendIntoEditor = async (element, value) => {
+  const input = element?.__boardInput
+  if (input === undefined) throw new Error('no editor is bound to this box')
+  await act(async () => { input.append(value) })
+  await flush()
+}
+
+/**
+ * Type into a Lexical box. jsdom cannot produce contenteditable keystrokes, so
+ * the editor bound to the surface is asked to take the text; the panel still
+ * sees it through its ordinary change path.
+ */
+const typeIntoEditor = async (element, value) => {
+  const input = element?.__boardInput
+  if (input === undefined) throw new Error('no editor is bound to this box')
+  await act(async () => { input.setText(value) })
+  await flush()
+}
+/**
+ * One keystroke, the way a browser delivers it.
+ *
+ * The editor cancels the native insertion and dispatches
+ * `CONTROLLED_TEXT_INSERTION_COMMAND`; every other test here writes through the
+ * editor handle, so this is the only path that proves typing arrives at all.
+ * @returns whether the editor handled the command.
+ */
+const typeKeystroke = async (element, value) => {
+  const editor = element?.__boardEditor
+  if (editor === undefined) throw new Error('no editor is bound to this box')
+  const command = [...editor._commands.keys()].find(entry => entry?.type === 'CONTROLLED_TEXT_INSERTION_COMMAND')
+  if (command === undefined) throw new Error('the editor never registered the text insertion command')
+  let handled = false
+  await act(async () => {
+    editor.update(() => { handled = editor.dispatchCommand(command, value) }, { discrete: true })
+  })
+  await flush()
+  return handled
 }
 /** Select one element's text and let the panel's selectionchange handler run. */
 const selectIn = async (element) => {
@@ -987,6 +1081,15 @@ await click(modeButton('续接'))
 expect(!document.querySelector('.db-target-wrap'), 'continue mode without a workspace must not offer a picker')
 expect(text().includes('先选一个工作区'), 'the hint should say a workspace is needed first')
 await click(modeButton('新开'))
+
+// 0. A keystroke reaches the draft. The editor cancels the browser's own
+// insertion and dispatches its own command, so a box that answers no handler
+// for it is a box nothing can be typed into; every other test writes through
+// the editor handle and would not notice.
+await typeIntoEditor(composerTextarea(), '')
+expect(await typeKeystroke(composerTextarea(), 'x'), 'the composer should handle the browser typing command')
+expect(composerValue() === 'x', `a keystroke should reach the draft, saw ${JSON.stringify(composerValue())}`)
+await typeIntoEditor(composerTextarea(), '')
 
 // 0a. A workspace card only targets its workspace; the feed keeps every workspace.
 const wsCards = () => [...document.querySelectorAll('.db-ws-card')]
@@ -1073,7 +1176,7 @@ await waitFor(() => !document.querySelector('.db-modal-mask'), 'the dialog exit 
 await typeInto(composerTextarea(), '@')
 expect(Boolean(document.querySelector('.db-mention')), '@ should open the file menu')
 expect(text().includes('先选工作区'), '@ without a workspace should say so')
-expect(composerTextarea().value === '@', 'the @ character should stay in the task text')
+expect(composerValue() === '@', 'the @ character should stay in the task text')
 await typeInto(composerTextarea(), '')
 
 // 1. `#` lists workspaces before sessions; picking a session also picks its workspace.
@@ -1089,7 +1192,7 @@ const sessionRow = firstRows.find(row => row.textContent.includes('支付重构'
 expect(sessionRow.textContent.includes('前端骨架'), 'session row should name its workspace')
 await act(async () => { sessionRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await flush()
-expect(composerTextarea().value === '', 'mention token not removed')
+expect(composerValue() === '', 'mention token not removed')
 expect(text().includes('#前端骨架'), 'workspace chip missing after picking a session')
 expect(document.querySelector('.db-mode.is-active')?.textContent === '续接', 'picking a session should switch to 续接')
 const targetButton = () => document.querySelector('.db-target-btn')
@@ -1127,7 +1230,7 @@ expect(filePart.receiptId === 'r-1', 'file part should cite the staged receipt')
 expect(text().includes('2 个附件'), 'card should summarize what travelled with it')
 // Once the prompt is accepted the draft is the card's, not the composer's:
 // the text and the pasted/staged files must not be sendable a second time.
-await waitFor(() => composerTextarea().value === '', 'the task text should clear once dispatched')
+await waitFor(() => composerValue() === '', 'the task text should clear once dispatched')
 expect(document.querySelectorAll('.db-composer .db-attach').length === 0, 'staged attachments should clear once dispatched')
 
 // 3. A published request parks the turn it belongs to, and only that card
@@ -1254,10 +1357,10 @@ await pickOption('测试')
 await selectIn(questionCard.querySelector('.db-task'))
 await waitFor(() => Boolean(quotePill()), 'the quote action over the question card')
 await click(quotePill())
-await waitFor(() => Boolean(questionCard.querySelector('.db-q .db-quote-rail')), 'the quote to land in the answer box')
+await waitFor(() => Boolean(questionCard.querySelector('.db-q .db-quote-block')), 'the quote to land in the answer box')
 // A quote alone already answers the question.
 expect(button('提交回答').disabled === false, 'a quote should count as an answer')
-await typeInto(questionCard.querySelector('.db-q-custom'), '也请看一下引用')
+await appendIntoEditor(questionCard.querySelector('.db-q-custom'), '也请看一下引用')
 await click(button('提交回答'))
 expect(question.submitted !== null, 'the batch should be submitted')
 const submittedAnswers = question.submitted?.answers ?? []
@@ -1690,7 +1793,7 @@ const srcDirRow = atFileRows.find(row => row.textContent.trim().startsWith('src/
 expect(Boolean(srcDirRow), 'the src directory should be listed')
 await act(async () => { srcDirRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
-expect(composerTextarea().value === '@src/', `picking a directory should scope to it, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(composerValue() === '@src/', `picking a directory should scope to it, saw ${JSON.stringify(composerValue())}`)
 expect(Boolean(document.querySelector('.db-mention')), 'picking a directory must keep the menu open')
 expect(document.querySelector('.db-mention-crumb')?.textContent.includes('@src/'), 'the menu should show the current directory path')
 const srcChildren = [...document.querySelectorAll('.db-mention-item.is-file')]
@@ -1700,14 +1803,14 @@ expect(Boolean(payDirRow), 'the pay directory should be listed under src')
 expect(payDirRow.textContent.includes('src/pay/'), `a child row should show its full path, saw ${JSON.stringify(payDirRow.textContent)}`)
 await act(async () => { payDirRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
-expect(composerTextarea().value === '@src/pay/', `a deeper directory should scope again, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(composerValue() === '@src/pay/', `a deeper directory should scope again, saw ${JSON.stringify(composerValue())}`)
 expect(document.querySelector('.db-mention-crumb')?.textContent.includes('@src/pay/'), 'the crumb should follow the drill')
 const callbackRow = [...document.querySelectorAll('.db-mention-item.is-file')].find(row => row.textContent.includes('callback.ts'))
 expect(Boolean(callbackRow), 'the drilled menu should list callback.ts')
 expect(callbackRow.textContent.includes('src/pay/callback.ts'), 'the file row should show its full path')
 await act(async () => { document.querySelector('.db-mention-up').dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
-expect(composerTextarea().value === '@src/', `the up control should return one level, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(composerValue() === '@src/', `the up control should return one level, saw ${JSON.stringify(composerValue())}`)
 
 await typeInto(composerTextarea(), '@app')
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
@@ -1715,15 +1818,21 @@ const appFileRow = [...document.querySelectorAll('.db-mention-item.is-file')].fi
 expect(Boolean(appFileRow), 'the file candidate should be visible')
 await act(async () => { appFileRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await flush()
-expect(composerTextarea().value === '@src/app.ts', `@ should insert the path, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(composerValue() === '@src/app.ts', `@ should insert the path, saw ${JSON.stringify(composerValue())}`)
+// The pick is one atomic chip: it reads short, sends the whole token, and is
+// one unit to the caret.
+const fileChip = composerTextarea().querySelector('[data-chip="file"]')
+expect(Boolean(fileChip), 'a picked file should render as one chip')
+expect(fileChip.getAttribute('title') === '@src/app.ts', 'the chip should carry the token the prompt sends')
+expect(fileChip.textContent === 'app.ts', `the chip should read as the file name, saw ${JSON.stringify(fileChip.textContent)}`)
 
 await typeInto(composerTextarea(), '改一下 @src/app.ts，保留这句')
 const b2bWorkspaceCard = [...document.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('b2b-web'))
 expect(Boolean(b2bWorkspaceCard), 'the b2b workspace card should exist')
 await click(b2bWorkspaceCard)
 await flush()
-expect(!composerTextarea().value.includes('@'), `a workspace switch must drop @ references, saw ${JSON.stringify(composerTextarea().value)}`)
-expect(composerTextarea().value.includes('改一下') && composerTextarea().value.includes('保留这句'),
+expect(!composerValue().includes('@'), `a workspace switch must drop @ references, saw ${JSON.stringify(composerValue())}`)
+expect(composerValue().includes('改一下') && composerValue().includes('保留这句'),
   'a workspace switch must keep the prose')
 const frontWorkspaceCard = [...document.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('前端骨架'))
 await click(frontWorkspaceCard)
@@ -1746,7 +1855,7 @@ await act(async () => { compactRow.dispatchEvent(new window.MouseEvent('mousedow
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
 expect(calls.some(([name, sessionId, line]) => name === 'execute' && line === '/compact'),
   'picking a bare command should execute it')
-expect(composerTextarea().value === '', 'a bare command should not leave command text in the draft')
+expect(composerValue() === '', 'a bare command should not leave command text in the draft')
 
 await typeInto(composerTextarea(), '/go')
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
@@ -1754,7 +1863,7 @@ const goalRow = [...document.querySelectorAll('.db-mention-item.is-command')].fi
 expect(Boolean(goalRow), 'the goal command should be listed after filtering')
 await act(async () => { goalRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await flush()
-expect(composerTextarea().value === '/goal ', `an argued command should insert its name and a space, saw ${JSON.stringify(composerTextarea().value)}`)
+expect(composerValue() === '/goal ', `an argued command should insert its name and a space, saw ${JSON.stringify(composerValue())}`)
 
 await typeInto(composerTextarea(), '/compact')
 await act(async () => {
@@ -1763,7 +1872,7 @@ await act(async () => {
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
 expect(calls.some(([name, sessionId, line]) => name === 'execute' && line === '/compact'),
   'a typed command sent with Cmd/Ctrl+Enter should execute, not prompt')
-expect(composerTextarea().value === '', 'a typed command should clear after execution')
+expect(composerValue() === '', 'a typed command should clear after execution')
 
 await typeInto(composerTextarea(), '')
 
@@ -1913,7 +2022,7 @@ expect(turnsOf().length === 1, 'collapsing should go back to the latest turn')
 //     turn card; withdrawing it removes the row instead of leaving a tombstone.
 const replyInto = async (prompt) => {
   await click([...turnCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
-  await typeInto(turnCard.querySelector('.db-reply textarea'), prompt)
+  await typeIntoEditor(turnCard.querySelector('.db-reply .db-input'), prompt)
   const send = [...turnCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送')
   await click(send)
 }
@@ -1976,7 +2085,7 @@ expect(!unlandedCard.textContent.includes('续跑第'), 'an unlanded retry keeps
 
 // 6d3. Selecting card text offers 引用文本; the quote becomes a removable chip in
 //      the composer and travels as a Markdown blockquote ahead of the ask.
-const composerRail = () => document.querySelector('.db-composer .db-quote-rail')
+const composerRail = () => document.querySelector('.db-composer .db-quote-block')
 const quoteWorkspace = wsCards().find(card => card.textContent.includes('前端骨架'))
 // A workspace card toggles: clicking the selected one clears the target.
 if (!quoteWorkspace.classList.contains('is-selected')) await click(quoteWorkspace)
@@ -1988,12 +2097,15 @@ expect(composerRail().textContent.includes('这条没落地'), 'the chip should 
 expect(!quotePill(), 'quoting should dismiss the action')
 await click([...composerRail().querySelectorAll('button')].find(node => node.getAttribute('aria-label') === '移除引用'))
 expect(!composerRail(), 'the chip close control should remove the quote')
+// The draft a refused dispatch left behind stays in the box; start from empty
+// so this case is about a quote in an otherwise empty draft.
+await typeIntoEditor(composerTextarea(), '')
 await selectIn(unlandedCard.querySelector('.db-task'))
 await waitFor(() => Boolean(quotePill()), 'the quote action to come back')
 await click(quotePill())
 await waitFor(() => Boolean(composerRail()), 'the quote chip to come back')
 // A quote alone is enough to send: it is content, not a decoration on text.
-await typeInto(composerTextarea(), '引用测试')
+await appendIntoEditor(composerTextarea(), '引用测试')
 await click(modeButton('新开'))
 expect(button('派发').disabled === false, 'a quoted composer with a workspace should be sendable')
 const promptsBeforeQuote = promptCount()
@@ -2003,13 +2115,33 @@ expect(lastPrompt().startsWith('> 这条没落地'), `the prompt should lead wit
 expect(lastPrompt().endsWith('引用测试'), 'the ask should follow the quote')
 expect(!composerRail(), 'a sent quote leaves the composer')
 
+// 6d3b. A quote lands where the caret is, not above the whole draft: what was
+//      already written stays first and typing continues below the quote.
+await typeIntoEditor(composerTextarea(), '先说一半')
+await selectIn(unlandedCard.querySelector('.db-task'))
+await waitFor(() => Boolean(quotePill()), 'the quote action to appear for the caret check')
+await click(quotePill())
+await waitFor(() => composerValue().includes('> 这条没落地'), 'the quote to land in the composer again')
+const caretDraft = composerValue()
+expect(caretDraft.startsWith('先说一半'),
+  `the draft above the caret should stay first, saw ${JSON.stringify(caretDraft)}`)
+expect(caretDraft.includes('\n\n> 这条没落地\n\n'),
+  `the quote should stand as its own block below the caret, saw ${JSON.stringify(caretDraft)}`)
+await appendIntoEditor(composerTextarea(), '接着说')
+expect(composerValue().endsWith('接着说'), 'typing should continue below the quote at the caret')
+await typeIntoEditor(composerTextarea(), '')
+
 // 6d4. A card with its reply box open keeps the quote beside its own draft.
 const quotingReplyCard = cards().find(card => cardButton(card, '继续'))
 await click(cardButton(quotingReplyCard, '继续'))
 await selectIn(quotingReplyCard.querySelector('.db-task'))
 await waitFor(() => Boolean(quotePill()), 'the quote action to appear inside the reply card')
 await click(quotePill())
-await waitFor(() => Boolean(quotingReplyCard.querySelector('.db-reply .db-quote-rail')), 'the quote to land in the reply box')
+await waitFor(() => Boolean(quotingReplyCard.querySelector('.db-reply .db-quote-block')), 'the quote to land in the reply box')
+expect(quotingReplyCard.querySelector('.db-reply .db-quote-block').textContent.includes('这条没落地'),
+  'the reply box should show the quoted excerpt inside its own text')
+expect(quotingReplyCard.querySelector('.db-reply .db-input').textContent.includes('> 这条没落地'),
+  'the quote should already be part of the draft the box will send')
 expect(!composerRail(), 'an open reply box keeps the quote out of the composer')
 
 // 6e. A ledger written before turns existed still loads: its prompt, reply,
@@ -2212,7 +2344,7 @@ await waitFor(() => cardFor('跑着的一轮')?.getAttribute('data-status') === 
 const steerCard = cardFor('跑着的一轮')
 holdPrompts = 1
 await click([...steerCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
-await typeInto(steerCard.querySelector('.db-reply textarea'), '先按这个改')
+await typeIntoEditor(steerCard.querySelector('.db-reply .db-input'), '先按这个改')
 await click([...steerCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
 await waitFor(() => steerCard.querySelectorAll('.db-queue-row').length === 1, 'the reply to wait in the queue')
 const steerButton = () => steerCard.querySelector('.db-queue-row .db-queue-steer')
@@ -2262,19 +2394,19 @@ await firePaste(composerTextarea(), [draftPng])
 await waitFor(() => document.querySelectorAll('.db-composer .db-attach').length === 1,
   'the composer draft attachment to stage')
 await draftRemount()
-expect(composerTextarea().value === '还没发出去的草稿', 'the composer text should come back after remounting')
+expect(composerValue() === '还没发出去的草稿', 'the composer text should come back after remounting')
 expect(document.querySelectorAll('.db-composer .db-attach').length === 1, 'the composer attachment should come back')
 expect(draftCase.host.textContent.includes('draft.png'), 'the restored attachment should keep its name')
 
 const draftCard = draftCase.host.querySelector('.db-card')
 await click([...draftCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
-await typeInto(draftCard.querySelector('.db-reply textarea'), '回复草稿')
-await firePaste(draftCard.querySelector('.db-reply textarea'), [draftPng])
+await typeIntoEditor(draftCard.querySelector('.db-reply .db-input'), '回复草稿')
+await firePaste(draftCard.querySelector('.db-reply .db-input'), [draftPng])
 await flush()
 await draftRemount()
 const restoredCard = draftCase.host.querySelector('.db-card')
 expect(Boolean(restoredCard.querySelector('.db-reply')), 'the reply box should reopen with its draft')
-expect(restoredCard.querySelector('.db-reply textarea')?.value === '回复草稿', 'the reply text should come back')
+expect(restoredCard.querySelector('.db-reply .db-input')?.textContent === '回复草稿', 'the reply text should come back')
 expect(restoredCard.querySelectorAll('.db-reply .db-attach').length === 1, 'the reply attachment should come back')
 
 // 6l. A running turn's mid-step narration never stands in for its reply: a step
@@ -2435,6 +2567,16 @@ expect(scrolledIntoView.at(-1).element.classList.contains('is-focus-flash'),
 expect(!freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
   'the dispatched card keeps its own answer open')
 
+// The tasks header folds every card at once, including the one the last
+// dispatch left open, so a page of replies collapses with one click.
+const foldAll = folding.host.querySelector('.db-fold-all')
+expect(Boolean(foldAll), 'the tasks header should offer a collapse-all control')
+await click(foldAll)
+expect(foldedCard()?.querySelector('.db-report')?.classList.contains('is-collapsed'),
+  'collapse-all should leave an already folded card folded')
+expect(freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
+  'collapse-all must fold the card the last dispatch left open')
+
 // 10. The card counts the Session's background jobs and can stop them from the
 //     panel: one row each, one stop per row, and one action for all live rows.
 const jobAt = Date.now() - 60_000
@@ -2594,7 +2736,7 @@ const focusCase = await reseed({
 const focusCard = () => focusCase.host.querySelector('.db-card')
 const replyIntoCard = async (text) => {
   await click([...focusCard().querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
-  await typeInto(focusCard().querySelector('.db-reply textarea'), text)
+  await typeIntoEditor(focusCard().querySelector('.db-reply .db-input'), text)
   await click([...focusCard().querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
 }
 // The Host inbox holds both replies, so the second one really waits behind the

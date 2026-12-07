@@ -20,11 +20,17 @@
   const slotRegistrations = []
   let moduleExports = null
 
+  // The bundle is built with the automatic JSX runtime, and the React UMD
+  // build ships no `react/jsx-runtime`, so the table answers with a shim.
+  const jsx = (type, props, key) => React.createElement(type, key === undefined ? props : { ...props, key })
+  const jsxRuntime = { jsx, jsxs: jsx, Fragment: React.Fragment }
+
   window.__ModuleLoader__ = {
     load(spec) {
       moduleExports = spec.factory((name) => {
         if (name === 'react') return React
         if (name === 'react-dom') return ReactDOM
+        if (name === 'react/jsx-runtime' || name === 'react/jsx-dev-runtime') return jsxRuntime
         throw new Error(`unexpected require: ${name}`)
       })
     },

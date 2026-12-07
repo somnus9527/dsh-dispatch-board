@@ -30,6 +30,19 @@ export default {
       'react/jsx-runtime',
       '@deepseek-ai/dsh-client-ui-primitives',
     ],
+    /**
+     * The editor's packages are this bundle's own dependency, not the shell's.
+     * They sit in `dependencies` for type checking, which a package-aware
+     * bundler otherwise treats as external — and the frozen table would then
+     * refuse the runtime require.
+     */
+    alwaysBundle: [
+      'lexical',
+      '@lexical/history',
+      '@lexical/plain-text',
+      '@lexical/text',
+      '@lexical/utils',
+    ],
   },
   inputOptions: {
     /**
@@ -37,7 +50,12 @@ export default {
      * await, which a CJS factory cannot hold; its browser build is the one that
      * ships to the page.
      */
-    resolve: { conditionNames: ['production', 'browser', 'import', 'default'] },
+    /** `DSH_BOARD_LEXICAL_DEV=1` keeps lexical's readable error messages for smoke runs. */
+    resolve: {
+      conditionNames: process.env.DSH_BOARD_LEXICAL_DEV === '1'
+        ? ['development', 'browser', 'import', 'default']
+        : ['production', 'browser', 'import', 'default'],
+    },
   },
   logLevel: 'warn',
 }
