@@ -85,7 +85,7 @@ node dsh-dispatch-board/install.mjs <profile 名>     # 默认 desktop
 
 ```sh
 cd dsh-dispatch-board
-node build.mjs     # src/client.tsx -> client.js（唯一需要构建的产物）
+node build.mjs     # src/client.tsx -> build/client.cjs -> client.js（唯一需要构建的产物；tsdown 打包）
 node smoke.mjs     # jsdom 里跑一遍：# 选会话 → 贴图/拖文件派发 → 面板答授权 → 分步答题
 ```
 

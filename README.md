@@ -97,7 +97,7 @@
 - `desktop` profile 由 Electron 应用独占，`dsh plugin` CLI 会拒绝；走 DSH 的 Plugins 页面
   安装本地 bundle，或让 agent 调用 `plugin_manager` 的 `install_bundle`（`link:<绝对路径>`）。
 - CLI profile（`web` / `headless` 等）可以直接 `node install.mjs <profile>`。
-- 改完源码运行 `node build.mjs` 生成 `client.js`。客户端 bundle 由 Host 按文件 stat 的 revision 提供，
+- 改完源码运行 `node build.mjs` 生成 `client.js`（需要 checkout 里有 tsdown，或用 `DSH_TSDWN` 指定）。客户端 bundle 由 Host 按文件 stat 的 revision 提供，
   **刷新页面**通常就能拿到新 bundle；拿不到时重启 DSH 应用，或在 Plugins 页面把调度台关掉再打开。
 
 ## 使用
@@ -158,7 +158,7 @@
 - 聚焦用快照里的 `focus`（`threadId` + 递增 `nonce`）下发：卡片的滚动由 `scrollIntoView({ block: 'nearest' })` 完成，回复折叠只在 `nonce` **发生变化**时触发，所以后来展开的轮次、重新挂载的面板都不会被顺手收起来。
 - 闪烁是 `flashFocus()` 给落点加 `.is-focus-flash`：CSS 动画脉冲 `outline` 三遍（0.42s × 3），不碰 `border-color`，运行中/待确认的轮次不会丢自己的状态色；`animationend` 或 1.4s 兜底计时器摘掉类名，同一节点再次聚焦时先摘再加，重播不会哑掉。`prefers-reduced-motion` 下降级成一次性常亮描边。
 - 「交给空闲会话的那一条」按卡片自身的互斥判断（没有别的活轮/排队轮，且会话状态没在跑）识别；它照旧走 Host 的 queue 模式，队列轮询和 `user/message` 到达后都会把真实状态写回同一行。
-- 客户端 bundle 由 `node build.mjs` 生成（tsc 转译 + `window.__ModuleLoader__.load` 包装），只外置 `react` 和平台模块 `@deepseek-ai/dsh-client-ui-primitives`。
+- 客户端 bundle 由 `node build.mjs` 生成：tsdown 打包压缩成一份 CJS，再套上 `window.__ModuleLoader__.load` 的闭包工厂。外置只有冻结模块表里的词（`react`、`react-dom`、`react/jsx-runtime`、平台模块 `@deepseek-ai/dsh-client-ui-primitives`）；shell 没有 seed 的依赖必须打进本文件。
 - 入口：`sidebar.panellist`（id/主面板 key 都是 `dispatch-board`）+ `main`。
 
 ## 已知边界

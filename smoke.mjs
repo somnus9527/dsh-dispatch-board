@@ -824,6 +824,9 @@ window.__ModuleLoader__ = {
     exported = factory((name) => {
       if (name === 'react') return React
       if (name === 'react-dom') return globalThis.__reactDom
+      // The shell's platform table carries the automatic JSX runtime, so a bundle
+      // built with it asks for this word instead of React.createElement.
+      if (name === 'react/jsx-runtime') return requireFromUi('react/jsx-runtime')
       if (name === '@deepseek-ai/dsh-client-ui-primitives') {
         // The shell's real renderer needs its browser stylesheet and shiki
         // assets, so the keyless run only proves the card hands the reply. These
