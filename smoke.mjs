@@ -2427,6 +2427,8 @@ expect(foldedCard()?.querySelector('.db-report')?.classList.contains('is-collaps
 expect(scrolledIntoView.length > scrollsBefore, 'a dispatch should scroll its card into view')
 expect(scrolledIntoView.at(-1).element === freshCard.querySelector('[data-turn-id]'),
   'the scroll should target the turn the dispatch just created')
+expect(scrolledIntoView.at(-1).element.classList.contains('is-focus-flash'),
+  'the turn the dispatch landed on should pulse so the eye finds it')
 expect(!freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
   'the dispatched card keeps its own answer open')
 

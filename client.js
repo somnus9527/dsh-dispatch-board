@@ -138,6 +138,8 @@ const QUEUE_POLL_MS = 2_500;
 const TURN_DIFF_MAX_PAGES = 12;
 /** Reconnect attempts for the event stream of one active card. */
 const FOLLOW_RETRIES = 3;
+/** Fallback lifetime of the focus pulse: three 0.42s iterations, plus slack. */
+const FOCUS_FLASH_MS = 1_400;
 /** Filed tasks shown per page of a workspace folder. */
 const FOLDER_PAGE_SIZE = 20;
 /** Sessions revealed per scroll batch in the continuation picker. */
@@ -4240,6 +4242,11 @@ const CSS = `
 @keyframes db-ring-spin { to { --db-ring-angle: 360deg; } }
 @media (prefers-reduced-motion: reduce) {
   .db-ws-card.is-busy::after { animation: none; background: var(--dsw-alias-state-error-primary); opacity: .55; }
+  /* A pulse the eye cannot track still marks the destination: one steady ring. */
+  .db-card.is-focus-flash, .db-turn.is-focus-flash, .db-queue.is-focus-flash {
+    animation: none;
+    outline-color: var(--dsw-alias-state-business-primary);
+  }
 }
 .db-ws-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .db-ws-avatar {
@@ -4339,6 +4346,18 @@ const CSS = `
 }
 .db-card.is-filing { animation: db-file-away .26s cubic-bezier(.4,0,.6,1) forwards; pointer-events: none; }
 @keyframes db-file-away { to { opacity: 0; transform: translateY(-10px) scale(.97) } }
+/* The card or turn the panel just scrolled to pulses three times. It paints as
+   an outline so a running or waiting turn keeps the border colour its status
+   owns, and adds no layout of its own. */
+@keyframes db-focus-flash {
+  0%, 100% { outline-color: transparent; }
+  50% { outline-color: var(--dsw-alias-state-business-primary); }
+}
+.db-card.is-focus-flash, .db-turn.is-focus-flash, .db-queue.is-focus-flash {
+  outline: 2px solid transparent;
+  outline-offset: 1px;
+  animation: db-focus-flash .42s ease-in-out 3;
+}
 .db-file-btn {
   display: inline-flex;
   align-items: center;
@@ -8033,6 +8052,36 @@ function FilePreview(props) {
                 kind === 'text' && tab === 'content' && !page.eof && page.pages < FILE_MAX_PAGES ? (React.createElement("button", { type: "button", className: "db-btn", disabled: page.loading, onClick: loadMore }, t('filePreviewMore'))) : null,
                 React.createElement("button", { type: "button", className: "db-btn", onClick: onClose }, t('close'))))));
 }
+/**
+ * Pulse the border of the element the panel just scrolled to.
+ *
+ * A smooth scroll can stop on a card that looks exactly like the ones around
+ * it, so the destination marks itself: three pulses, then it returns to the
+ * border its own status paints. The mark paints as an outline rather than a
+ * border, so a running or waiting turn keeps the colour that state owns.
+ * @param node - card, turn, or queue strip the panel scrolled to.
+ * @returns cleanup that drops the mark and its fallback timer.
+ */
+function flashFocus(node) {
+    const mark = 'is-focus-flash';
+    const clear = () => { node.classList.remove(mark); };
+    clear();
+    // Reading layout restarts the animation when the same node is focused again.
+    void node.offsetWidth;
+    node.classList.add(mark);
+    // A run with no animation support (jsdom, reduced motion) never ends it.
+    const timer = window.setTimeout(() => { clear(); }, FOCUS_FLASH_MS);
+    const done = () => {
+        window.clearTimeout(timer);
+        clear();
+    };
+    node.addEventListener('animationend', done, { once: true });
+    return () => {
+        node.removeEventListener('animationend', done);
+        window.clearTimeout(timer);
+        clear();
+    };
+}
 function ThreadCard(props) {
     const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props;
     const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined;
@@ -8068,7 +8117,8 @@ function ThreadCard(props) {
     const focused = focus !== null && focus.threadId === thread.id;
     // Bring the thing the user just acted on into view: the new turn of the card,
     // its queue row when the card is already working, or the whole card when the
-    // target is not on screen yet.
+    // target is not on screen yet. The pulse names the destination, because a
+    // smooth scroll alone leaves the eye hunting among identical cards.
     useEffect(() => {
         if (!focused)
             return;
@@ -8080,9 +8130,10 @@ function ThreadCard(props) {
             : card.querySelector(`[data-turn-id="${focus.turnId}"]`);
         const target = focus.queue === true ? card.querySelector('[data-db-queue]') : turn;
         const node = target ?? card;
-        if (typeof node.scrollIntoView !== 'function')
-            return;
-        node.scrollIntoView({ block: target === null ? 'nearest' : 'center', behavior: 'smooth' });
+        if (typeof node.scrollIntoView === 'function') {
+            node.scrollIntoView({ block: target === null ? 'nearest' : 'center', behavior: 'smooth' });
+        }
+        return flashFocus(node);
     }, [focused, focus]);
     // Every other card folds its answers: the new dispatch is what the panel is
     // about now, and a page of open replies buries it.
