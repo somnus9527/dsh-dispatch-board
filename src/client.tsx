@@ -1310,10 +1310,14 @@ function assistantAnswerOf(event: any): string {
 function findTrigger(value: string, caret: number): TriggerState | null {
   const before = value.slice(0, caret)
 
-  // `/` is a command only at the start of the draft (leading whitespace allowed).
-  const command = /^(\s*)\/([^\s/]*)$/.exec(before)
+  // `/` opens the menu only at the start of a line (leading whitespace
+  // allowed): a slash inside prose, or in a path, stays a literal character. A
+  // quote ends the line before it, so an ask typed right after a quote still
+  // gets the menu.
+  const lineStart = before.lastIndexOf('\n') + 1
+  const command = /^(\s*)\/([^\s/]*)$/.exec(before.slice(lineStart))
   if (command) {
-    return { kind: '/', start: command[1].length, caret, query: command[2] }
+    return { kind: '/', start: lineStart + command[1].length, caret, query: command[2] }
   }
 
   // An open quoted path owns spaces until the closing quote is typed.
@@ -5493,37 +5497,47 @@ const CSS = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* One quoted excerpt, sitting where it will be sent from. The chip is as wide
-   as its text, up to a ceiling a long excerpt cannot push past; past that it
-   clips, and the hover title carries the whole quote. */
-.db-quote-block {
-  display: flex;
+/* One quoted excerpt, inline in the text it will be sent with: typing continues
+   after it on the same line, the way a Session composer's quote does. The chip
+   is as wide as its text, up to a ceiling; past that it clips, and the hover
+   title carries the whole quote. */
+.db-quote-chip {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  width: fit-content;
-  max-width: min(100%, 520px);
-  margin: 0 0 6px;
-  padding: 3px 8px;
-  border-left: 2px solid var(--dsw-alias-state-business-primary);
+  gap: 3px;
+  box-sizing: border-box;
+  max-width: min(80%, 300px);
+  margin: 0 2px;
+  padding: 0 5px;
   border-radius: var(--dsw-radius-xs, 3px);
   background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 1.5;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  line-height: inherit;
+  vertical-align: baseline;
+  user-select: none;
 }
-.db-quote-block-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.db-quote-block-x {
+.db-quote-chip-mark {
+  flex: none;
+  font-size: 13px;
+  line-height: 1;
+  opacity: .8;
+}
+.db-quote-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-quote-chip-x {
   flex: none;
   border: none;
+  border-radius: 50%;
   background: none;
-  padding: 0 2px;
+  padding: 0 1px;
   color: inherit;
   cursor: pointer;
   font: inherit;
-  line-height: 1.1;
+  font-size: 12px;
+  line-height: 1;
   opacity: .55;
 }
-.db-quote-block-x:hover { opacity: 1; color: var(--dsw-alias-label-primary); }
+.db-quote-chip-x:hover { opacity: 1; color: var(--dsw-alias-label-primary); }
 /* One picked reference, session, workspace, skill, or command inside the draft. */
 .db-chip {
   display: inline-flex;
@@ -9790,7 +9804,7 @@ function ThreadCard(props: {
               className="db-input db-ta"
               boxClassName="db-input-box"
               minHeight={62}
-              onChange={(value, _caret, paragraph) => {
+              onChange={(value, paragraph) => {
                 setReplyText(value)
                 replyTriggers.scan(paragraph)
               }}
@@ -11613,7 +11627,7 @@ function Composer(props: {
           boxClassName="db-input-box is-flush"
           minHeight={52}
           removeQuoteLabel={t('quoteRemove')}
-          onChange={(value, _caret, paragraph) => {
+          onChange={(value, paragraph) => {
             setText(value)
             // A candidate token can only be typed in the paragraph being
             // edited, so the menu reads that paragraph, not the whole draft.

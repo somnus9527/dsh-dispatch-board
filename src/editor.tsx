@@ -6,22 +6,22 @@
  * because a textarea cannot hold anything inline: the board's quotes have to sit
  * in the text they will travel with, the way the Session composer's do.
  *
- * One quote is a block-level decorator whose prompt text is the blockquote
- * Markdown, so the composed draft is ordinary text — no second payload has to
- * ride beside it.
+ * One quote is an inline decorator, exactly like the Session composer's: typing
+ * continues after it on the same line. The prompt still carries it as a Markdown
+ * blockquote of its own, which `$draftText()` lays out when the draft is read.
  */
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, forwardRef } from 'react'
 import {
   $createParagraphNode, $createTextNode, $getRoot, $getSelection, $isParagraphNode, $isRangeSelection,
   $getNodeByKey, $isElementNode, $isTextNode, COMMAND_PRIORITY_CRITICAL, DecoratorNode, KEY_ENTER_COMMAND,
-  $isDecoratorNode, createEditor,
+  createEditor,
 } from 'lexical'
 import type { LexicalEditor, LexicalNode, SerializedLexicalNode, Spread } from 'lexical'
 import { registerPlainText } from '@lexical/plain-text'
 import { createEmptyHistoryState, registerHistory } from '@lexical/history'
 
-/** Serialized form of one quote block inside the editor state. */
-export type SerializedQuoteBlock = Spread<{ markdown: string; label: string }, SerializedLexicalNode>
+/** Serialized form of one inline quote inside the editor state. */
+export type SerializedQuoteChip = Spread<{ markdown: string; label: string }, SerializedLexicalNode>
 
 /** What one picked reference, session, workspace, skill, or command is. */
 export interface InlineChip {
@@ -60,12 +60,13 @@ function quoteLabel(text: string): string {
 }
 
 /**
- * One quoted excerpt, as a block of its own above the typed text.
+ * One quoted excerpt, inline in the text it will be sent with.
  *
- * Its `getTextContent()` is the blockquote Markdown, so the whole draft reads
- * back as one plain string that already carries the quotes where they belong.
+ * Typing continues after the chip on the same line, the way the Session
+ * composer's quote does. Its `getTextContent()` is the blockquote Markdown, so
+ * a draft read straight off the tree still carries the quote where it belongs.
  */
-class QuoteBlockNode extends DecoratorNode<HTMLElement> {
+class QuoteChipNode extends DecoratorNode<HTMLElement> {
   __markdown: string
   __label: string
 
@@ -82,36 +83,48 @@ class QuoteBlockNode extends DecoratorNode<HTMLElement> {
     return 'board-quote'
   }
 
-  static override clone(node: QuoteBlockNode): QuoteBlockNode {
-    return new QuoteBlockNode(node.__markdown, node.__label, node.__remove, node.__key)
+  static override clone(node: QuoteChipNode): QuoteChipNode {
+    return new QuoteChipNode(node.__markdown, node.__label, node.__remove, node.__key)
   }
 
-  static override importJSON(json: SerializedQuoteBlock): QuoteBlockNode {
-    return new QuoteBlockNode(json.markdown, json.label, '')
+  static override importJSON(json: SerializedQuoteChip): QuoteChipNode {
+    return new QuoteChipNode(json.markdown, json.label, '')
   }
 
-  override exportJSON(): SerializedQuoteBlock {
+  override exportJSON(): SerializedQuoteChip {
     return { ...super.exportJSON(), type: 'board-quote', version: 1, markdown: this.__markdown, label: this.__label }
   }
 
+  /** Blockquote Markdown this chip stands for. */
+  getQuoteMarkdown(): string {
+    return this.__markdown
+  }
+
   override getTextContent(): string {
-    // One blank line after the quote keeps the ask out of the blockquote when
-    // the transcript renders it as Markdown, and separates two stacked quotes.
+    // One blank line after the quote keeps the ask out of the blockquote when a
+    // plain read of the tree is sent, and separates two quotes. The draft writer
+    // lays out the prompt itself, so this only has to keep lines apart.
     return `${this.__markdown}\n\n`
   }
 
   override createDOM(): HTMLElement {
-    const block = document.createElement('div')
-    block.className = 'db-quote-block'
-    block.dataset.quoteBlock = 'true'
+    const chip = document.createElement('span')
+    chip.className = 'db-quote-chip'
+    chip.dataset.quoteChip = 'true'
+    // The caret may sit beside a quote but never inside it.
+    chip.contentEditable = 'false'
     // The chip clips a long excerpt, so the hover title is where it reads whole.
-    block.title = this.__label
+    chip.title = this.__label
+    const mark = document.createElement('span')
+    mark.className = 'db-quote-chip-mark'
+    mark.setAttribute('aria-hidden', 'true')
+    mark.textContent = '“'
     const body = document.createElement('span')
-    body.className = 'db-quote-block-text'
+    body.className = 'db-quote-chip-text'
     body.textContent = this.__label
     const remove = document.createElement('button')
     remove.type = 'button'
-    remove.className = 'db-quote-block-x'
+    remove.className = 'db-quote-chip-x'
     remove.setAttribute('aria-label', this.__remove)
     remove.title = this.__remove
     remove.textContent = '×'
@@ -124,7 +137,7 @@ class QuoteBlockNode extends DecoratorNode<HTMLElement> {
     remove.addEventListener('click', (event) => {
       event.preventDefault()
       event.stopPropagation()
-      const host = block.closest('[data-lexical-editor]')
+      const host = chip.closest('[data-lexical-editor]')
       const owner = host === null ? undefined : editorOfSurface.get(host as HTMLElement)
       if (owner === undefined) return
       // A node object is only valid inside the update that owns it, so the key
@@ -132,25 +145,30 @@ class QuoteBlockNode extends DecoratorNode<HTMLElement> {
       const key = this.getKey()
       owner.update(() => { $getNodeByKey(key)?.remove() })
     })
-    block.append(body, remove)
-    return block
+    chip.append(mark, body, remove)
+    return chip
   }
 
   override updateDOM(): false {
     return false
   }
 
-  override isInline(): false {
-    return false
+  override isInline(): true {
+    return true
   }
 
-  override isIsolated(): true {
-    return true
+  override isKeyboardSelectable(): false {
+    return false
   }
 
   override decorate(): HTMLElement {
     return this.createDOM()
   }
+}
+
+/** @param node - candidate node. @returns whether it is one of this module's quotes. */
+function $isQuoteChip(node: LexicalNode | null | undefined): node is QuoteChipNode {
+  return node instanceof QuoteChipNode
 }
 
 /**
@@ -244,8 +262,6 @@ class ChipNode extends DecoratorNode<HTMLElement> {
 export interface BoardInputHandle {
   /** Put the caret in the editable area. */
   focus(): void
-  /** Plain-text offset of the caret, matching the draft string. */
-  caret(): number
   /**
    * Text of the paragraph the caret is in, with the caret's offset inside it.
    *
@@ -267,7 +283,7 @@ export interface BoardInputHandle {
    * @param value - text to insert; empty deletes the range.
    */
   replaceWithText(start: number, end: number, value: string): void
-  /** Add one quoted excerpt at the caret, where the next line of the ask goes. */
+  /** Add one quoted excerpt at the caret, inline in the text around it. */
   insertQuote(text: string): void
   /** Current draft text: quotes and typing, exactly what a prompt would carry. */
   text(): string
@@ -282,8 +298,8 @@ export interface BoardInputProps {
   /** Text the editor starts with; later changes are pushed through `onChange`. */
   initialText: string
   placeholder: string
-  /** Fires on every edit with the draft text, caret offset, and caret paragraph. */
-  onChange(text: string, caret: number, paragraph: { text: string; caret: number } | null): void
+  /** Fires on every edit with the draft text and the caret's paragraph. */
+  onChange(text: string, paragraph: { text: string; caret: number } | null): void
   /** ⌘/Ctrl + Enter. */
   onSubmit(): void
   /** Files dropped or pasted onto the box. */
@@ -331,41 +347,82 @@ function seedParagraphs(text: string): void {
   if (root.getChildrenSize() === 0) root.append($createParagraphNode())
 }
 
+/** Blank line the draft writer puts between a quote and what stands beside it. */
+const QUOTE_SEPARATOR = '\n\n'
+
+/** One run of the draft: typed text, or a quote that travels as its own block. */
+interface DraftRun {
+  quote: boolean
+  text: string
+}
+
 /**
- * Plain-text offset of the caret, counting the same string the draft reports.
+ * The draft as one string, with every quote lifted onto a block of its own.
  *
- * Chips contribute their prompt text here, so the offsets a trigger scan sees
- * agree with the text the prompt would carry.
- * @returns the offset, or the end of the draft when the caret is elsewhere.
+ * While editing, a quote sits inline and text continues after it on the same
+ * line. The prompt cannot carry it that way: text on the same line as a
+ * blockquote would be read as part of the quote, so the writer trims the text
+ * that meets a quote, puts one blank line either side, and keeps two quotes
+ * apart the same way. That is the rewrite the Session composer applies when it
+ * sends a draft, so both carry the same prompt for the same input.
+ * @returns the prompt text this draft would send.
  */
-function $caretOffset(): number {
-  const selection = $getSelection()
-  const root = $getRoot()
-  const blocks = root.getChildren()
-  let offset = 0
-  const anchor = $isRangeSelection(selection) ? selection.anchor : null
+function $draftText(): string {
+  const runs: DraftRun[] = []
+  const pushText = (value: string): void => {
+    if (value.length === 0) return
+    const last = runs[runs.length - 1]
+    if (last !== undefined && !last.quote) last.text += value
+    else runs.push({ quote: false, text: value })
+  }
+  const blocks = $getRoot().getChildren()
   for (const [index, block] of blocks.entries()) {
-    // A quote block is a decorator: it owns text but no children to walk.
-    if ($isDecoratorNode(block)) {
-      if (anchor !== null && block.getKey() === anchor.key) return offset
-      offset += block.getTextContent().length
-      if (index < blocks.length - 1) offset += 1
+    if ($isQuoteChip(block)) {
+      runs.push({ quote: true, text: block.getQuoteMarkdown() })
       continue
     }
-    // Root children are paragraphs or this module's own block decorator; the
-    // decorator was handled above, so what is left walks like an element.
-    const children = $isElementNode(block) ? block.getChildren() : []
-    for (const child of children) {
-      if (anchor !== null && child.getKey() === anchor.key) {
-        return offset + (anchor.type === 'text' ? anchor.offset : child.getTextContent().length)
+    if ($isElementNode(block)) {
+      for (const child of block.getChildren()) {
+        if ($isQuoteChip(child)) runs.push({ quote: true, text: child.getQuoteMarkdown() })
+        else pushText(child.getTextContent())
       }
-      offset += child.getTextContent().length
     }
-    // An element-level caret sits after this block's text, not before it.
-    if (anchor !== null && block.getKey() === anchor.key) return offset + block.getTextContentSize()
-    if (index < blocks.length - 1) offset += 1
+    if (index < blocks.length - 1) pushText('\n')
   }
-  return offset
+  return normalizeQuoteRuns(runs)
+}
+
+/** Lay out the runs so no text shares a line with a blockquote. */
+function normalizeQuoteRuns(runs: readonly DraftRun[]): string {
+  const spaced: DraftRun[] = []
+  for (const run of runs) {
+    if (!run.quote) {
+      const last = spaced[spaced.length - 1]
+      if (last === undefined || last.quote) spaced.push({ ...run })
+      else last.text += run.text
+      continue
+    }
+    const previous = spaced[spaced.length - 1]
+    if (previous !== undefined && !previous.quote) {
+      previous.text = previous.text.trimEnd()
+      if (previous.text.length > 0) previous.text += QUOTE_SEPARATOR
+      else spaced.pop()
+    }
+    if (spaced[spaced.length - 1]?.quote === true) spaced.push({ quote: false, text: QUOTE_SEPARATOR })
+    spaced.push({ ...run })
+  }
+  for (const [index, run] of spaced.entries()) {
+    if (!run.quote) continue
+    const next = spaced[index + 1]
+    if (next === undefined || next.quote) continue
+    if (next.text === QUOTE_SEPARATOR && spaced[index + 2]?.quote === true) continue
+    next.text = next.text.trimStart()
+    if (next.text.length > 0) next.text = `${QUOTE_SEPARATOR}${next.text}`
+  }
+  // The draft is still being typed, so its own edges stay as typed: a trailing
+  // space is what the next token or argument goes after, and the send path
+  // trims the prompt it actually carries.
+  return spaced.filter(run => run.text.length > 0).map(run => run.text).join('')
 }
 
 /** The paragraph the caret sits in, or null when the caret is elsewhere. */
@@ -469,56 +526,34 @@ function $selectParagraphAt(offset: number): void {
 }
 
 /**
- * Leave the caret on the first line below an inserted quote block.
+ * Put one quote chip where the caret is.
  *
- * A decorator is a block, so it cannot share a paragraph: the block that
- * followed the caret becomes the line typing continues on, and a draft that
- * ended at the quote gets a fresh paragraph for it.
- * @param block - the quote block just inserted.
+ * The chip is inline, so text on either side keeps its place: whatever was
+ * typed before the caret stays before it on the same line, and typing resumes
+ * right after it.
+ * @param chip - the quote to insert.
  */
-function $caretBelow(block: LexicalNode): void {
-  const inserted = block.getLatest()
-  const next = inserted.getNextSibling()
-  if ($isParagraphNode(next)) {
-    next.selectStart()
+function $insertQuoteAtCaret(chip: QuoteChipNode): void {
+  const selection = $getSelection()
+  if ($isRangeSelection(selection)) {
+    // The selection inserts the chip into the paragraph and leaves the caret
+    // after it, which is where the ask it belongs to continues.
+    selection.insertNodes([chip])
+    return
+  }
+  // No caret yet, so this box was never focused: the draft's end is where
+  // typing would go.
+  const root = $getRoot()
+  const tail = root.getLastChild()
+  if (tail !== null && $isElementNode(tail)) {
+    tail.append(chip)
+    tail.selectEnd()
     return
   }
   const paragraph = $createParagraphNode()
-  if (next === null) $getRoot().append(paragraph)
-  else next.insertBefore(paragraph)
-  paragraph.selectStart()
-}
-
-/**
- * Insert one quote block where the caret is.
- *
- * A block cannot live inside a paragraph, so inserting at the caret splits it:
- * the text above the caret stays, the quote follows it, and the text below
- * continues in a paragraph underneath the quote.
- * @param block - the quote block to insert.
- */
-function $insertQuoteAtCaret(block: QuoteBlockNode): void {
-  const selection = $getSelection()
-  if (!$isRangeSelection(selection)) {
-    // No caret yet, so this box was never focused: the draft's end is where
-    // typing would go. An empty last paragraph is the line below the quote.
-    const root = $getRoot()
-    const tail = root.getLastChild()
-    if ($isParagraphNode(tail) && tail.getTextContentSize() === 0) {
-      tail.insertBefore(block)
-      tail.selectStart()
-      return
-    }
-    root.append(block)
-    const paragraph = $createParagraphNode()
-    root.append(paragraph)
-    paragraph.selectStart()
-    return
-  }
-  // The selection's own insert splits the paragraph at the caret and puts the
-  // block between the halves, which is the position the user is typing in.
-  selection.insertNodes([block])
-  $caretBelow(block)
+  paragraph.append(chip)
+  root.append(paragraph)
+  paragraph.selectEnd()
 }
 
 /**
@@ -535,7 +570,7 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   } = props
   const [editor] = useState<LexicalEditor>(() => createEditor({
     namespace: 'dsh-dispatch-board',
-    nodes: [QuoteBlockNode, ChipNode],
+    nodes: [QuoteChipNode, ChipNode],
     onError: (error: Error) => { throw error },
   }))
   const [empty, setEmpty] = useState(initialText.trim().length === 0)
@@ -573,9 +608,9 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
 
   useEffect(() => editor.registerUpdateListener(({ editorState }) => {
     editorState.read(() => {
-      const text = $getRoot().getTextContent()
+      const text = $draftText()
       setEmpty(text.trim().length === 0)
-      latest.current.onChange(text, $caretOffset(), $caretParagraph())
+      latest.current.onChange(text, $caretParagraph())
     })
   }), [editor])
 
@@ -597,7 +632,7 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   }, COMMAND_PRIORITY_CRITICAL), [editor])
 
   const text = useCallback(
-    () => editor.getEditorState().read(() => $getRoot().getTextContent()),
+    () => editor.getEditorState().read(() => $draftText()),
     [editor],
   )
   const setText = useCallback((value: string) => {
@@ -612,8 +647,7 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
     const trimmed = value.trim()
     if (trimmed.length === 0) return
     editor.update(() => {
-      const block = new QuoteBlockNode(quoteMarkdown(trimmed), quoteLabel(trimmed), removeQuoteLabel ?? '')
-      $insertQuoteAtCaret(block)
+      $insertQuoteAtCaret(new QuoteChipNode(quoteMarkdown(trimmed), quoteLabel(trimmed), removeQuoteLabel ?? ''))
     }, { discrete: true, tag: SKIP_SCROLL })
     editor.focus()
   }, [editor, removeQuoteLabel])
@@ -639,7 +673,6 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
     editor.focus()
   }, [editor])
 
-  const caret = useCallback(() => editor.getEditorState().read(() => $caretOffset()), [editor])
   const paragraph = useCallback(
     () => editor.getEditorState().read(() => $caretParagraph()),
     [editor],
@@ -659,7 +692,7 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
     }, { discrete: true, tag: SKIP_SCROLL })
   }, [editor])
   const handle: BoardInputHandle = {
-    focus: () => { editor.focus() }, caret, paragraph, replaceWithChip, replaceWithText,
+    focus: () => { editor.focus() }, paragraph, replaceWithChip, replaceWithText,
     text, setText, append, insertQuote,
   }
   useImperativeHandle(ref, () => handle, [handle])
@@ -705,4 +738,4 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   )
 })
 
-export { QuoteBlockNode }
+export { QuoteChipNode }

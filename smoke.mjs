@@ -76,9 +76,17 @@ if (typeof selectionProto.setBaseAndExtent !== 'function') {
     this.addRange(range)
   }
 }
+const zeroRect = () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 })
 if (typeof window.Node.prototype.getBoundingClientRect !== 'function') {
-  window.Node.prototype.getBoundingClientRect = function getBoundingClientRect() {
-    return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 }
+  window.Node.prototype.getBoundingClientRect = zeroRect
+}
+// The editor scrolls the caret into view through whatever the selection points
+// at, and an inline decorator leaves that as a Range; jsdom implements no rect
+// on ranges, so the same zero rect answers it.
+if (typeof window.Range.prototype.getBoundingClientRect !== 'function') {
+  window.Range.prototype.getBoundingClientRect = zeroRect
+  window.Range.prototype.getClientRects = function getClientRects() {
+    return { length: 0, item: () => null, [Symbol.iterator]: function* () {} }
   }
 }
 global.IS_REACT_ACT_ENVIRONMENT = true
@@ -1357,7 +1365,7 @@ await pickOption('测试')
 await selectIn(questionCard.querySelector('.db-task'))
 await waitFor(() => Boolean(quotePill()), 'the quote action over the question card')
 await click(quotePill())
-await waitFor(() => Boolean(questionCard.querySelector('.db-q .db-quote-block')), 'the quote to land in the answer box')
+await waitFor(() => Boolean(questionCard.querySelector('.db-q .db-quote-chip')), 'the quote to land in the answer box')
 // A quote alone already answers the question.
 expect(button('提交回答').disabled === false, 'a quote should count as an answer')
 await appendIntoEditor(questionCard.querySelector('.db-q-custom'), '也请看一下引用')
@@ -2119,7 +2127,7 @@ expect(!unlandedCard.textContent.includes('续跑第'), 'an unlanded retry keeps
 
 // 6d3. Selecting card text offers 引用文本; the quote becomes a removable chip in
 //      the composer and travels as a Markdown blockquote ahead of the ask.
-const composerRail = () => document.querySelector('.db-composer .db-quote-block')
+const composerRail = () => document.querySelector('.db-composer .db-quote-chip')
 const quoteWorkspace = wsCards().find(card => card.textContent.includes('前端骨架'))
 // A workspace card toggles: clicking the selected one clears the target.
 if (!quoteWorkspace.classList.contains('is-selected')) await click(quoteWorkspace)
@@ -2149,8 +2157,9 @@ expect(lastPrompt().startsWith('> 这条没落地'), `the prompt should lead wit
 expect(lastPrompt().endsWith('引用测试'), 'the ask should follow the quote')
 expect(!composerRail(), 'a sent quote leaves the composer')
 
-// 6d3b. A quote lands where the caret is, not above the whole draft: what was
-//      already written stays first and typing continues below the quote.
+// 6d3b. A quote lands where the caret is and stays inline there: what was
+//      already written stays before it, and typing continues after it on the
+//      same line. Only the prompt moves the quote onto its own block.
 await typeIntoEditor(composerTextarea(), '先说一半')
 await selectIn(unlandedCard.querySelector('.db-task'))
 await waitFor(() => Boolean(quotePill()), 'the quote action to appear for the caret check')
@@ -2159,10 +2168,14 @@ await waitFor(() => composerValue().includes('> 这条没落地'), 'the quote to
 const caretDraft = composerValue()
 expect(caretDraft.startsWith('先说一半'),
   `the draft above the caret should stay first, saw ${JSON.stringify(caretDraft)}`)
-expect(caretDraft.includes('\n\n> 这条没落地\n\n'),
-  `the quote should stand as its own block below the caret, saw ${JSON.stringify(caretDraft)}`)
+expect(Boolean(composerTextarea().querySelector('p .db-quote-chip')),
+  'the quote chip should sit inside the paragraph being typed in, not on a line of its own')
 await appendIntoEditor(composerTextarea(), '接着说')
-expect(composerValue().endsWith('接着说'), 'typing should continue below the quote at the caret')
+expect(composerValue().endsWith('接着说'), 'typing should continue after the quote')
+expect(composerTextarea().querySelectorAll('p .db-quote-chip').length === 1,
+  'the text typed after a quote should join the same paragraph')
+expect(composerValue().includes('> 这条没落地\n\n接着说'),
+  `the prompt should still give the quote its own block, saw ${JSON.stringify(composerValue())}`)
 await typeIntoEditor(composerTextarea(), '')
 
 // 6d4. A card with its reply box open keeps the quote beside its own draft.
@@ -2171,10 +2184,10 @@ await click(cardButton(quotingReplyCard, '继续'))
 await selectIn(quotingReplyCard.querySelector('.db-task'))
 await waitFor(() => Boolean(quotePill()), 'the quote action to appear inside the reply card')
 await click(quotePill())
-await waitFor(() => Boolean(quotingReplyCard.querySelector('.db-reply .db-quote-block')), 'the quote to land in the reply box')
-expect(quotingReplyCard.querySelector('.db-reply .db-quote-block').textContent.includes('这条没落地'),
+await waitFor(() => Boolean(quotingReplyCard.querySelector('.db-reply .db-quote-chip')), 'the quote to land in the reply box')
+expect(quotingReplyCard.querySelector('.db-reply .db-quote-chip').textContent.includes('这条没落地'),
   'the reply box should show the quoted excerpt inside its own text')
-expect(quotingReplyCard.querySelector('.db-reply .db-input').textContent.includes('> 这条没落地'),
+expect(quotingReplyCard.querySelector('.db-reply .db-input').__boardInput.text().includes('> 这条没落地'),
   'the quote should already be part of the draft the box will send')
 expect(!composerRail(), 'an open reply box keeps the quote out of the composer')
 
