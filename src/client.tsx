@@ -9823,6 +9823,12 @@ function ThreadCard(props: {
   // its own signal, newer than a dispatch once the user presses it.
   const focusFold = focus === null || focused ? 0 : focus.nonce
   const foldAnswers = Math.max(focusFold, replyFold)
+  // A card being dragged folds its older turns away: the drag is about moving
+  // the card, and a tall card under the pointer only hides the drop targets.
+  const dragged = drag?.dragging === true
+  useEffect(() => {
+    if (dragged) setAllTurns(false)
+  }, [dragged])
   /** What the newest of those two signals asked for. */
   const foldOpen = focusFold < replyFold && repliesFolded === false
   useEffect(() => {
@@ -10082,6 +10088,7 @@ function ThreadCard(props: {
             t={t}
             fold={foldAnswers}
             foldOpen={foldOpen}
+            dragged={dragged}
             onPreviewFile={path => onPreviewFile(thread, candidate, path)}
             quoteSink={answerQuote}
           />
@@ -10383,12 +10390,14 @@ function TurnBlock(props: {
   fold: number
   /** Whether the fold signal that raised {@link fold} opens the answer. */
   foldOpen: boolean
+  /** Whether this card is being dragged right now; a drag folds its answers. */
+  dragged?: boolean
   /** Open one file this turn's answer names. */
   onPreviewFile: (path: string, line?: number) => void
   /** Card-level quote handoff for the pending question box. */
   quoteSink: React.MutableRefObject<((text: string) => boolean) | null>
 }) {
-  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, onPreviewFile, quoteSink } = props
+  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, dragged = false, onPreviewFile, quoteSink } = props
   const [open, setOpen] = useState(false)
   // Older turns open with their answer folded: the card stays scannable while
   // the whole history is in reach.
@@ -10403,9 +10412,27 @@ function TurnBlock(props: {
     seenFold.current = fold
     setReportOpen(foldOpen)
   }, [fold, foldOpen])
+  // Dragging a card folds its own answers, so the card is compact while it
+  // travels. This is the card's own gesture, not the zone-wide fold.
+  useEffect(() => {
+    if (dragged) setReportOpen(false)
+  }, [dragged])
+  // A turn that just finished always shows what it produced, whatever the fold
+  // state was while it ran: the answer is the reason the card exists. A fold
+  // command that arrives afterwards still closes it, because that signal is
+  // newer than this transition.
+  const shownStatus = turnShown(thread, turn)
+  const previousStatus = useRef(shownStatus)
+  useEffect(() => {
+    const previous = previousStatus.current
+    previousStatus.current = shownStatus
+    if (previous === shownStatus) return
+    if (shownStatus !== 'done' && shownStatus !== 'failed' && shownStatus !== 'stopped') return
+    setReportOpen(true)
+  }, [shownStatus])
   // The queue row and the running line are one state apart: a prompt the Host
   // starts next is presented as running even before its own event lands.
-  const shown = turnShown(thread, turn)
+  const shown = shownStatus
   // A retry turn names the turn it continues, so the card shows which one it
   // resumes instead of reading like a user-written follow-up.
   const resumed = turn.resumeOf === undefined
@@ -12580,25 +12607,89 @@ function Panel(props: any) {
    * is the common gesture — and a side that has been chosen holds until the
    * pointer leaves a small band, so the insertion line does not flicker while
    * the pointer travels along one edge.
-   * @param event - the dragover event on the target.
+   * @param box - the target's viewport box.
+   * @param x - pointer position across the viewport.
+   * @param y - pointer position down the viewport.
    * @param grid - whether the feed flows in rows, where the horizontal axis decides.
    * @param chosen - the side already chosen for this target, or null.
    * @returns whether the drop lands after the target.
    */
-  const dropSideOf = (
-    event: React.DragEvent<HTMLElement>,
+  const dropSideFrom = (
+    box: { left: number; top: number; width: number; height: number },
+    x: number,
+    y: number,
     grid: boolean,
     chosen: boolean | null = null,
   ): boolean => {
-    const rect = event.currentTarget.getBoundingClientRect()
-    const ratio = grid
-      ? (event.clientX - rect.left) / Math.max(1, rect.width)
-      : (event.clientY - rect.top) / Math.max(1, rect.height)
+    const ratio = grid ? (x - box.left) / Math.max(1, box.width) : (y - box.top) / Math.max(1, box.height)
     const bias = grid ? 0.5 : 0.42
     const band = 0.08
     if (chosen === null) return ratio > bias
     return chosen ? ratio > bias - band : ratio > bias + band
   }
+
+  /** Same decision for a dragover event on one card or tile. */
+  const dropSideOf = (event: React.DragEvent<HTMLElement>, grid: boolean, chosen: boolean | null = null): boolean => (
+    dropSideFrom(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY, grid, chosen)
+  )
+
+  /** Box of one element, in the shape {@link dropSideFrom} wants. */
+  const boxOf = (element: Element): { left: number; top: number; width: number; height: number } => {
+    const rect = element.getBoundingClientRect()
+    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+  }
+
+  /** The feed's scroll container, and where the pointer is while a drag runs. */
+  const feedRef = useRef<HTMLElement | null>(null)
+  const pointer = useRef<{ x: number; y: number } | null>(null)
+  /** Latest drag state for the scroll loop, which outlives a single render. */
+  const dragRef = useRef(drag)
+  dragRef.current = drag
+
+  /**
+   * Keep the feed scrolling while a dragged card is held near its edge.
+   *
+   * A long feed only shows a screenful, so without this a card could never be
+   * moved past the fold. The scroll speed grows with how far the pointer is
+   * past the edge, and the drop target is re-read after each frame, because the
+   * card under a stationary pointer changes when the feed moves.
+   */
+  useEffect(() => {
+    if (drag === null) return undefined
+    const EDGE = 80
+    const MAX_STEP = 26
+    let frame = 0
+    const tick = (): void => {
+      frame = window.requestAnimationFrame(tick)
+      const feed = feedRef.current
+      const at = pointer.current
+      const current = dragRef.current
+      if (feed === null || at === null || current === null) return
+      const rect = feed.getBoundingClientRect()
+      const over = at.y < rect.top + EDGE ? at.y - (rect.top + EDGE) : at.y > rect.bottom - EDGE ? at.y - (rect.bottom - EDGE) : 0
+      if (over !== 0) {
+        const step = Math.max(-MAX_STEP, Math.min(MAX_STEP, Math.round(over / 4)))
+        const before = feed.scrollTop
+        feed.scrollTop += step
+        if (feed.scrollTop !== before) {
+          // The pointer did not move, but the card under it did.
+          const under = document.elementFromPoint(at.x, at.y)?.closest<HTMLElement>('[data-thread-id]') ?? null
+          const id = under?.dataset.threadId
+          if (under !== null && id !== undefined && id !== current.id && id !== current.overId) {
+            const box = boxOf(under)
+            setDrag({
+              ...current,
+              overId: id,
+              after: dropSideFrom(box, at.x, at.y, layout === 'grid', null),
+              box,
+            })
+          }
+        }
+      }
+    }
+    frame = window.requestAnimationFrame(tick)
+    return () => window.cancelAnimationFrame(frame)
+  }, [drag !== null, layout])
 
   const beginDrag = (event: React.DragEvent<HTMLElement>, id: string): void => {
     // The payload is what makes a browser start a drag at all; the ids travel
@@ -12615,10 +12706,17 @@ function Panel(props: any) {
     setDrag({ id, overId: null, after: false, box: null })
   }
 
-  const endDrag = (): void => setDrag(null)
+  const endDrag = (): void => {
+    pointer.current = null
+    setDrag(null)
+  }
 
   const overCard = (event: React.DragEvent<HTMLElement>, id: string, grid: boolean): void => {
-    if (drag === null || drag.id === id) return
+    if (drag === null) return
+    // The scroll loop needs the pointer even when it is over the dragged card,
+    // which has no drop target of its own.
+    pointer.current = { x: event.clientX, y: event.clientY }
+    if (drag.id === id) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
     const after = dropSideOf(event, grid, drag.overId === id ? drag.after : null)
@@ -12815,7 +12913,18 @@ function Panel(props: any) {
           <StatusFilterPicker t={t} value={statusFilter} onChange={setStatusFilter} />
         </ZoneHead>
 
-        <main className="db-feed">
+        <main
+          className="db-feed"
+          ref={feedRef}
+          onDragOver={(event) => {
+            if (drag === null) return
+            // Keeps the drag alive over the gaps between cards, and feeds the
+            // pointer to the edge-scroll loop.
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'move'
+            pointer.current = { x: event.clientX, y: event.clientY }
+          }}
+        >
           {dropIndicator === null ? null : (
             <div className={dropIndicator.className} style={dropIndicator.style} aria-hidden />
           )}

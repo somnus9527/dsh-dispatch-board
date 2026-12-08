@@ -2680,6 +2680,20 @@ expect(Boolean(grip), 'a list card should offer a drag grip')
 expect(grip.getAttribute('draggable') === 'true', 'the grip itself should be the drag source')
 expect(!gripCard.hasAttribute('draggable'), 'the card must not drag from anywhere else')
 
+// 9a. A turn that finishes after another dispatch folded its card still shows
+//     its answer: the result is the reason the card exists, whatever the fold
+//     state was while it ran.
+waitScript.push('hold-turn')
+await dispatchInto('支付重构', '跑着的那一轮')
+const lateCard = cardFor('跑着的那一轮')
+await waitFor(() => lateCard?.getAttribute('data-status') === 'running', 'the held turn to run')
+expect(lateCard.querySelector('.db-report') === null, 'a running turn has no answer yet')
+await dispatchInto('接口联调', '把这一张放到最上面')
+releaseOpenTurns()
+await waitFor(() => lateCard.textContent.includes('本轮回声：跑着的那一轮'), 'the held turn to finish')
+expect(!lateCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
+  'a turn that just finished must show its answer')
+
 // 10. The card counts the Session's background jobs and can stop them from the
 //     panel: one row each, one stop per row, and one action for all live rows.
 const jobAt = Date.now() - 60_000
