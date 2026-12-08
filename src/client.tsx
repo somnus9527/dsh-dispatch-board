@@ -4588,12 +4588,22 @@ const CSS = `
 /* A control that acts on the whole list sits beside the count, not with the
    right-edge search and filter: it belongs to the items, not to finding one. */
 .db-zone-lead { display: inline-flex; flex: none; align-items: center; }
+/* The fold action and the layout tabs are one control group: same height, one
+   short gap, and the header's own gap separates the group from the title. */
+.db-zone-actions {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+}
 .db-fold-all {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex: none;
-  padding: 2px 8px 2px 6px;
+  box-sizing: border-box;
+  height: 22px;
+  padding: 0 8px 0 6px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 999px;
   background: var(--dsw-alias-bg-layer-1);
@@ -4611,9 +4621,12 @@ const CSS = `
 /* Two layouts, one segmented control beside the fold action. */
 .db-layout-tabs {
   display: inline-flex;
+  align-items: center;
   flex: none;
+  box-sizing: border-box;
+  height: 22px;
   gap: 2px;
-  padding: 2px;
+  padding: 1px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 999px;
   background: var(--dsw-alias-bg-layer-1);
@@ -4622,7 +4635,7 @@ const CSS = `
   display: grid;
   place-items: center;
   width: 24px;
-  height: 20px;
+  height: 18px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -4659,13 +4672,21 @@ const CSS = `
 .db-drag-handle:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .db-drag-handle:active { cursor: grabbing; }
 .db-card.is-dragging, .db-tile.is-dragging { opacity: .45; }
-/* The slot a dragged card would land in: a line for the list, a ring for the
-   grid, both painted on the neighbour instead of a placeholder that shifts the
-   page while the pointer moves. */
-.db-card.is-drop-before { box-shadow: 0 -2px 0 0 var(--dsw-alias-state-business-primary); }
-.db-card.is-drop-after { box-shadow: 0 2px 0 0 var(--dsw-alias-state-business-primary); }
-.db-tile.is-drop-before { box-shadow: inset 2px 0 0 0 var(--dsw-alias-state-business-primary); }
-.db-tile.is-drop-after { box-shadow: inset -2px 0 0 0 var(--dsw-alias-state-business-primary); }
+/* Where the dragged card would land: one rule painted over the feed at the
+   target's edge, full width between list cards and full height between grid
+   columns. It is fixed-positioned, so nothing reflows while the pointer moves. */
+.db-drop-indicator {
+  position: fixed;
+  z-index: 45;
+  pointer-events: none;
+  border-radius: 2px;
+  background: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary), 0 0 10px 0 var(--dsw-alias-state-business-primary);
+  animation: db-drop-line-in .12s ease both;
+}
+.db-drop-indicator.is-horizontal { height: 2px; }
+.db-drop-indicator.is-vertical { width: 2px; }
+@keyframes db-drop-line-in { from { opacity: 0 } to { opacity: 1 } }
 /* Search and filter controls sit at the right edge of every zone header, so
    the three sections read as one column of the same header. */
 .db-search {
@@ -9707,14 +9728,9 @@ function flashFocus(node: HTMLElement): () => void {
  * is a gesture users make by accident when they try to select a sentence.
  */
 interface CardDrag {
-  /** Whether the card may start a drag right now (its grip is held). */
-  draggable: boolean
   /** Whether this card is the one in flight. */
   dragging: boolean
-  /** Side of this card the dragged card would land on. */
-  dropSide: 'before' | 'after' | null
-  /** Arm the card, called from the grip's mousedown. */
-  onArm: () => void
+  /** Starts a drag from the card's grip, which is the only drag source. */
   onDragStart: (event: React.DragEvent<HTMLElement>) => void
   onDragEnd: () => void
   onDragOver: (event: React.DragEvent<HTMLElement>) => void
@@ -9982,13 +9998,10 @@ function ThreadCard(props: {
 
   return (
     <article
-      className={`db-card${filing ? ' is-filing' : ''}${drag?.dragging === true ? ' is-dragging' : ''}${drag?.dropSide === undefined || drag?.dropSide === null ? '' : ` is-drop-${drag.dropSide}`}`}
+      className={`db-card${filing ? ' is-filing' : ''}${drag?.dragging === true ? ' is-dragging' : ''}`}
       data-status={status}
       data-thread-id={thread.id}
       ref={cardRef}
-      draggable={drag?.draggable === true}
-      onDragStart={drag?.onDragStart}
-      onDragEnd={drag?.onDragEnd}
       onDragOver={drag?.onDragOver}
       onDrop={drag?.onDrop}
     >
@@ -9998,9 +10011,11 @@ function ThreadCard(props: {
           <button
             type="button"
             className="db-drag-handle"
+            draggable
             title={t('feedOrderHint')}
             aria-label={t('feedOrderHint')}
-            onMouseDown={(event) => { event.preventDefault(); drag.onArm() }}
+            onDragStart={drag.onDragStart}
+            onDragEnd={drag.onDragEnd}
           >
             <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden>
               <circle cx="2.5" cy="2.5" r="1.3" /><circle cx="7.5" cy="2.5" r="1.3" />
@@ -10256,8 +10271,6 @@ function TaskTile(props: {
   board: Board
   /** Whether this tile is the one being dragged. */
   dragging: boolean
-  /** Which edge of this tile the dragged card would land on. */
-  dropSide: 'before' | 'after' | null
   /** Point the card's own controls at this thread's workspace. */
   onSelectWorkspace: (workspaceId: string) => void
   onDragStart: (event: React.DragEvent<HTMLElement>) => void
@@ -10265,7 +10278,7 @@ function TaskTile(props: {
   onDragOver: (event: React.DragEvent<HTMLElement>) => void
   onDrop: (event: React.DragEvent<HTMLElement>) => void
 }) {
-  const { thread, t, board, dragging, dropSide, onSelectWorkspace, onDragStart, onDragEnd, onDragOver, onDrop } = props
+  const { thread, t, board, dragging, onSelectWorkspace, onDragStart, onDragEnd, onDragOver, onDrop } = props
   const status = threadStatus(thread)
   const title = thread.sessionTitle ?? thread.title
   const open = (): void => {
@@ -10274,7 +10287,7 @@ function TaskTile(props: {
   }
   return (
     <article
-      className={`db-tile${dragging ? ' is-dragging' : ''}${dropSide === null ? '' : ` is-drop-${dropSide}`}`}
+      className={`db-tile${dragging ? ' is-dragging' : ''}`}
       data-status={status}
       data-thread-id={thread.id}
       draggable
@@ -12549,23 +12562,42 @@ function Panel(props: any) {
 
   // --- Feed order -------------------------------------------------------------
   // One drag serves both layouts: the card being moved, the card under the
-  // pointer, and which of its two edges the drop lands on.
-  const [drag, setDrag] = useState<{ id: string; overId: string | null; after: boolean } | null>(null)
-  /** Card whose grip is held; only then does its element start a drag. */
-  const [armed, setArmed] = useState<string | null>(null)
+  // pointer, which of its two edges the drop lands on, and where that edge sits
+  // on screen so the insertion line can be drawn over the feed.
+  const [drag, setDrag] = useState<{
+    id: string
+    overId: string | null
+    after: boolean
+    /** Viewport box of the target, or null before the first dragover. */
+    box: { left: number; top: number, width: number; height: number } | null
+  } | null>(null)
   const layout = ui.feedLayout
 
   /**
    * Which of the target's two edges the pointer is past.
+   *
+   * The split leans towards "after" — dragging down (or rightwards in the grid)
+   * is the common gesture — and a side that has been chosen holds until the
+   * pointer leaves a small band, so the insertion line does not flicker while
+   * the pointer travels along one edge.
    * @param event - the dragover event on the target.
-   * @param grid - whether the feed flows in rows (right half counts as after).
+   * @param grid - whether the feed flows in rows, where the horizontal axis decides.
+   * @param chosen - the side already chosen for this target, or null.
    * @returns whether the drop lands after the target.
    */
-  const dropSideOf = (event: React.DragEvent<HTMLElement>, grid: boolean): boolean => {
+  const dropSideOf = (
+    event: React.DragEvent<HTMLElement>,
+    grid: boolean,
+    chosen: boolean | null = null,
+  ): boolean => {
     const rect = event.currentTarget.getBoundingClientRect()
-    const x = (event.clientX - rect.left) / Math.max(1, rect.width)
-    const y = (event.clientY - rect.top) / Math.max(1, rect.height)
-    return grid ? x > 0.5 || y > 0.75 : y > 0.5
+    const ratio = grid
+      ? (event.clientX - rect.left) / Math.max(1, rect.width)
+      : (event.clientY - rect.top) / Math.max(1, rect.height)
+    const bias = grid ? 0.5 : 0.42
+    const band = 0.08
+    if (chosen === null) return ratio > bias
+    return chosen ? ratio > bias - band : ratio > bias + band
   }
 
   const beginDrag = (event: React.DragEvent<HTMLElement>, id: string): void => {
@@ -12573,21 +12605,26 @@ function Panel(props: any) {
     // in state because a drop target has to know which card is above it.
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', id)
-    setDrag({ id, overId: null, after: false })
+    // The grip is the drag source in the list layout, so the picture under the
+    // pointer is the whole card rather than a 10px handle.
+    const card = event.currentTarget.closest<HTMLElement>('[data-thread-id]')
+    if (card !== null && typeof event.dataTransfer.setDragImage === 'function') {
+      const box = card.getBoundingClientRect()
+      event.dataTransfer.setDragImage(card, Math.min(Math.max(8, event.clientX - box.left), box.width - 8), Math.min(28, box.height / 2))
+    }
+    setDrag({ id, overId: null, after: false, box: null })
   }
 
-  const endDrag = (): void => {
-    setDrag(null)
-    setArmed(null)
-  }
+  const endDrag = (): void => setDrag(null)
 
   const overCard = (event: React.DragEvent<HTMLElement>, id: string, grid: boolean): void => {
     if (drag === null || drag.id === id) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
-    const after = dropSideOf(event, grid)
+    const after = dropSideOf(event, grid, drag.overId === id ? drag.after : null)
     if (drag.overId === id && drag.after === after) return
-    setDrag({ ...drag, overId: id, after })
+    const rect = event.currentTarget.getBoundingClientRect()
+    setDrag({ ...drag, overId: id, after, box: { left: rect.left, top: rect.top, width: rect.width, height: rect.height } })
   }
 
   const dropOn = (event: React.DragEvent<HTMLElement>, id: string, grid: boolean): void => {
@@ -12597,10 +12634,25 @@ function Panel(props: any) {
     endDrag()
   }
 
-  /** Drop class for the card or tile under the pointer. */
-  const dropSideFor = (id: string): 'before' | 'after' | null => (
-    drag === null || drag.id === id || drag.overId !== id ? null : drag.after ? 'after' : 'before'
-  )
+  /**
+   * The insertion line: a full-width rule between two list cards, and a
+   * full-height rule between two grid columns. It is painted over the feed at
+   * fixed coordinates so nothing reflows while the pointer moves.
+   */
+  const dropIndicator = (() => {
+    if (drag === null || drag.overId === null || drag.box === null) return null
+    const box = drag.box
+    const offset = drag.after ? (layout === 'grid' ? box.width : box.height) : 0
+    return layout === 'grid'
+      ? {
+        className: 'db-drop-indicator is-vertical',
+        style: { left: Math.round(box.left + offset) - 2, top: Math.round(box.top) - 2, height: Math.round(box.height) + 4 },
+      }
+      : {
+        className: 'db-drop-indicator is-horizontal',
+        style: { left: Math.round(box.left) - 2, top: Math.round(box.top + offset) - 2, width: Math.round(box.width) + 4 },
+      }
+  })()
 
   /** One feed item in either layout. */
   const feedItem = (thread: Thread): React.ReactNode => (layout === 'grid'
@@ -12611,7 +12663,6 @@ function Panel(props: any) {
         t={t}
         board={board}
         dragging={drag?.id === thread.id}
-        dropSide={dropSideFor(thread.id)}
         onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
         onDragStart={event => beginDrag(event, thread.id)}
         onDragEnd={endDrag}
@@ -12635,10 +12686,7 @@ function Panel(props: any) {
         replyFold={replyFold}
         repliesFolded={repliesFolded}
         drag={{
-          draggable: armed === thread.id,
           dragging: drag?.id === thread.id,
-          dropSide: dropSideFor(thread.id),
-          onArm: () => setArmed(thread.id),
           onDragStart: event => beginDrag(event, thread.id),
           onDragEnd: endDrag,
           onDragOver: event => overCard(event, thread.id, false),
@@ -12711,7 +12759,7 @@ function Panel(props: any) {
           count={visibleThreads.length}
           glyph={<TasksGlyph />}
           lead={(
-            <>
+            <span className="db-zone-actions">
               <button
                 type="button"
                 className="db-fold-all"
@@ -12759,7 +12807,7 @@ function Panel(props: any) {
                   </svg>
                 </button>
               </div>
-            </>
+            </span>
           )}
         >
           <StatusTally t={t} running={tally.running} waiting={tally.waiting} done={tally.done} failed={tally.failed} stopped={tally.stopped} />
@@ -12768,6 +12816,9 @@ function Panel(props: any) {
         </ZoneHead>
 
         <main className="db-feed">
+          {dropIndicator === null ? null : (
+            <div className={dropIndicator.className} style={dropIndicator.style} aria-hidden />
+          )}
           {snapshot.error ? <div className="db-error">{snapshot.error}</div> : null}
 
           {feedThreads.length === 0 ? (

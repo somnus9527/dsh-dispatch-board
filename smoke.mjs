@@ -2672,6 +2672,14 @@ await click(layoutTab('卡片列表'))
 expect(folding.host.querySelectorAll('.db-card').length >= 2, 'the card list should come back')
 expect(folding.host.querySelectorAll('.db-tile').length === 0, 'the tiles should leave with the grid layout')
 
+// A list card drags from its grip and nowhere else: an always-draggable card
+// would fight text selection inside the answer.
+const gripCard = folding.host.querySelector('.db-card')
+const grip = gripCard.querySelector('.db-drag-handle')
+expect(Boolean(grip), 'a list card should offer a drag grip')
+expect(grip.getAttribute('draggable') === 'true', 'the grip itself should be the drag source')
+expect(!gripCard.hasAttribute('draggable'), 'the card must not drag from anywhere else')
+
 // 10. The card counts the Session's background jobs and can stop them from the
 //     panel: one row each, one stop per row, and one action for all live rows.
 const jobAt = Date.now() - 60_000
