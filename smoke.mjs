@@ -1759,6 +1759,26 @@ await flush()
 expect(!document.querySelector('.db-popup'), 'Escape should close the picker')
 expect(Boolean(replyCard.querySelector('.db-reply')), 'closing the picker must not close the reply box')
 
+// 21a. A reply is a prompt, so its box answers `@` and `/` exactly like the
+//      composer: the menu opens above the box, and Enter takes the active row.
+const replyBox = () => replyCard.querySelector('.db-reply .db-input')
+const replyMenu = () => replyCard.querySelector('.db-reply .db-mention')
+await typeInto(replyBox(), '@')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+expect(Boolean(replyMenu()), '@ should open the file menu in a reply box')
+expect(replyCard.querySelectorAll('.db-reply .db-mention-item').length > 0,
+  'the reply file menu should list the workspace files')
+await typeInto(replyBox(), '/dsh')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+expect(Boolean(replyMenu()), '/ should open the command menu in a reply box')
+await act(async () => {
+  replyBox().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+})
+await flush()
+expect(replyBox().__boardInput.text().includes('dsh-code-review'),
+  `Enter should take the reply skill row, saw ${JSON.stringify(replyBox().__boardInput.text())}`)
+await typeInto(replyBox(), '')
+
 // 22. A settings write publishes a fresh snapshot: the segmented control shows
 //     the new value immediately instead of the one it had when the popover
 //     opened (the board's change signature must include settings).
@@ -1864,6 +1884,20 @@ expect(Boolean(goalRow), 'the goal command should be listed after filtering')
 await act(async () => { goalRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await flush()
 expect(composerValue() === '/goal ', `an argued command should insert its name and a space, saw ${JSON.stringify(composerValue())}`)
+
+// Enter belongs to an open menu: the editor answers it before the plain-text
+// extension would turn it into a line break, so the token is replaced.
+await typeInto(composerTextarea(), '/dsh')
+await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+expect(Boolean(document.querySelector('.db-mention')), '/dsh should keep the menu open')
+await act(async () => {
+  composerTextarea().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+})
+await flush()
+expect(composerValue().includes('dsh-code-review'),
+  `Enter over the menu should take the skill row, saw ${JSON.stringify(composerValue())}`)
+expect(!composerValue().includes('\n'),
+  `Enter over the menu must not also break the line, saw ${JSON.stringify(composerValue())}`)
 
 await typeInto(composerTextarea(), '/compact')
 await act(async () => {

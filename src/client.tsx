@@ -5330,6 +5330,8 @@ const CSS = `
 .db-btn.is-danger:hover { color: var(--dsw-alias-state-error-primary); }
 .db-btn.is-quiet { color: var(--dsw-alias-label-tertiary); }
 .db-reply { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+/* The reply box anchors the candidate menu that opens above it. */
+.db-reply-input { position: relative; }
 .db-ta {
   width: 100%;
   box-sizing: border-box;
@@ -5491,11 +5493,15 @@ const CSS = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* One quoted excerpt, sitting where it will be sent from. */
+/* One quoted excerpt, sitting where it will be sent from. The chip is as wide
+   as its text, up to a ceiling a long excerpt cannot push past; past that it
+   clips, and the hover title carries the whole quote. */
 .db-quote-block {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: fit-content;
+  max-width: min(100%, 520px);
   margin: 0 0 6px;
   padding: 3px 8px;
   border-left: 2px solid var(--dsw-alias-state-business-primary);
@@ -9389,6 +9395,8 @@ function ThreadCard(props: {
   /** The card owns the quote gesture: its text is outside the conversation transcript. */
   const cardRef = useRef<HTMLElement | null>(null)
   const replyInput = useRef<BoardInputHandle | null>(null)
+  /** One-shot request to open a card control from `/model` or `/permission`. */
+  const [replyPicker, setReplyPicker] = useState<{ kind: 'model' | 'permission'; nonce: number } | null>(null)
   /** Sink the open question box lends the card; see `quoteFromCard`. */
   const answerQuote = useRef<((text: string) => boolean) | null>(null)
   const focused = focus !== null && focus.threadId === thread.id
@@ -9485,10 +9493,46 @@ function ThreadCard(props: {
     board.adoptSessionTitle(thread, liveSessionTitle)
   }, [board, thread, liveSessionTitle])
 
+  /** Open one control the reply box owns, or explain why it is absent. */
+  const openReplyPicker = (kind: 'model' | 'permission'): void => {
+    if (kind === 'model' && (models?.length ?? 0) === 0) {
+      board.notify(t('modelUnavailable'))
+      return
+    }
+    if (kind === 'permission' && (permissions?.length ?? 0) === 0) {
+      board.notify(t('permissionUnavailable'))
+      return
+    }
+    setReplyPicker({ kind, nonce: Date.now() })
+  }
+
+  // A reply is a prompt, so it answers the same `@` and `/` tokens the composer
+  // does; the card's own Session is what a command runs against.
+  const replyTriggers = useTriggers({
+    t,
+    board,
+    input: replyInput,
+    workspaceId: thread.workspaceId,
+    commandSessionId: thread.sessionId ?? '',
+    commandReady: thread.sessionId !== undefined && thread.workspaceId.length > 0,
+    resolveCommandSession: async () => thread.sessionId ?? null,
+    attachments: draft.attachments,
+    openModel: () => openReplyPicker('model'),
+    openPermission: () => openReplyPicker('permission'),
+    pickFile: () => draft.pick(),
+    clear: () => {
+      setReplyText('')
+      replyInput.current?.setText('')
+      draft.clear()
+    },
+  })
+
   const replyBody = replyText
   const sendReply = async (): Promise<void> => {
     if (replySending || (replyBody.length === 0 && draft.attachments.length === 0)) return
     const text = replyBody
+    // A command line runs here rather than travelling as the turn's prompt.
+    if (await replyTriggers.runCommandLine(text)) return
     const attachments = draft.attachments
     const controls = { model: replyModel, effort: replyEffort, permission: replyPermission }
     setReplySending(true)
@@ -9736,20 +9780,29 @@ function ThreadCard(props: {
 
       {replying ? (
         <div className="db-reply" onDragOver={event => event.preventDefault()} onDrop={draft.onDrop}>
-          <BoardInput
-            ref={replyInput}
-            initialText={replySeed}
-            placeholder={t('replyPlaceholder')}
-            label={t('replyPlaceholder')}
-            className="db-input db-ta"
-            boxClassName="db-input-box"
-            minHeight={62}
-            onChange={setReplyText}
-            removeQuoteLabel={t('quoteRemove')}
-            onSubmit={() => { void sendReply() }}
-            onFiles={files => draft.addFiles(files)}
-            disabled={replySending}
-          />
+          {/* The box anchors its own candidate menu, which opens above it. */}
+          <div className="db-reply-input">
+            <BoardInput
+              ref={replyInput}
+              initialText={replySeed}
+              placeholder={t('replyPlaceholder')}
+              label={t('replyPlaceholder')}
+              className="db-input db-ta"
+              boxClassName="db-input-box"
+              minHeight={62}
+              onChange={(value, _caret, paragraph) => {
+                setReplyText(value)
+                replyTriggers.scan(paragraph)
+              }}
+              removeQuoteLabel={t('quoteRemove')}
+              onSubmit={() => { void sendReply() }}
+              onEnter={() => replyTriggers.handleEnter()}
+              onKeyDown={event => { replyTriggers.handleKey(event) }}
+              onFiles={files => draft.addFiles(files)}
+              disabled={replySending}
+            />
+            {replyTriggers.menu}
+          </div>
           <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
           <div className="db-actions" style={{ marginTop: 0 }}>
             <AttachButton t={t} onPick={draft.pick} inputRef={draft.inputRef} onFiles={draft.addFiles} />
@@ -9763,6 +9816,7 @@ function ThreadCard(props: {
               current={replyCurrent}
               currentPermission={replyPermissionCurrent}
               permissionDefault={permissionDefault}
+              request={replyPicker}
               onModel={value => { setReplyModel(value); setReplyEffort('') }}
               onEffort={setReplyEffort}
               onPermission={setReplyPermission}
@@ -10241,6 +10295,399 @@ function TriggerMenu(props: {
   )
 }
 
+/** What one draft surface lends the `#`, `@`, and `/` menus. */
+interface TriggerOptions {
+  t: Locale
+  board: Board
+  /** The editable box a pick rewrites. */
+  input: React.MutableRefObject<BoardInputHandle | null>
+  /** Workspace whose files and catalogs the menus read. */
+  workspaceId: string | null
+  /** Session the catalogs are read through; empty asks for the workspace's draft Session. */
+  commandSessionId: string
+  /** Whether a command catalog can be queried yet. */
+  commandReady: boolean
+  /** Session a picked command runs against, once one exists. */
+  resolveCommandSession: () => Promise<string | null>
+  /** Attachments the draft carries; a command that refuses them says so instead of running. */
+  attachments: readonly OutgoingAttachment[]
+  /** Rows `#` offers; absent leaves `#` a literal character on this surface. */
+  targets?: (query: string) => MentionItem[]
+  /** Takes a `#` pick. */
+  onTarget?: (item: MentionItem) => void
+  /** Panel control `/model` opens; absent drops that row. */
+  openModel?: () => void
+  /** Panel control `/permission` opens; absent drops that row. */
+  openPermission?: () => void
+  /** Attach picker `/file` opens; absent drops that row. */
+  pickFile?: () => void
+  /** Drops the draft once a command has run on its own. */
+  clear?: () => void
+}
+
+/** What {@link useTriggers} hands back to the box that owns the draft. */
+interface TriggerHandle {
+  /** Rendered candidate menu, or null when no token is being typed. */
+  menu: React.ReactNode
+  /** Reads the token under the caret; call on every draft change. */
+  scan(paragraph: { text: string; caret: number } | null): void
+  /** Arrow and Escape keys the open menu owns. */
+  handleKey(event: React.KeyboardEvent<HTMLDivElement>): void
+  /** Enter over the open menu; `true` when the menu took the key. */
+  handleEnter(): boolean
+  /** Commands the `/` menu already loaded, reused when a typed command line is sent. */
+  commands: CommandItem[]
+  /** Skills the `/` menu already loaded, reused the same way. */
+  skills: SkillItem[]
+  /** Runs a typed `/…` line instead of sending it; `false` leaves it a prompt. */
+  runCommandLine(line: string): Promise<boolean>
+  /** Dismiss the open menu without picking. */
+  close(): void
+}
+
+/**
+ * Candidate menus for one draft surface.
+ *
+ * Every editable box offers the same three tokens: `#` names a dispatch target
+ * where the surface has one, `@` a workspace file, and a leading `/` a Host
+ * command or a skill. Candidates come from the Host's own catalogs, so a box
+ * never offers less than the Session composer it stands beside.
+ * @param options - the box, its scope, and what each pick does on this surface.
+ * @returns the menu to render and the key arbitration the box calls.
+ */
+function useTriggers(options: TriggerOptions): TriggerHandle {
+  const {
+    t, board, input, workspaceId, commandSessionId, commandReady, resolveCommandSession, attachments, targets,
+    onTarget, openModel, openPermission, pickFile, clear,
+  } = options
+  const [trigger, setTrigger] = useState<TriggerState | null>(null)
+  const [index, setIndex] = useState(0)
+  /** `@` candidates; the workspace-scoped query owns the list. */
+  const [fileItems, setFileItems] = useState<FileItem[]>([])
+  /** `/` candidates; one catalog load serves every query until the scope changes. */
+  const [commandItems, setCommandItems] = useState<CommandItem[]>([])
+  const [skillItems, setSkillItems] = useState<SkillItem[]>([])
+  const [loading, setLoading] = useState(false)
+
+  // File candidates are a workspace query: no workspace means an empty list,
+  // never a query against someone else's cwd.
+  useEffect(() => {
+    if (!trigger || trigger.kind !== '@') return undefined
+    if (!workspaceId) {
+      setFileItems([])
+      setLoading(false)
+      return undefined
+    }
+    const controller = new AbortController()
+    setLoading(true)
+    const timer = window.setTimeout(() => {
+      void board.loadFileReferences(workspaceId, trigger.query, trigger.quoted === true, controller.signal)
+        .then(items => {
+          if (!controller.signal.aborted) setFileItems(items)
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setLoading(false)
+        })
+    }, 100)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [trigger?.kind, trigger?.query, trigger?.quoted, workspaceId, board])
+
+  // Host commands and skills load once per open and scope. The query filters
+  // this list locally, exactly like the native '/' menu.
+  useEffect(() => {
+    if (!trigger || trigger.kind !== '/') return undefined
+    if (!commandReady) {
+      setCommandItems([])
+      setSkillItems([])
+      setLoading(false)
+      return undefined
+    }
+    const controller = new AbortController()
+    setLoading(true)
+    void board.loadCommandsAndSkills(workspaceId, commandSessionId.length > 0 ? commandSessionId : null, controller.signal)
+      .then(loaded => {
+        if (controller.signal.aborted) return
+        setCommandItems(loaded.commands)
+        setSkillItems(loaded.skills)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [trigger?.kind, workspaceId, commandReady, commandSessionId, board])
+
+  const items = useMemo<TriggerItem[]>(() => {
+    if (!trigger) return []
+    if (trigger.kind === '#') return targets === undefined ? [] : targets(trigger.query)
+    const query = trigger.query.trim().toLowerCase()
+    const match = (haystack: string): boolean => query.length === 0 || haystack.toLowerCase().includes(query)
+    if (trigger.kind === '@') return fileItems.filter(item => match(item.path))
+    // The literal is typed before it is filtered: narrowing a `kind` through a
+    // `.filter()` call would widen it back to `string`.
+    const client: CommandItem[] = []
+    if (openModel !== undefined) {
+      client.push({ kind: 'command', name: 'model', description: t('commandModelHint'), attachments: false })
+    }
+    if (pickFile !== undefined) {
+      client.push({ kind: 'command', name: 'file', description: t('commandFileHint'), attachments: false })
+    }
+    const builtin = client.filter(item => match(`${item.name} ${item.description ?? ''}`))
+    const commands = commandItems
+      .filter(item => match(`${item.name} ${item.description ?? ''}`))
+      .map((item): CommandItem => item)
+    const skills = skillItems
+      .filter(item => match(`${item.name} ${item.description ?? ''}`))
+      .map((item): SkillItem => item)
+    return [...builtin, ...commands, ...skills]
+  }, [trigger, targets, fileItems, commandItems, skillItems, t, openModel, pickFile])
+
+  /** Directory currently scoped by the `@` token, ending with `/`. */
+  const drillPath = trigger?.kind === '@' && trigger.query.includes('/')
+    ? trigger.query.slice(0, trigger.query.lastIndexOf('/') + 1)
+    : undefined
+
+  // A shrinking candidate list must not leave the keyboard on a vanished row.
+  useEffect(() => {
+    setIndex(value => Math.min(value, Math.max(0, items.length - 1)))
+  }, [items.length])
+
+  // Candidates belong to the workspace that produced them, and a menu left open
+  // on the old one would answer for the new one.
+  useEffect(() => {
+    setFileItems([])
+    setCommandItems([])
+    setSkillItems([])
+    setTrigger(null)
+    setIndex(0)
+  }, [workspaceId])
+
+  /** Walk one directory up while keeping the file menu open. */
+  const drillUp = (): void => {
+    if (!trigger || trigger.kind !== '@' || drillPath === undefined) return
+    const trimmed = drillPath.replace(/\/+$/u, '')
+    const slash = trimmed.lastIndexOf('/')
+    const parent = slash >= 0 ? trimmed.slice(0, slash + 1) : ''
+    const insertion = parent.length > 0 ? (trigger.quoted ? `@"${parent}` : `@${parent}`) : '@'
+    input.current?.replaceWithText(trigger.start, trigger.caret, insertion)
+    setTrigger({
+      kind: '@',
+      start: trigger.start,
+      caret: trigger.start + insertion.length,
+      query: parent,
+      quoted: trigger.quoted === true,
+    })
+    setIndex(0)
+    input.current?.focus()
+  }
+
+  const pick = async (picked: TriggerItem): Promise<void> => {
+    if (!trigger) return
+    const start = trigger.start
+    const caret = trigger.caret
+    const close = (): void => { setTrigger(null); setIndex(0) }
+    /** Replace the typed token with one atomic chip carrying the same text. */
+    const replaceChip = (chip: InlineChip): void => {
+      input.current?.replaceWithChip(start, caret, chip)
+      close()
+    }
+    const replaceText = (insertion: string): void => {
+      input.current?.replaceWithText(start, caret, insertion)
+      close()
+    }
+    if (picked.kind === 'file') {
+      const mentionText = fileMentionText(picked.path, picked.fileKind, trigger.quoted === true)
+      if (mentionText === undefined) return
+      if (picked.fileKind === 'directory') {
+        // A directory is a scope, not a reference: keep the menu open and
+        // replace the token with `@dir/` so the next pass lists its children.
+        // The rewritten token re-scans as `@dir/`, so the menu stays open on
+        // that directory without a second source of truth for the query.
+        input.current?.replaceWithText(start, caret, mentionText)
+        setIndex(0)
+        return
+      }
+      replaceChip({ kind: 'file', text: mentionText, label: picked.path.split('/').at(-1) ?? picked.path })
+      return
+    }
+    if (picked.kind === 'skill') {
+      replaceChip({ kind: 'skill', text: `/${picked.name} `, label: `/${picked.name}` })
+      return
+    }
+    if (picked.kind === 'command') {
+      // Client-side commands open the surface's own control; they never create
+      // a card and never travel to the Host as text.
+      if (picked.name === 'model' && openModel !== undefined) {
+        replaceText('')
+        openModel()
+        return
+      }
+      if (picked.name === 'file' && pickFile !== undefined) {
+        replaceText('')
+        pickFile()
+        return
+      }
+      if (picked.name === 'permission' && openPermission !== undefined) {
+        replaceText('')
+        openPermission()
+        return
+      }
+      if (picked.attachments === false && attachments.length > 0) {
+        board.notify(t('commandAttachmentsUnsupported'))
+        return
+      }
+      // A command without an argument keeps the menu as its launcher: it runs
+      // now and reports through the toast instead of entering the task feed.
+      if (picked.hint === undefined) {
+        const sessionId = await resolveCommandSession()
+        if (!sessionId) {
+          board.notify(t('commandNeedsWorkspace'))
+          return
+        }
+        replaceText('')
+        try {
+          const result = await board.executeCommand(sessionId, `/${picked.name}`, attachments)
+          if (result.length > 0) board.notify(result)
+          if (clear !== undefined && (input.current?.text().trim().length ?? 1) === 0) clear()
+        } catch (error: any) {
+          board.notify(errorMessage(error))
+        }
+        return
+      }
+      replaceChip({ kind: 'command', text: `/${picked.name} `, label: `/${picked.name}` })
+      return
+    }
+    // `#` names the dispatch target and leaves no token behind.
+    input.current?.replaceWithText(start, caret, '')
+    close()
+    onTarget?.(picked)
+    input.current?.focus()
+  }
+
+  /**
+   * Run a typed command line instead of sending it as a prompt.
+   *
+   * A name the Host catalog carries runs the way the menu would, arguments and
+   * all; `/model`, `/file`, and `/permission` open the surface's own control. A
+   * name the catalog does not carry stays a prompt, exactly like the native
+   * composer's `/foo`.
+   * @param line - the draft's text.
+   * @returns whether the command consumed the line.
+   */
+  const runCommandLine = async (line: string): Promise<boolean> => {
+    const task = line.trim()
+    if (!task.startsWith('/')) return false
+    let commands = commandItems
+    let skills = skillItems
+    if (commands.length === 0 && skills.length === 0) {
+      const loaded = await board.loadCommandsAndSkills(
+        workspaceId,
+        commandSessionId.length > 0 ? commandSessionId : null,
+      )
+      commands = loaded.commands
+      skills = loaded.skills
+    }
+    const first = task.slice(1).split(/\s+/u)[0] ?? ''
+    const command = commands.find(item => item.name === first)
+    if (command === undefined) return false
+    const args = task.slice(1 + first.length).trim()
+    /** Drop the line the command already answered. */
+    const done = (): void => {
+      closeMenu()
+      input.current?.setText('')
+    }
+    if (first === 'model' && openModel !== undefined) {
+      done()
+      openModel()
+      return true
+    }
+    if (first === 'file' && pickFile !== undefined) {
+      done()
+      pickFile()
+      return true
+    }
+    if (first === 'permission' && args.length === 0 && openPermission !== undefined) {
+      done()
+      openPermission()
+      return true
+    }
+    if (!command.attachments && attachments.length > 0) {
+      board.notify(t('commandAttachmentsUnsupported'))
+      return true
+    }
+    const sessionId = await resolveCommandSession()
+    if (!sessionId) {
+      board.notify(t('commandNeedsWorkspace'))
+      return true
+    }
+    try {
+      const result = await board.executeCommand(sessionId, task, attachments)
+      if (result.length > 0) board.notify(result)
+      done()
+      clear?.()
+    } catch (error: any) {
+      board.notify(errorMessage(error))
+    }
+    return true
+  }
+
+  const scan = (paragraph: { text: string; caret: number } | null): void => {
+    const next = paragraph === null ? null : findTrigger(paragraph.text, paragraph.caret)
+    // A surface with no dispatch target never turns `#` into a menu.
+    setTrigger(next !== null && next.kind === '#' && targets === undefined ? null : next)
+    setIndex(0)
+  }
+
+  const handleKey = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (trigger === null) return
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      setIndex(value => Math.min(items.length - 1, value + 1))
+      return
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      setIndex(value => Math.max(0, value - 1))
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeMenu()
+    }
+  }
+
+  const closeMenu = (): void => {
+    setTrigger(null)
+    setIndex(0)
+  }
+
+  const handleEnter = (): boolean => {
+    if (trigger === null) return false
+    const picked = items[index]
+    if (picked === undefined) return false
+    void pick(picked)
+    return true
+  }
+
+  const menu = trigger === null ? null : (
+    <TriggerMenu
+      t={t}
+      kind={trigger.kind}
+      items={items}
+      index={index}
+      loading={loading}
+      drillPath={trigger.kind === '@' ? drillPath : undefined}
+      onUp={trigger.kind === '@' && drillPath !== undefined ? drillUp : undefined}
+      empty={workspaceId === null && trigger.kind !== '#' ? t('mentionNoWorkspace') : undefined}
+      onPick={item => { void pick(item) }}
+    />
+  )
+
+  return { menu, scan, handleKey, handleEnter, runCommandLine, commands: commandItems, skills: skillItems, close: closeMenu }
+}
+
 /**
  * Sessions of the selected workspace, offered as an explicit continuation target.
  *
@@ -10546,14 +10993,6 @@ function Composer(props: {
   const [text, setText] = useState(savedComposer?.text ?? '')
   const [mode, setMode] = useState<Mode>(savedComposer?.mode ?? settings.defaultMode)
   const [targetSessionId, setTargetSessionId] = useState(savedComposer?.targetSessionId ?? '')
-  const [trigger, setTrigger] = useState<TriggerState | null>(null)
-  const [triggerIndex, setTriggerIndex] = useState(0)
-  /** `@` candidates; the workspace-scoped query owns the list. */
-  const [fileItems, setFileItems] = useState<FileItem[]>([])
-  /** `/` candidates; one catalog load serves every query until the target changes. */
-  const [commandItems, setCommandItems] = useState<CommandItem[]>([])
-  const [skillItems, setSkillItems] = useState<SkillItem[]>([])
-  const [triggerLoading, setTriggerLoading] = useState(false)
   /** One-shot request to open a panel control from `/model`, `/file`, or `/permission`. */
   const [pickerRequest, setPickerRequest] = useState<{ kind: 'model' | 'permission'; nonce: number } | null>(null)
   // Opening the board always starts with no handoff: a new session attaches a
@@ -10622,11 +11061,6 @@ function Composer(props: {
     lastWorkspace.current = workspaceId
     if (previous === null || previous === workspaceId) return
     setText(value => stripAtMentions(value))
-    setTrigger(null)
-    setTriggerIndex(0)
-    setFileItems([])
-    setCommandItems([])
-    setSkillItems([])
   }, [workspaceId])
 
   // Keep the draft current on every edit. The idle check keeps a composer that
@@ -10826,9 +11260,9 @@ function Composer(props: {
     window.requestAnimationFrame(() => { composerInput.current?.focus() })
   }, [prefill?.nonce])
 
-  const hashItems = useMemo<MentionItem[]>(() => {
-    if (!trigger || trigger.kind !== '#') return []
-    const query = trigger.query.trim().toLowerCase()
+  /** `#` rows for one query: workspaces head the list, then the newest sessions. */
+  const buildTargets = useCallback((raw: string): MentionItem[] => {
+    const query = raw.trim().toLowerCase()
     const match = (haystack: string): boolean => query.length === 0 || haystack.toLowerCase().includes(query)
     const sessionItems = allSessions
       .filter(entry => match(`${entry.row.displayTitle} ${entry.workspace.title}`))
@@ -10869,82 +11303,7 @@ function Composer(props: {
     // Workspaces head the list: searching a workspace name almost always means
     // "start something here", and a new dispatch only needs the workspace.
     return [...workspaceItems, ...sessionItems]
-  }, [trigger, allSessions, workspaces, sessions, workspaceId])
-
-  // File candidates are a workspace query: no workspace means an empty list,
-  // never a query against someone else's cwd.
-  useEffect(() => {
-    if (!trigger || trigger.kind !== '@') return undefined
-    if (!workspaceId) {
-      setFileItems([])
-      setTriggerLoading(false)
-      return undefined
-    }
-    const controller = new AbortController()
-    setTriggerLoading(true)
-    const timer = window.setTimeout(() => {
-      void board.loadFileReferences(workspaceId, trigger.query, trigger.quoted === true, controller.signal)
-        .then(items => {
-          if (!controller.signal.aborted) setFileItems(items)
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setTriggerLoading(false)
-        })
-    }, 100)
-    return () => {
-      window.clearTimeout(timer)
-      controller.abort()
-    }
-  }, [trigger?.kind, trigger?.query, trigger?.quoted, workspaceId, board])
-
-  // Host commands and skills load once per open/target. The query filters this
-  // list locally, exactly like the native '/' menu.
-  const commandTargetId = mode === 'new' ? '' : (targetSessionId || autoTarget?.id || '')
-  useEffect(() => {
-    if (!trigger || trigger.kind !== '/') return undefined
-    if (!workspaceId || (mode !== 'new' && commandTargetId.length === 0)) {
-      setCommandItems([])
-      setSkillItems([])
-      setTriggerLoading(false)
-      return undefined
-    }
-    const controller = new AbortController()
-    setTriggerLoading(true)
-    void board.loadCommandsAndSkills(workspaceId, commandTargetId.length > 0 ? commandTargetId : null, controller.signal)
-      .then(loaded => {
-        if (controller.signal.aborted) return
-        setCommandItems(loaded.commands)
-        setSkillItems(loaded.skills)
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setTriggerLoading(false)
-      })
-    return () => controller.abort()
-  }, [trigger?.kind, workspaceId, mode, commandTargetId, board])
-
-  const triggerItems = useMemo<TriggerItem[]>(() => {
-    if (!trigger) return []
-    if (trigger.kind === '#') return hashItems
-    const query = trigger.query.trim().toLowerCase()
-    const match = (haystack: string): boolean => query.length === 0 || haystack.toLowerCase().includes(query)
-    if (trigger.kind === '@') {
-      return fileItems.filter(item => match(item.path))
-    }
-    // The literal is typed before it is filtered: narrowing a `kind` through a
-    // `.filter()` call would widen it back to `string`.
-    const builtinCommands: CommandItem[] = [
-      { kind: 'command', name: 'model', description: t('commandModelHint'), attachments: false },
-      { kind: 'command', name: 'file', description: t('commandFileHint'), attachments: false },
-    ]
-    const client = builtinCommands.filter(item => match(`${item.name} ${item.description ?? ''}`))
-    const commands = commandItems
-      .filter(item => match(`${item.name} ${item.description ?? ''}`))
-      .map((item): CommandItem => item)
-    const skills = skillItems
-      .filter(item => match(`${item.name} ${item.description ?? ''}`))
-      .map((item): SkillItem => item)
-    return [...client, ...commands, ...skills]
-  }, [trigger, hashItems, fileItems, commandItems, skillItems, t])
+  }, [allSessions, workspaces, sessions, workspaceId])
 
   /** Open a `/model` or `/permission` panel control, or explain why it is absent. */
   const openPanelPicker = (kind: 'model' | 'permission'): void => {
@@ -10959,144 +11318,41 @@ function Composer(props: {
     setPickerRequest({ kind, nonce: Date.now() })
   }
 
-  /** Directory currently scoped by the `@` token, ending with `/`. */
-  const drillPath = trigger?.kind === '@' && trigger.query.includes('/')
-    ? trigger.query.slice(0, trigger.query.lastIndexOf('/') + 1)
-    : undefined
+  // Where a `/` command or skill line applies: a continuation or fork target,
+  // or the workspace's own draft Session when this dispatch starts one.
+  const commandTargetId = mode === 'new' ? '' : (targetSessionId || autoTarget?.id || '')
 
-  // A shrinking candidate list must not leave the keyboard on a vanished row.
-  useEffect(() => {
-    setTriggerIndex(index => Math.min(index, Math.max(0, triggerItems.length - 1)))
-  }, [triggerItems.length])
-
-  /** Walk one directory up while keeping the file menu open. */
-  const drillUp = (): void => {
-    if (!trigger || trigger.kind !== '@' || drillPath === undefined) return
-    const trimmed = drillPath.replace(/\/+$/u, '')
-    const slash = trimmed.lastIndexOf('/')
-    const parent = slash >= 0 ? trimmed.slice(0, slash + 1) : ''
-    const insertion = parent.length > 0 ? (trigger.quoted ? `@"${parent}` : `@${parent}`) : '@'
-    const next = text.slice(0, trigger.start) + insertion + text.slice(trigger.caret)
-    setText(next)
-    setTrigger({
-      kind: '@',
-      start: trigger.start,
-      caret: trigger.start + insertion.length,
-      query: parent,
-      quoted: trigger.quoted === true,
-    })
-    setTriggerIndex(0)
-    composerInput.current?.focus()
-  }
-
-  const pickTrigger = async (picked: TriggerItem): Promise<void> => {
-    if (!trigger) return
-    const start = trigger.start
-    const caret = trigger.caret
-    const close = (): void => { setTrigger(null); setTriggerIndex(0) }
-    /** Replace the typed token with one atomic chip carrying the same text. */
-    const replaceChip = (insertion: string, chip: InlineChip): string => {
-      const paragraph = composerInput.current?.paragraph()
-      const before = paragraph?.text.slice(0, start) ?? ''
-      const after = paragraph?.text.slice(caret) ?? ''
-      composerInput.current?.replaceWithChip(start, caret, chip)
-      close()
-      return `${before}${insertion}${after}`
-    }
-    const replaceText = (insertion: string): string => {
-      const paragraph = composerInput.current?.paragraph()
-      const before = paragraph?.text.slice(0, start) ?? ''
-      const after = paragraph?.text.slice(caret) ?? ''
-      composerInput.current?.replaceWithText(start, caret, insertion)
-      close()
-      return `${before}${insertion}${after}`
-    }
-    if (picked.kind === 'file') {
-      const mentionText = fileMentionText(picked.path, picked.fileKind, trigger.quoted === true)
-      if (mentionText === undefined) return
-      if (picked.fileKind === 'directory') {
-        // A directory is a scope, not a reference: keep the menu open and
-        // replace the token with `@dir/` so the next pass lists its children.
-        // The rewritten token re-scans as `@dir/`, so the menu stays open on
-        // that directory without a second source of truth for the query.
-        composerInput.current?.replaceWithText(start, caret, mentionText)
-        setTriggerIndex(0)
-        return
+  // The same menus a Session composer offers: `#` names the dispatch target,
+  // `@` a workspace file, and a leading `/` a Host command or a skill.
+  const triggers = useTriggers({
+    t,
+    board,
+    input: composerInput,
+    workspaceId,
+    commandSessionId: commandTargetId,
+    commandReady: workspace !== undefined && (mode === 'new' || commandTargetId.length > 0),
+    resolveCommandSession: () => board.commandSessionId(
+      workspace?.workspaceId ?? null,
+      mode === 'new' ? null : (targetSessionId || autoTarget?.id || null),
+    ),
+    attachments: draft.attachments,
+    targets: buildTargets,
+    onTarget: (item) => {
+      if (item.kind === 'session') {
+        onWorkspace(item.workspaceId)
+        setTargetSessionId(item.id)
+        setMode('continue')
+      } else {
+        onWorkspace(item.workspaceId)
+        setTargetSessionId('')
+        setMode('new')
       }
-      replaceChip(mentionText, {
-        kind: 'file',
-        text: mentionText,
-        label: picked.path.split('/').at(-1) ?? picked.path,
-      })
-      return
-    }
-    if (picked.kind === 'skill') {
-      replaceChip(`/${picked.name} `, { kind: 'skill', text: `/${picked.name} `, label: `/${picked.name}` })
-      return
-    }
-    if (picked.kind === 'command') {
-      const sessionId = await board.commandSessionId(
-        workspace?.workspaceId ?? null,
-        mode === 'new' ? null : (targetSessionId || autoTarget?.id || null),
-      )
-      // Client-side commands open the panel's own control; they never create a
-      // card and never travel to the Host as text.
-      if (picked.name === 'model') {
-        replaceText('')
-        openPanelPicker('model')
-        return
-      }
-      if (picked.name === 'file') {
-        replaceText('')
-        draft.pick()
-        return
-      }
-      if (picked.name === 'permission') {
-        replaceText('')
-        openPanelPicker('permission')
-        return
-      }
-      if (picked.attachments === false && draft.attachments.length > 0) {
-        board.notify(t('commandAttachmentsUnsupported'))
-        return
-      }
-      // A command without an argument keeps the menu as its launcher: it runs
-      // now and reports through the toast instead of entering the task feed.
-      if (picked.hint === undefined) {
-        if (!sessionId) {
-          board.notify(t('commandNeedsWorkspace'))
-          return
-        }
-        const next = replaceText('')
-        try {
-          const result = await board.executeCommand(sessionId, `/${picked.name}`, draft.attachments)
-          if (result.length > 0) board.notify(result)
-          if (next.trim().length === 0) draft.clear()
-        } catch (error: any) {
-          board.notify(errorMessage(error))
-        }
-        return
-      }
-      replaceChip(`/${picked.name} `, { kind: 'command', text: `/${picked.name} `, label: `/${picked.name}` })
-      return
-    }
-    // `#` still chooses the dispatch target, and leaves no token behind.
-    const next = text.slice(0, start) + text.slice(caret)
-    composerInput.current?.replaceWithText(start, caret, '')
-    close()
-    if (picked.kind === 'session') {
-      // A Session already names its workspace, and picking it means continue.
-      onWorkspace(picked.workspaceId)
-      setTargetSessionId(picked.id)
-      setMode('continue')
-    } else {
-      // A workspace alone has no session to continue, so it defaults to a new one.
-      onWorkspace(picked.workspaceId)
-      setTargetSessionId('')
-      setMode('new')
-    }
-    composerInput.current?.focus()
-  }
+    },
+    openModel: () => openPanelPicker('model'),
+    openPermission: () => openPanelPicker('permission'),
+    pickFile: () => draft.pick(),
+    clear: () => draft.clear(),
+  })
 
   /**
    * Drop only the Session binding.
@@ -11133,66 +11389,10 @@ function Composer(props: {
     const quoted = text.startsWith('> ') ? [task] : []
     setSending(true)
     try {
+      // A typed command line (not only a menu pick) resolves against the
+      // same catalogs. Unknown names and skills fall through as prompts.
       if (quoted.length === 0 && typed.startsWith('/')) {
-        // A typed command line (not only a menu pick) resolves against the
-        // same catalogs. Unknown names and skills fall through as prompts.
-        let commands = commandItems
-        let skills = skillItems
-        if (commands.length === 0 && skills.length === 0) {
-          const loaded = await board.loadCommandsAndSkills(
-            workspace.workspaceId,
-            mode === 'new' ? null : (targetSessionId || autoTarget?.id || null),
-          )
-          commands = loaded.commands
-          skills = loaded.skills
-        }
-        const first = task.slice(1).split(/\s+/u)[0] ?? ''
-        const command = commands.find(item => item.name === first)
-        if (command !== undefined) {
-          const args = task.slice(1 + first.length).trim()
-          if (first === 'model') {
-            setText('')
-            setTrigger(null)
-            openPanelPicker('model')
-            return
-          }
-          if (first === 'file') {
-            setText('')
-            setTrigger(null)
-            draft.pick()
-            return
-          }
-          if (first === 'permission' && args.length === 0) {
-            setText('')
-            setTrigger(null)
-            openPanelPicker('permission')
-            return
-          }
-          if (!command.attachments && attachments.length > 0) {
-            board.notify(t('commandAttachmentsUnsupported'))
-            return
-          }
-          const sessionId = await board.commandSessionId(
-            workspace.workspaceId,
-            mode === 'new' ? null : (targetSessionId || autoTarget?.id || null),
-          )
-          if (!sessionId) {
-            board.notify(t('commandNeedsWorkspace'))
-            return
-          }
-          try {
-            const result = await board.executeCommand(sessionId, task, attachments)
-            if (result.length > 0) board.notify(result)
-            setText('')
-            setTrigger(null)
-            draft.clear()
-          } catch (error: any) {
-            board.notify(errorMessage(error))
-          }
-          return
-        }
-        // A known skill is a prompt (the Host loads the skill body); an unknown
-        // `/foo` also stays a prompt, matching the native composer.
+        if (await triggers.runCommandLine(typed)) return
       }
       // Until the dispatch has created its Session there is no turn to attach
       // model or permission to; those land on the Session right after creation.
@@ -11212,7 +11412,7 @@ function Composer(props: {
       // draft so the text, pasted images, and the brief cannot be sent twice:
       // the next dispatch starts from no handoff unless the user picks one.
       setText('')
-      setTrigger(null)
+      triggers.close()
       draft.clear()
       board.clearDraft('composer')
       clearHandoff()
@@ -11417,54 +11617,14 @@ function Composer(props: {
             setText(value)
             // A candidate token can only be typed in the paragraph being
             // edited, so the menu reads that paragraph, not the whole draft.
-            setTrigger(paragraph === null ? null : findTrigger(paragraph.text, paragraph.caret))
-            setTriggerIndex(0)
+            triggers.scan(paragraph)
           }}
           onSubmit={send}
           onFiles={files => draft.addFiles(files)}
-          onKeyDown={event => {
-            if (trigger) {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                setTriggerIndex(index => Math.min(triggerItems.length - 1, index + 1))
-                return
-              }
-              if (event.key === 'ArrowUp') {
-                event.preventDefault()
-                setTriggerIndex(index => Math.max(0, index - 1))
-                return
-              }
-              if (event.key === 'Enter') {
-                event.preventDefault()
-                const picked = triggerItems[triggerIndex]
-                if (picked) void pickTrigger(picked)
-                return
-              }
-              if (event.key === 'Escape') {
-                event.preventDefault()
-                setTrigger(null)
-                return
-              }
-            }
-            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-              event.preventDefault()
-              send()
-            }
-          }}
+          onEnter={() => triggers.handleEnter()}
+          onKeyDown={event => { triggers.handleKey(event) }}
         />
-        {trigger ? (
-          <TriggerMenu
-            t={t}
-            kind={trigger.kind}
-            items={triggerItems}
-            index={triggerIndex}
-            loading={triggerLoading}
-            drillPath={trigger.kind === '@' ? drillPath : undefined}
-            onUp={trigger.kind === '@' && drillPath !== undefined ? drillUp : undefined}
-            empty={!workspace && trigger.kind !== '#' ? t('mentionNoWorkspace') : undefined}
-            onPick={item => { void pickTrigger(item) }}
-          />
-        ) : null}
+        {triggers.menu}
         <div className="db-composer-bar">
           {/* The attach control opens the row where the mode tabs used to sit,
               as the same + circle the Session composer puts beside its task. */}

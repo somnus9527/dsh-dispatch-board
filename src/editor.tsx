@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, forwardRef } from 'react'
 import {
   $createParagraphNode, $createTextNode, $getRoot, $getSelection, $isParagraphNode, $isRangeSelection,
-  $getNodeByKey, $isElementNode, $isTextNode, COMMAND_PRIORITY_HIGH, DecoratorNode, KEY_ENTER_COMMAND,
+  $getNodeByKey, $isElementNode, $isTextNode, COMMAND_PRIORITY_CRITICAL, DecoratorNode, KEY_ENTER_COMMAND,
   $isDecoratorNode, createEditor,
 } from 'lexical'
 import type { LexicalEditor, LexicalNode, SerializedLexicalNode, Spread } from 'lexical'
@@ -48,13 +48,15 @@ const editorOfSurface = new WeakMap<HTMLElement, LexicalEditor>()
 /** Update tag that keeps a programmatic rewrite from scrolling the page. */
 const SKIP_SCROLL = 'skip-scroll-into-view'
 
-/** Longest chip face kept before it is clipped; the Markdown always stays whole. */
-const QUOTE_LABEL_CHARS = 90
-
-/** One-line chip face for a quoted excerpt. */
+/**
+ * One-line chip face for a quoted excerpt.
+ *
+ * The whole excerpt stays in the chip: how much of it fits is the chip's width
+ * to decide, so the same quote reads the same here as in a Session composer,
+ * and the hover title carries the rest.
+ */
 function quoteLabel(text: string): string {
-  const flat = text.replace(/\s+/gu, ' ').trim()
-  return flat.length <= QUOTE_LABEL_CHARS ? flat : `${flat.slice(0, QUOTE_LABEL_CHARS - 1)}…`
+  return text.replace(/\s+/gu, ' ').trim()
 }
 
 /**
@@ -102,10 +104,11 @@ class QuoteBlockNode extends DecoratorNode<HTMLElement> {
     const block = document.createElement('div')
     block.className = 'db-quote-block'
     block.dataset.quoteBlock = 'true'
+    // The chip clips a long excerpt, so the hover title is where it reads whole.
+    block.title = this.__label
     const body = document.createElement('span')
     body.className = 'db-quote-block-text'
     body.textContent = this.__label
-    body.title = this.__label
     const remove = document.createElement('button')
     remove.type = 'button'
     remove.className = 'db-quote-block-x'
@@ -299,6 +302,16 @@ export interface BoardInputProps {
   removeQuoteLabel?: string
   /** Keys the owning box handles itself, such as a candidate menu. */
   onKeyDown?(event: React.KeyboardEvent<HTMLDivElement>): void
+  /**
+   * Enter, arbitrated before the editor turns it into a line break.
+   *
+   * A candidate menu owns Enter while it is open, and only this hook runs
+   * before the plain-text extension inserts the break, so the box has to answer
+   * here rather than from a DOM key listener.
+   * @param event - the keydown that carried Enter.
+   * @returns whether the box consumed the key.
+   */
+  onEnter?(event: KeyboardEvent): boolean
 }
 
 /** Quote Markdown for one excerpt, matching the board's own fallback. */
@@ -518,7 +531,7 @@ function $insertQuoteAtCaret(block: QuoteBlockNode): void {
 export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function BoardInput(props, ref) {
   const {
     initialText, placeholder, onChange, onSubmit, onFiles, disabled, className, boxClassName, minHeight, label,
-    onKeyDown, removeQuoteLabel,
+    onKeyDown, onEnter, removeQuoteLabel,
   } = props
   const [editor] = useState<LexicalEditor>(() => createEditor({
     namespace: 'dsh-dispatch-board',
@@ -528,8 +541,8 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   const [empty, setEmpty] = useState(initialText.trim().length === 0)
   const [historyState] = useState(() => createEmptyHistoryState())
   const surface = useRef<HTMLDivElement | null>(null)
-  const latest = useRef({ onChange, onSubmit })
-  latest.current = { onChange, onSubmit }
+  const latest = useRef({ onChange, onSubmit, onEnter })
+  latest.current = { onChange, onSubmit, onEnter }
 
   // The editable surface attaches once; the editor keeps it for the component's
   // lifetime, and the shell's DOM is the only one it ever sees.
@@ -566,12 +579,22 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
     })
   }), [editor])
 
+  // Enter belongs to the box before the editor sees it: the plain-text
+  // extension answers the same command at editor priority by inserting a line
+  // break, and that break would rewrite the draft under a menu that is about to
+  // consume the key.
   useEffect(() => editor.registerCommand(KEY_ENTER_COMMAND, (event: KeyboardEvent | null) => {
-    if (event === null || !(event.metaKey || event.ctrlKey)) return false
+    if (event === null) return false
+    if (event.metaKey || event.ctrlKey) {
+      event.preventDefault()
+      latest.current.onSubmit()
+      return true
+    }
+    const owner = latest.current.onEnter
+    if (owner === undefined || !owner(event)) return false
     event.preventDefault()
-    latest.current.onSubmit()
     return true
-  }, COMMAND_PRIORITY_HIGH), [editor])
+  }, COMMAND_PRIORITY_CRITICAL), [editor])
 
   const text = useCallback(
     () => editor.getEditorState().read(() => $getRoot().getTextContent()),
