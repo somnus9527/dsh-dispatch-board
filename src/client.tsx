@@ -27,7 +27,7 @@ import type { BoardInputHandle, InlineChip } from './editor.tsx'
  */
 declare const require: (specifier: string) => unknown
 
-const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
+const { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
 /**
  * Popups are portaled to `<body>`: the composer scrolls and clips its own box.
@@ -43,6 +43,8 @@ const runtimeCreatePortal: typeof ReactDOM.createPortal | null =
 const POPUP_MARGIN = 8
 /** Distance between a picker popup and its trigger, in px. */
 const POPUP_GAP = 6
+/** Tallest a picker popup may grow, so one long catalog scrolls inside it. */
+const POPUP_MAX_HEIGHT = 400
 
 /**
  * Viewport styles that place a picker popup beside its trigger.
@@ -77,9 +79,12 @@ function placePopup(
   const left = Math.min(Math.max(trigger.left, POPUP_MARGIN), maxLeft)
   const roomAbove = trigger.top - POPUP_GAP - POPUP_MARGIN
   const roomBelow = viewportHeight - trigger.bottom - POPUP_GAP - POPUP_MARGIN
-  const above = roomAbove >= roomBelow
+  // Opening upward keeps the list where the user's attention already is, so it
+  // wins whenever it can hold a full-height popup; only a trigger too close to
+  // the top falls back to the roomier side.
+  const above = roomAbove >= POPUP_MAX_HEIGHT || roomAbove >= roomBelow
   const space = Math.max(160, above ? roomAbove : roomBelow)
-  const maxHeight = Math.min(400, space)
+  const maxHeight = Math.min(POPUP_MAX_HEIGHT, space)
   return above
     ? { left, bottom: viewportHeight - trigger.top + POPUP_GAP, maxHeight }
     : { left, top: trigger.bottom + POPUP_GAP, maxHeight }
@@ -221,6 +226,36 @@ interface SteeringLine {
   at: number
 }
 
+/**
+ * One row of a running turn's live process feed: a tool call or a line of
+ * assistant prose. Only the newest row of a busy turn matters, so the feed is
+ * capped and never persisted; the reply replaces it when the turn ends.
+ */
+interface ProcessRow {
+  /** Stable identity: the call id, or `note:<seq>` for a prose line. */
+  id: string
+  kind: 'tool' | 'note'
+  /** Tool name; empty for a note. */
+  name: string
+  /** One-line detail: a command, path, pattern, or truncated prose. */
+  summary: string
+  status: 'running' | 'ok' | 'error'
+  startedAt: number
+  endedAt?: number
+}
+
+/** Live rows of one running turn. */
+interface TurnProcess {
+  rows: ProcessRow[]
+  byId: Map<string, ProcessRow>
+  /** Changes on every mutation so the feed can scroll after an append. */
+  rev: number
+  /** Moment the newest event landed; the thinking clock starts here. */
+  activityAt?: number
+  /** Rows already dropped from the front of the view. */
+  dropped: number
+}
+
 interface Thread {
   id: string
   workspaceId: string
@@ -254,6 +289,8 @@ interface BoardUi {
   selectedWorkspaceId: string | null
   /** Shape of the task feed: full cards, or a grid of small ones. */
   feedLayout: FeedLayout
+  /** Process viewport height the user last dragged to; absent until they drag. */
+  liveHeight?: number
 }
 
 /** How the task feed lays its cards out. */
@@ -548,6 +585,38 @@ const HANDOFF_ASK_CHARS = 180
 const HANDOFF_FILE_COUNT = 20
 const HANDOFF_FILE_CHARS = 120
 
+/**
+ * Answer-tail length, in characters, under which the turn's previous prose
+ * block stays part of the answer.
+ *
+ * The loop ends on a tool-free message, but a model that delivers a file (or
+ * answers a question) often writes the answer beside that last tool call and
+ * closes with one short sentence. Treating only the closing sentence as the
+ * answer loses the body; a body written before a tool call is long, while a
+ * closing sentence is not, so the previous block joins an answer this short.
+ */
+const ANSWER_TAIL_MERGE_CHARS = 400
+
+/**
+ * Shortest earlier block that counts as an answer body rather than narration.
+ *
+ * Only a real body is worth keeping when the closing sentence is short; a
+ * one-line lead-in ("Now the header markup:") that happens to be longer than a
+ * terse sign-off must stay out of the reply.
+ */
+const ANSWER_TAIL_MERGE_MIN_PREVIOUS = 200
+
+/** Live process rows kept per turn before the oldest is dropped from the view. */
+const LIVE_ROW_LIMIT = 300
+
+/** Process viewport height before the user drags it, and the range a drag may set. */
+const DEFAULT_LIVE_HEIGHT = 84
+const MIN_LIVE_HEIGHT = 57
+const MAX_LIVE_HEIGHT = 480
+
+/** Longest one-line detail a live process row shows. */
+const LIVE_SUMMARY_CHARS = 96
+
 const DEFAULT_SETTINGS: Settings = {
   defaultMode: 'new',
   suggestNewAbove: 75,
@@ -559,6 +628,11 @@ const DEFAULT_SETTINGS: Settings = {
 // ---------------------------------------------------------------------------
 
 type Dict = Record<string, string>
+
+function presetName(t: Locale, kind: 'agent' | 'permission', id: string, name = id): string {
+  const key = `${kind}.${id}`
+  return (name === id || name.trim() === '') && Object.hasOwn(ZH, key) ? t(key) : name || id
+}
 
 const ZH: Dict = {
   panel: '调度台',
@@ -583,6 +657,8 @@ const ZH: Dict = {
   openSession: '打开会话',
   retry: '重试',
   retryAttachmentsLost: '这条派发没进到会话，重发只带文字；附件需要重新贴上',
+  cardSetupMoved: '模型和权限在卡片底部的胶囊里改，回复框不再单独设置',
+  cardSetupFailed: '配置没生效：{message}',
   resumeTag: '续跑第 {n} 轮',
   reuseSetup: '据此新开',
   reuseSetupHint: '把这张卡片的配置带进下面的对话框，并把它的会话设为交接来源',
@@ -602,6 +678,15 @@ const ZH: Dict = {
   stopped: '已停止',
   queuedHint: '正在创建会话…',
   runningHint: '已派发，等待结果',
+  liveTitle: '过程',
+  liveTop: '滚动到顶部',
+  livePageUp: '上滚一页',
+  livePageDown: '下滚一页',
+  liveBottom: '滚动到底部',
+  liveThinking: '深度思考中，用时 {elapsed}…',
+  liveResize: '拖动调整过程区高度（聚焦后 ↑/↓ 也可）',
+  liveHidden: '前 {n} 条已省略',
+  liveRunningTool: '正在执行 {name} · {elapsed}',
   needsInputHint: '会话在等你处理，点「打开会话」',
   noOutput: '（本轮完成，没有文本输出）',
   turnNo: '第 {n} 轮',
@@ -788,8 +873,6 @@ const ZH: Dict = {
   effortPick: '推理强度',
   effortProviderDefault: '默认',
   effortProviderDefaultHint: '不指定，用模型自己的默认强度',
-  effortNeedsModel: '先选一个模型，再调推理强度',
-  effortUnavailable: '这个模型没有可调的推理等级',
   agentPick: 'Agent 模式',
   agentDefault: '默认',
   agentDefaultMeta: '部署默认',
@@ -798,6 +881,14 @@ const ZH: Dict = {
   agentFollowHint: '续接/分叉沿用会话已有的 Agent 模式',
   agentEmpty: '没有可用的 Agent 预设',
   pickerEsc: 'Esc 关闭',
+  'permission.read-only': '仅可查看',
+  'permission.workspace-write': '工作区内修改',
+  'permission.danger-full-access': '完全权限',
+  'permission.auto': '自动审查（无沙箱）',
+  'agent.standard': '标准模式',
+  'agent.ptc': 'PTC 程序化工具调用',
+  'agent.minimal': '极简模式',
+  'agent.cordis': '创造模式（Cordis）',
   permissionPick: '权限等级',
   permissionUnavailable: '当前部署没有可用的权限命令，无法切换权限',
   permissionUnknown: '未知权限预设「{name}」',
@@ -862,6 +953,8 @@ const EN: Dict = {
   openSession: 'Open session',
   retry: 'Retry',
   retryAttachmentsLost: 'This ask never reached the session, so the retry carries only its text; attach the files again',
+  cardSetupMoved: 'Model and permission are on the card\'s own pills; the reply box no longer sets them',
+  cardSetupFailed: 'Could not apply the setting: {message}',
   resumeTag: 'resumes turn {n}',
   reuseSetup: 'New from this',
   reuseSetupHint: 'Load this card\'s setup into the composer and use its session as the handoff source',
@@ -881,6 +974,15 @@ const EN: Dict = {
   stopped: 'Stopped',
   queuedHint: 'Creating the session…',
   runningHint: 'Dispatched, waiting for the result',
+  liveTitle: 'Process',
+  liveTop: 'Scroll to top',
+  livePageUp: 'Page up',
+  livePageDown: 'Page down',
+  liveBottom: 'Scroll to bottom',
+  liveThinking: 'Thinking, {elapsed}…',
+  liveResize: 'Drag to resize the process box (↑/↓ when focused)',
+  liveHidden: '{n} earlier rows hidden',
+  liveRunningTool: 'Running {name} · {elapsed}',
   needsInputHint: 'The session is waiting for you; open it to answer',
   noOutput: '(this turn finished with no text output)',
   turnNo: 'Turn {n}',
@@ -1067,8 +1169,6 @@ const EN: Dict = {
   effortPick: 'Reasoning effort',
   effortProviderDefault: 'Default',
   effortProviderDefaultHint: "Leave it to the model's own default",
-  effortNeedsModel: 'Pick a model before choosing reasoning effort',
-  effortUnavailable: 'This model has no adjustable reasoning effort',
   agentPick: 'Agent mode',
   agentDefault: 'Default',
   agentDefaultMeta: 'Deployment default',
@@ -1077,6 +1177,14 @@ const EN: Dict = {
   agentFollowHint: 'Continue/fork keeps the session’s existing Agent mode',
   agentEmpty: 'No Agent presets are available',
   pickerEsc: 'Esc to close',
+  'permission.read-only': 'Read only',
+  'permission.workspace-write': 'Workspace write',
+  'permission.danger-full-access': 'Full access',
+  'permission.auto': 'Auto review (no sandbox)',
+  'agent.standard': 'Standard mode',
+  'agent.ptc': 'PTC tool calling',
+  'agent.minimal': 'Minimal mode',
+  'agent.cordis': 'Creator mode (Cordis)',
   permissionPick: 'Permission',
   permissionUnavailable: 'This deployment has no permission command available',
   permissionUnknown: 'Unknown permission preset "{name}"',
@@ -1300,21 +1408,109 @@ function assistantTextOf(event: any): string {
 }
 
 /**
- * Answer text of one durable `assistant/message`, and nothing else.
- *
- * The loop appends one message per step, so a turn that calls tools carries many
- * messages whose text only introduces the call that follows it ("Now the header
- * markup:"). The turn's answer is the step that called no tool, which is also the
- * step the loop ends on. An interrupted message keeps the text it streamed and
- * carries no tool call, so a turn stopped mid-answer still reports that text.
- * @param event - wire event of the Session log.
- * @returns the answer text, or an empty string when this message is not the answer.
+ * Collapse text to one display line of at most `limit` characters.
+ * @param text - source text, possibly multi-line.
+ * @param limit - maximum characters kept before the ellipsis.
+ * @returns flattened text.
  */
-function assistantAnswerOf(event: any): string {
-  const content = event?.data?.message?.content
-  if (!Array.isArray(content)) return ''
-  if (content.some((part: any) => part && part.type === 'tool-call')) return ''
-  return assistantTextOf(event)
+function oneLineText(text: string, limit: number): string {
+  const flat = String(text).replace(/\s+/g, ' ').trim()
+  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat
+}
+
+/**
+ * Mask credentials a tool argument may carry into the card.
+ *
+ * The board shows tool details to the person who dispatched the work, but those
+ * details can also sit on a shared screen; tokens in a shell command are masked
+ * before they reach the DOM.
+ * @param text - tool detail.
+ * @returns the detail with bearer tokens and key/token assignments masked.
+ */
+function redactSecrets(text: string): string {
+  return text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer …')
+    .replace(/\b(token|password|secret|api[_-]?key)\b(\s*[=:]\s*)[^\s,;"']+/gi, '$1$2…')
+}
+
+/**
+ * One-line detail of a tool call, for the live process feed.
+ *
+ * Read only the argument that names what the call touches; the full arguments
+ * may be very large, may hold file contents, and are not meant for a card.
+ * @param name - tool name.
+ * @param raw - the call's arguments JSON string, as recorded.
+ * @returns a short detail, or an empty string when the tool has none.
+ */
+function toolCallDetail(name: string, raw: any): string {
+  if (typeof raw !== 'string') return ''
+  let args: any
+  try {
+    args = JSON.parse(raw)
+  } catch {
+    return oneLineText(redactSecrets(raw), LIVE_SUMMARY_CHARS)
+  }
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return ''
+  const pick = (value: any): string => (typeof value === 'string' ? value : '')
+  let detail = ''
+  switch (name) {
+    case 'bash':
+      detail = pick(args.description) || pick(args.command).split('\n')[0]
+      break
+    case 'read':
+    case 'write':
+    case 'edit':
+    case 'apply_patch':
+    case 'str_replace_editor':
+      detail = pick(args.file_path) || pick(args.path)
+      break
+    case 'grep':
+    case 'glob':
+      detail = pick(args.pattern)
+      break
+    case 'present': {
+      const files: any[] = Array.isArray(args.files) ? args.files : []
+      const first = pick(files[0]?.path).split('/').pop() ?? ''
+      detail = files.length > 1 ? `${first} +${files.length - 1}` : first
+      break
+    }
+    case 'ask_user_question': {
+      const first = Array.isArray(args.questions) ? args.questions[0] : undefined
+      detail = pick(first?.header) || pick(first?.question)
+      break
+    }
+    case 'web_search': {
+      const queries: any[] = Array.isArray(args.queries) ? args.queries : []
+      detail = pick(queries[0])
+      break
+    }
+    case 'web_fetch':
+      detail = pick(args.url)
+      break
+    case 'todo_write':
+      detail = Array.isArray(args.todos) ? String(args.todos.length) : ''
+      break
+    case 'task':
+      detail = pick(args.description)
+      break
+    default:
+      detail = ''
+  }
+  return oneLineText(redactSecrets(detail), LIVE_SUMMARY_CHARS)
+}
+
+/**
+ * Compact duration of one finished tool call.
+ * @param startedAt - call time.
+ * @param endedAt - result time.
+ * @returns e.g. `0.4s`, `12s`, `1m 5s`.
+ */
+function toolDurationText(startedAt: number, endedAt: number | undefined): string {
+  if (endedAt === undefined) return ''
+  const seconds = Math.max(0, endedAt - startedAt) / 1000
+  if (seconds < 10) return `${seconds.toFixed(1)}s`
+  if (seconds < 60) return `${Math.round(seconds)}s`
+  return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`
 }
 
 /**
@@ -1997,6 +2193,18 @@ class Board {
   private readonly foreignPrompt = new Map<string, number>()
   /** Latest `turn/start` number seen per card, used to label its turns. */
   private readonly agentTurns = new Map<string, number>()
+  /** Live process rows of running turns, keyed by `threadId:turnId`; never persisted. */
+  private readonly processes = new Map<string, TurnProcess>()
+  /** Text blocks of active turns by log sequence, folded into the answer at the end. */
+  private readonly answerText = new Map<string, Map<number, string>>()
+  /** Bumped on every live-process change so `emit` repaints the feed. */
+  private liveRev = 0
+  /** Answer fold state per turn, kept while the panel is closed; not persisted. */
+  private readonly replyOpen = new Map<string, boolean>()
+  /** Whether each card shows every turn, kept while the panel is closed. */
+  private readonly allTurnsOpen = new Map<string, boolean>()
+  /** When the board panel left the screen; a turn finished after it opens on return. */
+  private awaySince: number | null = null
   private snapshot: Snapshot = { threads: [], unread: 0, error: null, ready: false, toast: null }
   private threads: Thread[] = []
   private settings: Settings = { ...DEFAULT_SETTINGS }
@@ -2127,6 +2335,11 @@ class Board {
   foldReplies(folded: boolean): void {
     this.repliesFolded = folded
     this.replyFold += 1
+    // Record it for every turn, not only the mounted ones: a card the user
+    // expands later must still obey the fold that was in force when it closed.
+    for (const thread of this.threads) {
+      for (const turn of thread.turns) this.replyOpen.set(this.liveKey(thread, turn), folded)
+    }
     this.emit()
   }
 
@@ -2200,6 +2413,9 @@ class Board {
         ? patch.selectedWorkspaceId
         : null,
       feedLayout: patch?.feedLayout === 'grid' ? 'grid' : 'list',
+      ...(typeof patch?.liveHeight === 'number'
+        ? { liveHeight: clampNumber(patch.liveHeight, MIN_LIVE_HEIGHT, MAX_LIVE_HEIGHT, DEFAULT_LIVE_HEIGHT) }
+        : {}),
     }
   }
 
@@ -2255,7 +2471,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}`
     }).join(';')}`
@@ -2662,11 +2878,18 @@ class Board {
     if (!sessionId) return
     const row = this.sessionList().byId[sessionId]
     if (row?.projectionValues?.modelSelection !== undefined) return
+    // A Session that never chose a model keeps no fold, so presence alone would
+    // re-ask on every card mount; one ask per Session is enough.
+    if (this.projectionRequested.has(sessionId)) return
+    this.projectionRequested.add(sessionId)
     try {
       const pending = this.ctx.sessions?.refreshProjections?.(sessionId)
-      if (pending && typeof pending.catch === 'function') pending.catch(() => undefined)
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch(() => { this.projectionRequested.delete(sessionId) })
+      }
     } catch {
       // A deployment without the projection RPC keeps the deployment default.
+      this.projectionRequested.delete(sessionId)
     }
   }
 
@@ -2739,6 +2962,35 @@ class Board {
     }
   }
 
+  /**
+   * Change a Session's model, reasoning effort, or permission on the spot.
+   *
+   * These settings belong to the Session, not to one prompt, so a card can change
+   * them without sending anything. The write resolves before any later prompt
+   * starts (`startTurn` applies controls first), and a pick of the value the
+   * Session already runs writes nothing.
+   * @param sessionId - Session to change.
+   * @param change - the fields the user picked; omitted fields stay as they are.
+   * @returns whether the Session now runs what was asked for.
+   */
+  async setSessionControls(sessionId: string, change: { model?: string; effort?: string; permission?: string }): Promise<boolean> {
+    const controls: DispatchControls = {
+      model: change.model ?? '',
+      effort: change.effort ?? '',
+      permission: change.permission ?? '',
+    }
+    if (controls.model.length === 0 && controls.permission.length === 0) return true
+    try {
+      await this.applyControls(sessionId, controls)
+      return true
+    } catch (error: any) {
+      // A refused setting leaves the Session as it was; the caller drops its own
+      // copy of the pick, and the notice says why.
+      this.notify(this.ctx.locale.bind(NS)('cardSetupFailed', { message: errorMessage(error) }))
+      return false
+    }
+  }
+
   /** Working directory of one Session, when the session list knows it. */
   sessionCwd(sessionId: string | undefined): string | undefined {
     if (!sessionId) return undefined
@@ -2760,6 +3012,8 @@ class Board {
   private jobsOnce: { service: any } | null = null
   /** Sessions whose projection refresh was already asked for. */
   private readonly contextRequested = new Set<string>()
+  /** Sessions whose durable model/permission fold was already asked for. */
+  private readonly projectionRequested = new Set<string>()
   /** Recorded diffs per Session and turn; the session log is read once. */
   private readonly diffCache = new Map<string, { files: Map<string, any[]>; complete: boolean }>()
 
@@ -3781,16 +4035,22 @@ class Board {
     return parts
   }
 
-  async reply(thread: Thread, text: string, attachments?: readonly OutgoingAttachment[], controls?: DispatchControls): Promise<void> {
+  /**
+   * Send one reply into a card's Session.
+   *
+   * A reply runs on the Session's own settings: the card's pills change those
+   * directly, so a reply never carries a pick of its own.
+   * @param thread - card the reply continues.
+   * @param text - the reply text.
+   * @param attachments - files staged in the reply box.
+   */
+  async reply(thread: Thread, text: string, attachments?: readonly OutgoingAttachment[]): Promise<void> {
     const content = text.trim()
     if (!thread.sessionId) {
       this.setError('这条记录还没有会话')
       return
     }
     if (content.length === 0 && (attachments ?? []).length === 0) return
-    // Settings land before the turn exists, so a rejection here belongs to the
-    // reply box the user is still holding open, not to the card's status.
-    if (controls !== undefined) await this.applyControls(thread.sessionId, controls)
     const turn = this.createTurn(content.length === 0 ? '请看附件。' : content, { attachments })
     thread.turns.push(turn)
     trimTurns(thread)
@@ -4055,6 +4315,11 @@ class Board {
 
   remove(thread: Thread): void {
     this.releaseTracking(thread)
+    for (const turn of thread.turns) {
+      this.forgetLive(thread, turn)
+      this.replyOpen.delete(this.liveKey(thread, turn))
+    }
+    this.allTurnsOpen.delete(thread.id)
     const poll = this.inputPolls.get(thread.id)
     if (poll !== undefined) window.clearTimeout(poll)
     this.inputPolls.delete(thread.id)
@@ -4183,6 +4448,287 @@ class Board {
     }
   }
 
+  /** Key of one turn's transient process and answer state. */
+  private liveKey(thread: Thread, turn: Turn): string {
+    return `${thread.id}:${turn.id}`
+  }
+
+  /** Create one turn's transient state on first use. */
+  private processOf(thread: Thread, turn: Turn): TurnProcess {
+    const key = this.liveKey(thread, turn)
+    const known = this.processes.get(key)
+    if (known !== undefined) return known
+    const created: TurnProcess = { rows: [], byId: new Map(), rev: 0, dropped: 0 }
+    this.processes.set(key, created)
+    return created
+  }
+
+  /** The board panel is on screen again: the away window ends after this render. */
+  notePanelShown(): void {
+    this.awaySince = null
+  }
+
+  /** The board panel left the screen: remember when, for turns that finish meanwhile. */
+  notePanelHidden(): void {
+    this.awaySince = Date.now()
+  }
+
+  /**
+   * Whether a turn finished while the panel was off screen.
+   *
+   * Such a turn opens when the user comes back even if it had been folded
+   * before, because a finished answer is the reason the card exists; turns that
+   * finished while the panel was visible keep whatever the user chose.
+   * @param turn - turn asked about.
+   * @returns whether the turn finished after the panel went away.
+   */
+  finishedWhileAway(turn: Turn): boolean {
+    return this.awaySince !== null && turn.endedAt !== undefined && turn.endedAt > this.awaySince
+  }
+
+  /**
+   * Height of the process viewport, as last dragged.
+   * @returns the saved height, or the built-in default before the first drag.
+   */
+  liveHeight(): number {
+    return this.ui.liveHeight ?? DEFAULT_LIVE_HEIGHT
+  }
+
+  /**
+   * Remember the process viewport height.
+   * @param height - requested height in CSS pixels; clamped to the allowed range.
+   */
+  setLiveHeight(height: number): void {
+    const next = clampLiveHeight(height)
+    if (next === this.ui.liveHeight) return
+    this.ui = { ...this.ui, liveHeight: next }
+    this.save()
+  }
+
+  /**
+   * Fold state of one turn's answer, as last shown.
+   * @param thread - card owning the turn.
+   * @param turn - turn whose answer is asked about.
+   * @returns the state kept while the panel was closed, or undefined when never shown.
+   */
+  replyOpenOf(thread: Thread, turn: Turn): boolean | undefined {
+    return this.replyOpen.get(this.liveKey(thread, turn))
+  }
+
+  /**
+   * Remember one turn's answer fold state.
+   * @param thread - card owning the turn.
+   * @param turn - turn whose answer changed.
+   * @param open - whether the answer is shown.
+   */
+  setReplyOpen(thread: Thread, turn: Turn, open: boolean): void {
+    this.replyOpen.set(this.liveKey(thread, turn), open)
+  }
+
+  /**
+   * Whether one card shows all of its turns.
+   * @param thread - card asked about.
+   * @returns the state kept while the panel was closed, or undefined when never shown.
+   */
+  allTurnsOf(thread: Thread): boolean | undefined {
+    return this.allTurnsOpen.get(thread.id)
+  }
+
+  /**
+   * Remember whether one card shows all of its turns.
+   * @param thread - card that changed.
+   * @param open - whether every turn is shown.
+   */
+  setAllTurns(thread: Thread, open: boolean): void {
+    this.allTurnsOpen.set(thread.id, open)
+  }
+
+  /**
+   * Live feed of one turn, for its card.
+   * @param thread - card owning the turn.
+   * @param turn - running turn.
+   * @returns the rows kept so far and their revision; empty once the turn ended.
+   */
+  processView(thread: Thread, turn: Turn): { rows: ProcessRow[]; rev: number; dropped: number; activityAt?: number } {
+    const state = this.processes.get(this.liveKey(thread, turn))
+    return state === undefined
+      ? { rows: [], rev: 0, dropped: 0 }
+      : {
+          rows: state.rows,
+          rev: state.rev,
+          dropped: state.dropped,
+          ...(state.activityAt === undefined ? {} : { activityAt: state.activityAt }),
+        }
+  }
+
+  /**
+   * The turn a live event belongs to.
+   *
+   * A reopened stream replays earlier turns; the card's active turn alone would
+   * attribute their tool calls to the one running now, so an event at or before
+   * the turn's own prompt is ignored.
+   * @param thread - card the event arrived on.
+   * @param event - durable Session event.
+   * @returns the owning turn, or undefined when it is not a live turn of this card.
+   */
+  private turnOfLiveEvent(thread: Thread, event: any): Turn | undefined {
+    // `turnOfEvent` already owns attribution: the turn the card admitted, the
+    // event's own agent turn, or the only open turn after its prompt. Live
+    // folding adds one guard — an event at or before the turn's own prompt is a
+    // replay of an earlier turn, whatever `activeTurn` happens to be now.
+    const turn = this.turnOfEvent(thread, event)
+    if (turn === undefined || !turnActive(turn)) return undefined
+    const seq = typeof event?.seq === 'number' ? event.seq : undefined
+    if (seq !== undefined && typeof turn.promptSeq === 'number' && seq <= turn.promptSeq) return undefined
+    // A turn opened before the card saw its `turn/start` (the opening page is cut
+    // by message count) carries the previous agent turn number. The sequence
+    // guard above already placed the event inside this turn, so only distrust
+    // the number when there is no prompt position to fall back on: an event
+    // after the turn's own clock is newer than anything it replays.
+    const agentTurn = event?.data?.turn
+    if (typeof agentTurn === 'number' && typeof turn.agentTurn === 'number' && agentTurn !== turn.agentTurn
+      && typeof turn.promptSeq !== 'number') {
+      const time = typeof event?.time === 'number' ? event.time : undefined
+      if (time === undefined || time < turnAnchor(turn)) return undefined
+    }
+    return turn
+  }
+
+  /** Append one row, dropping the oldest beyond the cap from the view only. */
+  private appendProcessRow(state: TurnProcess, row: ProcessRow): void {
+    state.rows.push(row)
+    // `byId` keeps every row of the turn: a replayed event for a row that has
+    // already scrolled out must not be appended again at the bottom.
+    state.byId.set(row.id, row)
+    state.rev += 1
+    if (state.rows.length > LIVE_ROW_LIMIT) {
+      state.rows.shift()
+      state.dropped += 1
+    }
+  }
+
+  /** Fold one `tool/call` into the running turn's feed. */
+  private foldToolCall(thread: Thread, event: any): void {
+    const turn = this.turnOfLiveEvent(thread, event)
+    if (turn === undefined || !turnActive(turn)) return
+    const data = event?.data ?? {}
+    const callId = typeof data.callId === 'string' ? data.callId : ''
+    const name = typeof data.name === 'string' ? data.name : ''
+    if (callId === '' || name === '') return
+    const state = this.processOf(thread, turn)
+    if (state.byId.has(callId)) return
+    this.appendProcessRow(state, {
+      id: callId,
+      kind: 'tool',
+      name,
+      summary: toolCallDetail(name, data.arguments),
+      status: 'running',
+      startedAt: typeof event.time === 'number' ? event.time : Date.now(),
+    })
+    state.activityAt = typeof event.time === 'number' ? event.time : Date.now()
+    this.liveRev += 1
+    this.emit()
+  }
+
+  /** Settle the feed row one `tool/result` answers. */
+  private foldToolResult(thread: Thread, event: any): void {
+    const data = event?.data ?? {}
+    const callId = typeof data.message?.toolCallId === 'string' ? data.message.toolCallId : ''
+    if (callId === '') return
+    const turn = this.turnOfLiveEvent(thread, event)
+    let state = turn === undefined ? undefined : this.processes.get(this.liveKey(thread, turn))
+    if (state === undefined) {
+      // The result may belong to a turn the stream already closed, or the call
+      // landed before its own `tool/call`; keep the card's newest state.
+      for (const [key, candidate] of this.processes) {
+        if (!key.startsWith(`${thread.id}:`) || !candidate.byId.has(callId)) continue
+        state = candidate
+        break
+      }
+    }
+    if (state === undefined) return
+    const row = state.byId.get(callId)
+    if (row === undefined) return
+    row.status = data.message?.isError === true ? 'error' : 'ok'
+    row.endedAt = typeof event.time === 'number' ? event.time : Date.now()
+    state.activityAt = row.endedAt
+    state.rev += 1
+    this.liveRev += 1
+    this.emit()
+  }
+
+  /**
+   * Fold one step's prose into a running turn.
+   *
+   * Every text block is kept by log sequence: the answer is assembled from them
+   * when the turn ends, because the loop's last message is sometimes only a
+   * closing sentence while the body travelled beside the last tool call.
+   */
+  private foldAnswerText(thread: Thread, event: any): void {
+    const text = assistantTextOf(event)
+    if (text === '') return
+    const turn = this.turnOfLiveEvent(thread, event)
+    if (turn === undefined || !turnActive(turn)) return
+    const seq = typeof event.seq === 'number' ? event.seq : -1
+    const key = this.liveKey(thread, turn)
+    let parts = this.answerText.get(key)
+    if (parts === undefined) {
+      parts = new Map()
+      this.answerText.set(key, parts)
+    }
+    if (seq >= 0 && parts.has(seq)) return
+    if (seq >= 0) parts.set(seq, text)
+    else parts.set(parts.size, text)
+    const state = this.processOf(thread, turn)
+    const noteId = `note:${seq >= 0 ? seq : `x${state.rows.length}`}`
+    if (!state.byId.has(noteId)) {
+      this.appendProcessRow(state, {
+        id: noteId,
+        kind: 'note',
+        name: '',
+        summary: oneLineText(text, LIVE_SUMMARY_CHARS * 2),
+        status: 'ok',
+        startedAt: typeof event.time === 'number' ? event.time : Date.now(),
+      })
+    }
+    state.activityAt = typeof event.time === 'number' ? event.time : Date.now()
+    this.liveRev += 1
+    this.emit()
+  }
+
+  /**
+   * Answer text of one turn from its folded prose.
+   *
+   * The last block is the answer unless it is a short closing sentence that
+   * merely signs off what an earlier block already said — the shape a model
+   * produces when it writes the body beside a `present` or `ask_user_question`
+   * call and then ends with one line.
+   * @returns the answer, or an empty string when the turn wrote none.
+   */
+  private collectAnswer(thread: Thread, turn: Turn): string {
+    const parts = this.answerText.get(this.liveKey(thread, turn))
+    if (parts === undefined || parts.size === 0) return ''
+    const texts = [...parts.entries()]
+      .sort((left, right) => left[0] - right[0])
+      .map(([, text]) => text.trim())
+      .filter(text => text.length > 0)
+    const tail = texts.at(-1)
+    if (tail === undefined) return ''
+    const previous = texts.length > 1 ? texts.at(-2) : undefined
+    if (tail.length < ANSWER_TAIL_MERGE_CHARS && previous !== undefined
+      && previous.length >= ANSWER_TAIL_MERGE_MIN_PREVIOUS && previous.length > tail.length) {
+      return `${previous}\n\n${tail}`
+    }
+    return tail
+  }
+
+  /** Drop one turn's transient feed and answer state. */
+  private forgetLive(thread: Thread, turn: Turn): void {
+    const key = this.liveKey(thread, turn)
+    if (this.processes.delete(key)) this.liveRev += 1
+    this.answerText.delete(key)
+  }
+
   /** Fold one durable Session event into the card's turns. */
   private consumeTurnEvent(thread: Thread, event: any): void {
     if (!event || typeof event.type !== 'string') return
@@ -4248,15 +4794,16 @@ class Board {
       this.save()
       return
     }
+    if (event.type === 'tool/call') {
+      this.foldToolCall(thread, event)
+      return
+    }
+    if (event.type === 'tool/result') {
+      this.foldToolResult(thread, event)
+      return
+    }
     if (event.type === 'assistant/message') {
-      const text = assistantAnswerOf(event)
-      if (text.length === 0) return
-      const turn = this.turnOfEvent(thread, event)
-      if (!turn || !turnActive(turn)) return
-      turn.report = text
-      thread.updatedAt = Date.now()
-      this.emit()
-      this.save()
+      this.foldAnswerText(thread, event)
       return
     }
     if (event.type === 'turn/end') {
@@ -4302,17 +4849,21 @@ class Board {
   private finishTurn(thread: Thread, turn: Turn, event: any): void {
     const reason = event.data?.reason
     const kind = typeof reason?.kind === 'string' ? reason.kind : 'completed'
+    const answer = this.collectAnswer(thread, turn)
+    this.forgetLive(thread, turn)
     turn.endReason = kind
     turn.endedAt = typeof event.time === 'number' ? event.time : Date.now()
     if (kind === 'aborted') {
       turn.status = 'stopped'
+      if (answer.length > 0) turn.report = answer
     } else if (kind === 'error') {
       turn.status = 'failed'
+      if (answer.length > 0) turn.report = answer
       const message = reason?.error?.message
       turn.error = typeof message === 'string' && message.length > 0 ? message : this.ctx.locale.bind(NS)('turnFailed')
     } else {
       turn.status = 'done'
-      if (turn.report === undefined || turn.report.length === 0) turn.report = this.ctx.locale.bind(NS)('noOutput')
+      turn.report = answer.length > 0 ? answer : this.ctx.locale.bind(NS)('noOutput')
     }
     if (turn.status !== 'stopped' && !this.panelOpen) this.unread += 1
     this.activeTurn.delete(thread.id)
@@ -5344,6 +5895,145 @@ const CSS = `
   animation: db-spin .9s linear infinite;
 }
 @keyframes db-spin { to { transform: rotate(360deg) } }
+.db-live {
+  margin-top: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  overflow: hidden;
+}
+.db-live-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px 4px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+.db-live-title { font-weight: 600; letter-spacing: .02em; }
+.db-live-hidden { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size: 10.5px; }
+.db-live-scroll { display: flex; align-items: stretch; }
+.db-live-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 84px;
+  overflow-y: auto;
+  padding: 4px 9px;
+  scrollbar-width: thin;
+  mask-image: linear-gradient(to bottom, transparent 0, #000 8px, #000 calc(100% - 8px), transparent 100%);
+}
+.db-live-nav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  padding: 4px 3px;
+  border-left: 1px solid var(--dsw-alias-border-l1);
+}
+.db-live-navbtn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+}
+.db-live-navbtn:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.db-live-navbtn:disabled { opacity: .35; cursor: default; }
+.db-live-resize {
+  position: relative;
+  height: 7px;
+  margin-top: -1px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+.db-live-resize::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 3px;
+  width: 26px;
+  height: 2px;
+  margin-left: -13px;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l3);
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.db-live:hover .db-live-resize::after,
+.db-live-resize:focus-visible::after { opacity: 1; }
+.db-live-resize:focus-visible { outline: none; }
+.db-live.is-resizing { user-select: none; }
+.db-live-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 19px;
+  font-size: 11.5px;
+  line-height: 19px;
+  color: var(--dsw-alias-label-secondary);
+}
+.db-live-now {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 9px 6px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  min-width: 0;
+}
+.db-live-head + .db-live-now { border-top: none; }
+.db-live-now .db-spinner {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--dsw-alias-border-l3);
+  border-top-color: var(--dsw-alias-state-business-primary);
+  animation: db-spin .9s linear infinite;
+}
+.db-live-now span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-live-row.is-note { color: var(--dsw-alias-label-tertiary); }
+.db-live-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; }
+.db-live-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-label-tertiary);
+}
+.db-live-dot.is-running { background: var(--dsw-alias-state-business-primary); animation: db-live-pulse 1.2s ease-in-out infinite; }
+.db-live-dot.is-ok { background: var(--dsw-alias-state-success-primary); }
+.db-live-dot.is-error { background: var(--dsw-alias-state-error-primary); }
+@keyframes db-live-pulse { 50% { opacity: .35 } }
+@media (prefers-reduced-motion: reduce) {
+  .db-live-dot.is-running { animation: none; }
+}
+.db-live-name {
+  flex: none;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+.db-live-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-live-time { flex: none; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; font-size: 10.5px; }
 .db-report {
   margin-top: 10px;
   border-top: 1px dashed var(--dsw-alias-border-l2);
@@ -5836,6 +6526,10 @@ const CSS = `
   animation: db-popup-in .14s cubic-bezier(.2,.7,.3,1) both;
 }
 .db-popup.is-wide { width: min(380px, calc(100vw - 24px)); }
+/* Pane switch inside the model pill's popup: the shell's segmented control, sized
+   for the popup's tighter padding so it never competes with the list. */
+.db-popup-seg { flex: none; padding: 2px 4px 5px; }
+.db-popup-seg .db-seg button { padding: 2px 10px; font-size: 11px; }
 @keyframes db-popup-in { from { opacity: 0; transform: translateY(4px) } to { opacity: 1; transform: none } }
 .db-popup-search {
   display: flex;
@@ -7544,8 +8238,13 @@ function ControlPicker(props: {
     <span
       className={`db-control${wide === true ? ' is-wide' : ''}${disabled === true ? ' is-disabled' : ''}`}
       ref={root}
-      onClick={() => {
+      onClick={(event) => {
         if (disabled === true) return
+        // The popup is portaled to <body>, but its events still bubble through
+        // the React tree to this pill: a click on the search field or a pane
+        // switch belongs to the popup and must not toggle it shut.
+        const target = event.target
+        if (target instanceof Node && popup.current?.contains(target) === true) return
         onOpenChange(!open)
       }}
     >
@@ -7683,85 +8382,83 @@ function agentPresetOf(sessions: SessionList, sessionId: string | undefined): st
 }
 
 /**
- * Model, reasoning effort, and permission pickers for one dispatch.
+ * Model, reasoning effort, and permission controls for one dispatch or Session.
  *
- * The model control never shows a "keep current" placeholder: it names the
- * model the target will run — the Session's recorded selection when one exists,
- * otherwise the deployment default. Reasoning effort follows the same value, so
- * a Session already on "high" reads "high" instead of "default". Both stay
- * display-only until the user picks a row: an untouched control submits no
- * model, and an effort pick without a prior model pick anchors the shown model
- * so the level can be applied to it.
+ * Three values, two decisions: a model carries its own reasoning-effort levels,
+ * while the permission preset stands alone. The model pill names the route and
+ * the level in effect ("Pro · High"), and its popup switches between the
+ * searchable catalog and the effort list for the model on show; the permission
+ * pill names the preset.
  *
- * The model picker opens straight into the searchable catalog: there is no
- * intermediate "model / effort" menu. Reasoning effort is its own control. It
- * follows the chosen model, resets to the provider default whenever the model
- * changes, and stays disabled when the shown model declares no efforts.
+ * Picking a different model advances the same popup to the effort list, so the
+ * level the new model will run is one glance away. Picking the model already in
+ * effect just closes it: there is nothing left to decide. A model that declares
+ * no levels has no effort tab and never advances.
  *
- * Permission follows the same rule: the control names the preset the target
- * will run — the Session's current preset when continuing, the catalog default
- * for a new Session — instead of a "keep current" placeholder. An untouched
- * control still submits no permission, so a Session that already has that
- * preset is not rewritten. The row renders nothing when the deployment exposes
- * neither a catalog nor permission presets, so a profile without those domains
- * keeps the composer it had.
+ * The pills never show a "keep current" placeholder: they name what the target
+ * will actually run — the Session's own values when it has them, otherwise the
+ * deployment defaults — and an untouched pill submits nothing.
+ *
+ * `onApply` serves a surface that owns a Session and writes on the spot (a card);
+ * without it the picks go to `onModel` / `onEffort` / `onPermission`, which stage
+ * them for the next prompt (a composer). Both surfaces therefore share one
+ * layout, one catalog, and one set of rules.
  */
 function DispatchPickers(props: {
   t: Locale
   models: ModelChoice[] | null
   permissions: PermissionChoice[] | null
+  /** Explicit model pick (`provider/model`), or an empty string for none. */
   model: string
+  /** Explicit effort pick; an empty string keeps the model's own default. */
   effort: string
+  /** Explicit permission pick; an empty string keeps the target's own preset. */
   permission: string
-  /** Effective selection of the target Session, or the deployment default; display only. */
+  /** Effective selection of the target Session, or the deployment default. */
   current?: ModelSelectionValue | null
   /** Permission the target Session runs; absent for a new dispatch. */
   currentPermission?: string | null
   /** Preset a new Session starts with, from the catalog. */
   permissionDefault?: string
-  onModel: (value: string) => void
-  onEffort: (value: string) => void
-  onPermission: (value: string) => void
+  onModel?: (value: string) => void
+  onEffort?: (value: string) => void
+  onPermission?: (value: string) => void
+  /** One pick written to a Session now, instead of staged for the next prompt. */
+  onApply?: (change: { model?: string; effort?: string; permission?: string }) => void
   /** One-shot open from `/model` or `/permission`; the nonce re-fires the request. */
   request?: { kind: 'model' | 'permission'; nonce: number } | null
   /** The dispatch or reply this row belongs to is in flight. */
   busy?: boolean
 }) {
-  const { t, models, permissions, model, effort, permission, current = null, currentPermission = null, permissionDefault = '', onModel, onEffort, onPermission, request = null, busy } = props
+  const { t, models, permissions, model, effort, permission, current = null, currentPermission = null, permissionDefault = '', onModel = () => {}, onEffort = () => {}, onPermission = () => {}, onApply, request = null, busy } = props
+  /** Which popup is open; the model pill owns both of its panes. */
   const [open, setOpen] = useState<'' | 'model' | 'effort' | 'permission'>('')
+  /** The model pill's visible pane. */
+  const [pane, setPane] = useState<'model' | 'effort'>('model')
   const [query, setQuery] = useState('')
   const search = useRef<HTMLInputElement | null>(null)
 
-  const chosen = useMemo(() => (models ?? []).find(item => item.value === model), [models, model])
-  const currentChoice = useMemo(() => current === null
-    ? undefined
-    : (models ?? []).find(item => item.value === `${current.provider}/${current.model}`), [models, current])
-  // What the control displays: an explicit pick wins, then the target's
-  // recorded route, then the deployment default.
-  const shown = chosen ?? currentChoice
-  const shownValue = shown?.value ?? (model.length > 0 ? model : current === null ? '' : `${current.provider}/${current.model}`)
-  const modelValue = shown?.name
-    ?? (shownValue.length > 0 ? shownValue : t('modelDefault'))
-  // The effort in effect for the shown model. An explicit pick wins; otherwise
-  // the effort is the target's recorded level, then the model's own default.
-  const effortId = chosen !== undefined
-    ? (effort.length > 0 ? effort : chosen.defaultEffort)
-    : (current?.reasoningEffort ?? currentChoice?.defaultEffort)
-  const shownEffort = shown?.efforts?.find(level => level.id === effortId)
+  const currentValue = current === null ? '' : `${current.provider}/${current.model}`
+  // An explicit pick wins, then the target's recorded route, then the default.
+  const routeValue = model.length > 0 ? model : currentValue
+  const shown = (models ?? []).find(item => item.value === routeValue)
+  const modelValue = shown?.name ?? (routeValue.length > 0 ? routeValue : t('modelDefault'))
   const reasoning = (shown?.efforts?.length ?? 0) > 0
-  // A recorded level its catalog no longer advertises still names itself rather
-  // than reading as the provider default.
-  const effortValue = shownEffort?.name
-    ?? (effortId !== undefined && effortId.length > 0 ? effortId : t('effortProviderDefault'))
-  const effortHint = shown === undefined
-    ? t('effortNeedsModel')
-    : reasoning ? effortValue : t('effortUnavailable')
+  // The level in effect: an explicit pick, then the target's recorded level,
+  // then the model's own default. A model that declares no default falls back to
+  // the provider's, which is the one row the list then offers.
+  const recordedEffort = model.length > 0 ? effort : (current?.reasoningEffort ?? '')
+  const effortId = recordedEffort !== '' ? recordedEffort : (shown?.defaultEffort ?? '')
+  const effortValue = shown?.efforts?.find(level => level.id === effortId)?.name
+    ?? (effortId.length > 0 ? effortId : t('effortProviderDefault'))
   // The preset this dispatch will actually run: an explicit pick wins, then the
   // target Session's own preset, then the catalog default for a new Session.
   const permissionBase = currentPermission ?? permissionDefault
   const permissionId = permission !== '' ? permission : permissionBase
-  const permissionValue = (permissions ?? []).find(item => item.value === permissionId)?.name
-    ?? (permissionId.length > 0 ? permissionId : '')
+  const permissionValue = presetName(t, 'permission', permissionId,
+    permissions?.find(item => item.value === permissionId)?.name)
+  const panes: ('model' | 'effort')[] = reasoning ? ['model', 'effort'] : ['model']
+  const active = panes.includes(pane) ? pane : 'model'
 
   const groups = useMemo(() => {
     const ranked = rankModels(models ?? [], query)
@@ -7776,35 +8473,90 @@ function DispatchPickers(props: {
 
   useEffect(() => { setQuery('') }, [open])
 
-  // `/model` and `/permission` open the same picker a click would; the nonce
-  // makes a repeated request reopen a menu the user closed.
+  // `/model` and `/permission` open the pill a click would; the nonce makes a
+  // repeated request reopen a popup the user closed.
   useEffect(() => {
-    if (request !== null) setOpen(request.kind)
+    if (request === null) return
+    if (request.kind === 'model') setPane('model')
+    setOpen(request.kind)
   }, [request?.nonce])
 
   // A focus trap would be wrong here: the popup sits inside a composer whose
   // own handlers own Enter and Escape. Search takes the keyboard when the model
-  // list opens; the shorter effort and permission lists keep it on their rows.
+  // list is up; the shorter effort and permission lists keep it on their rows.
   useEffect(() => {
-    if (open !== 'model') return
+    if (open !== 'model' && open !== 'effort') return
+    if (active !== 'model') return
     search.current?.focus()
-  }, [open])
+  }, [open, active])
 
   if ((models?.length ?? 0) === 0 && (permissions?.length ?? 0) === 0) return null
 
   /**
-   * Switch which picker is open, keeping at most one popup on screen.
-   *
-   * The row can sit in an overlay that collapses while one of its children
-   * holds focus — a card's reply box does. Focusing the trigger before a
-   * different popup opens keeps that box from unmounting itself mid-click, so
-   * the popup the user just asked for stays up.
-   * @param next - the picker to open, or an empty string to close them.
+   * Route one pick to the surface that owns it: a composer stages it for the
+   * next prompt, while a card writes it to the Session now.
+   * @param change - the fields this pick sets; the rest stay as they are.
    */
-  const root = useRef<HTMLSpanElement | null>(null)
-  const switchTo = (next: '' | 'model' | 'effort' | 'permission'): void => {
-    if (next !== '' && next !== open) root.current?.querySelector<HTMLButtonElement>('.db-control-btn')?.focus()
-    setOpen(next)
+  const apply = (change: { model?: string; effort?: string; permission?: string }): void => {
+    if (onApply !== undefined) { onApply(change); return }
+    if (change.model !== undefined) onModel(change.model)
+    if (change.effort !== undefined) onEffort(change.effort)
+    if (change.permission !== undefined) onPermission(change.permission)
+  }
+
+  /**
+   * Take one model from the catalog.
+   *
+   * A model already in effect needs no second decision, so the popup closes. A
+   * different model drops the explicit effort — the new model's own default is
+   * what the list now shows as checked — and the popup advances to that list.
+   * @param item - the catalog row the user picked.
+   */
+  const pickModel = (item: ModelChoice): void => {
+    // The model already in effect is not a change: it keeps the effort the user
+    // picked for it, and there is nothing left to decide.
+    if (item.value === routeValue) { setOpen(''); return }
+    apply({ model: item.value, effort: '' })
+    if ((item.efforts?.length ?? 0) > 0) { setPane('effort'); setOpen('effort'); return }
+    setOpen('')
+  }
+
+  /**
+   * Take one effort level for the model on show.
+   *
+   * An effort cannot travel alone: a selection takes a whole route, so the shown
+   * model is anchored first.
+   * @param level - the effort id, or an empty string for the model's default.
+   */
+  const pickEffort = (level: string): void => {
+    if (onApply !== undefined) {
+      onApply({ ...(shown === undefined ? {} : { model: shown.value }), effort: level })
+      setOpen('')
+      return
+    }
+    if (model.length === 0 && shown !== undefined) onModel(shown.value)
+    onEffort(level)
+    setOpen('')
+  }
+
+  /**
+   * Take one permission preset.
+   *
+   * Picking the preset the target already runs means "change nothing": a
+   * composer then submits no `/permission`, and a card writes nothing.
+   * @param value - the preset the user picked.
+   */
+  const pickPermission = (value: string): void => {
+    const next = value === permissionBase ? '' : value
+    if (onApply !== undefined) onApply({ permission: next })
+    else onPermission(next)
+    setOpen('')
+  }
+
+  /** Open or close the model pill; opening always starts on the catalog. */
+  const openModelPill = (next: boolean): void => {
+    if (next) setPane('model')
+    setOpen(next ? 'model' : '')
   }
 
   // Like the native model menu, a model that declares its own default effort
@@ -7823,89 +8575,119 @@ function DispatchPickers(props: {
       ]
     : []
 
+  /**
+   * The model pane: the searchable, provider-grouped route list.
+   * @param close - closes the popup once a row is picked.
+   */
+  const modelPane = (close: () => void) => (
+    <>
+      <div className="db-popup-search">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+          <circle cx="11" cy="11" r="6.5" />
+          <path d="m16 16 4.5 4.5" />
+        </svg>
+        <input
+          ref={search}
+          value={query}
+          placeholder={t('modelSearch')}
+          aria-label={t('modelSearch')}
+          onChange={event => setQuery(event.target.value)}
+        />
+        {query.length > 0 ? (
+          <button type="button" aria-label={t('searchClear')} onClick={() => { setQuery(''); search.current?.focus() }}>×</button>
+        ) : null}
+      </div>
+      <div className="db-popup-list">
+        {groups.length === 0 ? <div className="db-popup-empty">{t('modelSearchEmpty')}</div> : null}
+        {groups.map(group => (
+          <div key={group.provider}>
+            <div className="db-popup-group">{group.items[0]?.provider ?? group.provider}</div>
+            {group.items.map(item => (
+              <PickerOption
+                key={item.value}
+                active={item.value === routeValue}
+                title={item.name}
+                meta={(item.efforts?.length ?? 0) > 0 ? t('modelHasEffort') : undefined}
+                onPick={() => pickModel(item)}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+    </>
+  )
+
+  /**
+   * The reasoning-effort pane for the model on show.
+   * @param close - closes the popup once a level is picked.
+   */
+  const effortPane = (close: () => void) => (
+    <div className="db-popup-list">
+      {effortRows.map(level => (
+        <PickerOption
+          key={level.id === '' ? 'provider-default' : level.id}
+          active={level.id === effortId}
+          title={level.name}
+          {...(level.description === undefined ? {} : { description: level.description })}
+          onPick={() => { pickEffort(level.id); close() }}
+        />
+      ))}
+    </div>
+  )
+
+  /**
+   * The permission-preset pane.
+   * @param close - closes the popup once a preset is picked.
+   */
+  const permissionPane = (close: () => void) => (
+    <div className="db-popup-list">
+      {permissions.map(item => (
+        <PickerOption
+          key={item.value}
+          active={item.value === permissionId}
+          title={presetName(t, 'permission', item.value, item.name)}
+          {...(item.description === undefined ? {} : { description: item.description })}
+          onPick={() => { pickPermission(item.value); close() }}
+        />
+      ))}
+    </div>
+  )
+
   return (
-    <span className="db-controls" ref={root}>
+    <span className="db-controls">
       {models !== null && models.length > 0 ? (
         <ControlPicker
           t={t}
           label={t('modelPick')}
           glyph={<ModelGlyph />}
-          value={modelValue}
+          value={reasoning ? `${modelValue} · ${effortValue}` : modelValue}
           wide
-          open={open === 'model'}
-          onOpenChange={(next) => { switchTo(next ? 'model' : '') }}
+          hideLabel
+          open={open === 'model' || open === 'effort'}
+          onOpenChange={openModelPill}
           disabled={busy}
         >
-          {(close) => (
+          {close => (
             <>
-              <div className="db-popup-search">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
-                  <circle cx="11" cy="11" r="6.5" />
-                  <path d="m16 16 4.5 4.5" />
-                </svg>
-                <input
-                  ref={search}
-                  value={query}
-                  placeholder={t('modelSearch')}
-                  aria-label={t('modelSearch')}
-                  onChange={event => setQuery(event.target.value)}
-                />
-                {query.length > 0 ? (
-                  <button type="button" aria-label={t('searchClear')} onClick={() => { setQuery(''); search.current?.focus() }}>×</button>
-                ) : null}
-              </div>
-              <div className="db-popup-list">
-                {groups.length === 0 ? <div className="db-popup-empty">{t('modelSearchEmpty')}</div> : null}
-                {groups.map(group => (
-                  <div key={group.provider}>
-                    <div className="db-popup-group">{group.items[0]?.provider ?? group.provider}</div>
-                    {group.items.map(item => (
-                      <PickerOption
-                        key={item.value}
-                        active={item.value === shownValue}
-                        title={item.name}
-                        meta={(item.efforts?.length ?? 0) > 0 ? t('modelHasEffort') : undefined}
-                        onPick={() => { onModel(item.value); close() }}
-                      />
+              {panes.length > 1 ? (
+                <div className="db-popup-seg">
+                  <div className="db-seg" role="group" aria-label={t('modelPick')}>
+                    {panes.map(kind => (
+                      <button
+                        key={kind}
+                        type="button"
+                        className={kind === active ? 'is-active' : ''}
+                        aria-pressed={kind === active}
+                        onClick={() => setPane(kind)}
+                      >
+                        {kind === 'model' ? t('modelPick') : t('effortPick')}
+                      </button>
                     ))}
                   </div>
-                ))}
-              </div>
+                </div>
+              ) : null}
+              {active === 'model' ? modelPane(close) : effortPane(close)}
             </>
-          )}
-        </ControlPicker>
-      ) : null}
-
-      {models !== null && models.length > 0 ? (
-        <ControlPicker
-          t={t}
-          label={t('effortPick')}
-          glyph={<EffortGlyph />}
-          value={effortValue}
-          hint={effortHint}
-          open={open === 'effort'}
-          onOpenChange={(next) => { switchTo(next ? 'effort' : '') }}
-          disabled={busy || !reasoning}
-        >
-          {(close) => (
-            <div className="db-popup-list">
-              {effortRows.length === 0 ? <div className="db-popup-empty">{t('effortUnavailable')}</div> : null}
-              {effortRows.map(level => (
-                <PickerOption
-                  key={level.id === '' ? 'provider-default' : level.id}
-                  active={level.id === (effortId ?? '')}
-                  title={level.name}
-                  {...(level.description === undefined ? {} : { description: level.description })}
-                  onPick={() => {
-                    // An effort alone cannot be applied: selectModel takes a
-                    // route. Anchor the shown model first, then the level.
-                    if (chosen === undefined && shown !== undefined) onModel(shown.value)
-                    onEffort(level.id)
-                    close()
-                  }}
-                />
-              ))}
-            </div>
           )}
         </ControlPicker>
       ) : null}
@@ -7916,29 +8698,12 @@ function DispatchPickers(props: {
           label={t('permissionPick')}
           glyph={<ShieldGlyph />}
           value={permissionValue}
+          hideLabel
           open={open === 'permission'}
-          onOpenChange={(next) => { switchTo(next ? 'permission' : '') }}
+          onOpenChange={(next) => { setOpen(next ? 'permission' : '') }}
           disabled={busy}
         >
-          {(close) => (
-            <div className="db-popup-list">
-              {permissions.map(item => (
-                <PickerOption
-                  key={item.value}
-                  active={item.value === permissionId}
-                  title={item.name}
-                  {...(item.description === undefined ? {} : { description: item.description })}
-                  onPick={() => {
-                    // Picking the preset the target already runs means "change
-                    // nothing": leaving the control untouched submits no
-                    // `/permission` at all.
-                    onPermission(item.value === permissionBase ? '' : item.value)
-                    close()
-                  }}
-                />
-              ))}
-            </div>
-          )}
+          {permissionPane}
         </ControlPicker>
       ) : null}
     </span>
@@ -7985,9 +8750,9 @@ function AgentPicker(props: {
   const picked = list.find(item => item.id === value)
   const defaultPreset = list.find(item => item.isDefault === true)
   const currentPreset = current === null ? undefined : list.find(item => item.id === current)
-  const shown = enabled
-    ? (picked?.name ?? defaultPreset?.name ?? t('agentDefault'))
-    : (currentPreset?.name ?? (current ?? t('agentFollowSession')))
+  const activePreset = enabled ? picked ?? defaultPreset : currentPreset
+  const shown = activePreset !== undefined ? presetName(t, 'agent', activePreset.id, activePreset.name)
+    : enabled ? t('agentDefault') : current === null ? t('agentFollowSession') : presetName(t, 'agent', current)
   const hint = enabled
     ? (picked === undefined ? t('agentDefaultHint') : picked.description ?? picked.name)
     : (currentPreset?.description ?? t('agentFollowHint'))
@@ -8017,7 +8782,7 @@ function AgentPicker(props: {
               <PickerOption
                 key={item.id}
                 active={fallback ? value === '' || value === item.id : item.id === value}
-                title={item.name}
+                title={presetName(t, 'agent', item.id, item.name)}
                 meta={fallback ? t('agentDefaultMeta') : undefined}
                 {...(item.description === undefined ? {} : { description: item.description })}
                 onPick={() => { onChange(fallback ? '' : item.id); close() }}
@@ -9781,22 +10546,50 @@ function ThreadCard(props: {
   const draft = useAttachmentDraft(board, t, savedReply?.attachments)
   const [replying, setReplying] = useState(savedReply?.open === true)
   const [replyText, setReplyText] = useState(savedReply?.text ?? '')
-  // A draft saved before quotes lived inside the editor kept them beside the
-  // text; seeding the composed string keeps that draft intact on restore.
-  const replySeed = useRef(composeQuoted(savedReply?.quotes ?? [], savedReply?.text ?? '')).current
-  const [replyModel, setReplyModel] = useState(savedReply?.model ?? '')
-  const [replyEffort, setReplyEffort] = useState(savedReply?.effort ?? '')
-  const [replyPermission, setReplyPermission] = useState(savedReply?.permission ?? '')
+  // The card outlives its reply box, so the seed is read when the box mounts,
+  // not once per card: a text captured at mount would come back after it was
+  // sent, because closing the box only unmounts the editor.
+  const replySeed = composeQuoted(savedReply?.quotes ?? [], savedReply?.text ?? '')
   const [replySending, setReplySending] = useState(false)
-  const [allTurns, setAllTurns] = useState(false)
+  // The card's own copy of what it just picked. It names the pick while the
+  // write is in flight, so the pill does not flip back to the projection for a
+  // frame; a refused write drops it and the pill reads the Session again.
+  const [setupPick, setSetupPick] = useState<{ model?: string; effort?: string; permission?: string }>({})
+  // A Session-setting write is in flight. The retry waits for it, so the retry
+  // and the pick it follows cannot cross: the write lands on the Host first.
+  const [setupWriting, setSetupWriting] = useState(false)
+
+  /**
+   * Write one setting to this card's Session as soon as it is picked.
+   *
+   * A card has no send that could carry the pick, so the change lands on the
+   * Session itself; the next turn and any retry then run it.
+   * @param change - the model, effort, or permission the user picked.
+   */
+  const applySetup = (change: { model?: string; effort?: string; permission?: string }): void => {
+    const sessionId = thread.sessionId
+    if (sessionId === undefined) return
+    setSetupPick(current => ({ ...current, ...change }))
+    setSetupWriting(true)
+    void board.setSessionControls(sessionId, change)
+      .catch(() => false)
+      .then((ok) => {
+        setSetupWriting(false)
+        if (!ok) setSetupPick({})
+      })
+  }
+  // The card outlives the panel: the board remembers whether all turns were
+  // shown, so returning from a Session does not collapse the card again.
+  const [allTurns, setAllTurns] = useState(() => board.allTurnsOf(thread) ?? false)
+  useEffect(() => {
+    board.setAllTurns(thread, allTurns)
+  }, [board, thread, allTurns])
   const [filing, setFiling] = useState(false)
   const [forkAsk, setForkAsk] = useState(false)
   const forkTrigger = useRef<HTMLButtonElement | null>(null)
   /** The card owns the quote gesture: its text is outside the conversation transcript. */
   const cardRef = useRef<HTMLElement | null>(null)
   const replyInput = useRef<BoardInputHandle | null>(null)
-  /** One-shot request to open a card control from `/model` or `/permission`. */
-  const [replyPicker, setReplyPicker] = useState<{ kind: 'model' | 'permission'; nonce: number } | null>(null)
   /** Sink the open question box lends the card; see `quoteFromCard`. */
   const answerQuote = useRef<((text: string) => boolean) | null>(null)
   const focused = focus !== null && focus.threadId === thread.id
@@ -9840,11 +10633,8 @@ function ThreadCard(props: {
       text: replyText,
       attachments: draft.attachments,
       open: replying,
-      model: replyModel,
-      effort: replyEffort,
-      permission: replyPermission,
     })
-  }, [board, replyDraftKey, replyText, draft.attachments, replying, replyModel, replyEffort, replyPermission])
+  }, [board, replyDraftKey, replyText, draft.attachments, replying])
   const context = contextOf(session)
   // Queued turns wait in their own strip; only turns that left the queue are
   // cards. A card whose every turn is still queued (the first dispatch before
@@ -9889,6 +10679,13 @@ function ThreadCard(props: {
     if (replying) board.ensureProjections(thread.sessionId)
   }, [board, replying, thread.sessionId])
 
+  // The card's setup capsule is always on screen, so the fold is asked for on
+  // mount rather than when a box opens: it names the model and permission the
+  // Session really runs, and picking a row must not start from a guess.
+  useEffect(() => {
+    board.ensureProjections(thread.sessionId)
+  }, [board, thread.sessionId])
+
   // A finished Session's list row may not carry its projections until asked, and
   // the head shows the context meter for every card.
   useEffect(() => {
@@ -9902,17 +10699,20 @@ function ThreadCard(props: {
     board.adoptSessionTitle(thread, liveSessionTitle)
   }, [board, thread, liveSessionTitle])
 
-  /** Open one control the reply box owns, or explain why it is absent. */
+  /**
+   * Point a typed `/model` or `/permission` at the card's pills.
+   *
+   * The reply box answers commands, but these two settings belong to the Session
+   * and now live in the card's own controls; running the command here would
+   * rewrite the Session from a box the user is about to send from.
+   */
   const openReplyPicker = (kind: 'model' | 'permission'): void => {
-    if (kind === 'model' && (models?.length ?? 0) === 0) {
-      board.notify(t('modelUnavailable'))
+    const available = kind === 'model' ? (models?.length ?? 0) > 0 : (permissions?.length ?? 0) > 0
+    if (!available) {
+      board.notify(t(kind === 'model' ? 'modelUnavailable' : 'permissionUnavailable'))
       return
     }
-    if (kind === 'permission' && (permissions?.length ?? 0) === 0) {
-      board.notify(t('permissionUnavailable'))
-      return
-    }
-    setReplyPicker({ kind, nonce: Date.now() })
+    board.notify(t('cardSetupMoved'))
   }
 
   // A reply is a prompt, so it answers the same `@` and `/` tokens the composer
@@ -9943,26 +10743,18 @@ function ThreadCard(props: {
     // A command line runs here rather than travelling as the turn's prompt.
     if (await replyTriggers.runCommandLine(text)) return
     const attachments = draft.attachments
-    const controls = { model: replyModel, effort: replyEffort, permission: replyPermission }
     setReplySending(true)
     setReplyText('')
     replyInput.current?.setText('')
-    setReplyModel('')
-    setReplyEffort('')
-    setReplyPermission('')
     draft.clear()
     try {
-      await board.reply(thread, text, attachments, controls)
+      await board.reply(thread, text, attachments)
       setReplying(false)
       board.clearDraft(replyDraftKey)
     } catch (error: any) {
-      // A rejected model or permission happens before the turn exists, so the
-      // draft and the picked controls come back for another try.
+      // The turn never started, so the draft comes back for another try.
       setReplyText(text)
       replyInput.current?.setText(text)
-      setReplyModel(controls.model)
-      setReplyEffort(controls.effort)
-      setReplyPermission(controls.permission)
       draft.restore(attachments)
       board.notify(errorMessage(error))
     } finally {
@@ -10153,7 +10945,7 @@ function ThreadCard(props: {
         ) : null}
         {canReply ? <button className="db-btn" onClick={() => setReplying(value => !value)}>{t('continueFrom')}</button> : null}
         {status === 'failed' || status === 'stopped' ? (
-          <button className="db-btn" onClick={() => board.retry(thread)}>{t('retry')}</button>
+          <button className="db-btn" disabled={setupWriting} onClick={() => board.retry(thread)}>{t('retry')}</button>
         ) : null}
         {thread.sessionId ? (
           <button className="db-btn" title={t('reuseSetupHint')} onClick={() => onReuse(thread)}>{t('reuseSetup')}</button>
@@ -10200,6 +10992,24 @@ function ThreadCard(props: {
             ) : null}
           </span>
         ) : null}
+        {/* The Session's own settings sit on the card that owns it: a Session
+            keeps its model and permission between turns, so changing them here
+            is the same act as changing them before a dispatch. */}
+        {thread.sessionId ? (
+          <DispatchPickers
+            t={t}
+            models={models}
+            permissions={permissions}
+            model={setupPick.model ?? ''}
+            effort={setupPick.effort ?? ''}
+            permission={setupPick.permission ?? ''}
+            current={replyCurrent}
+            currentPermission={replyPermissionCurrent}
+            permissionDefault={permissionDefault}
+            onApply={applySetup}
+            busy={setupWriting}
+          />
+        ) : null}
         {active ? (
           <>
             <span className="db-spacer" />
@@ -10241,23 +11051,8 @@ function ThreadCard(props: {
           <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
           <div className="db-actions" style={{ marginTop: 0 }}>
             <AttachButton t={t} onPick={draft.pick} inputRef={draft.inputRef} onFiles={draft.addFiles} />
-            <DispatchPickers
-              t={t}
-              models={models}
-              permissions={permissions}
-              model={replyModel}
-              effort={replyEffort}
-              permission={replyPermission}
-              current={replyCurrent}
-              currentPermission={replyPermissionCurrent}
-              permissionDefault={permissionDefault}
-              request={replyPicker}
-              onModel={value => { setReplyModel(value); setReplyEffort('') }}
-              onEffort={setReplyEffort}
-              onPermission={setReplyPermission}
-            />
             <button className="db-btn is-primary" disabled={replySending || (replyBody.length === 0 && draft.attachments.length === 0)} onClick={sendReply}>{t('reply')}</button>
-            <button className="db-btn" onClick={() => { setReplying(false); setReplyText(''); replyInput.current?.setText(''); setReplyModel(''); setReplyEffort(''); setReplyPermission(''); draft.clear() }}>{t('close')}</button>
+            <button className="db-btn" onClick={() => { setReplying(false); setReplyText(''); replyInput.current?.setText(''); draft.clear() }}>{t('close')}</button>
           </div>
         </div>
       ) : null}
@@ -10370,6 +11165,252 @@ function RunningProgress(props: { turn: Turn; t: Locale }) {
   )
 }
 
+/** Clamp one process viewport height to the range a drag may set. */
+function clampLiveHeight(height: number): number {
+  return Math.min(MAX_LIVE_HEIGHT, Math.max(MIN_LIVE_HEIGHT, Math.round(height)))
+}
+
+/** Scroll behavior that honors the reader's reduced-motion choice. */
+function liveScrollBehavior(): ScrollBehavior {
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+  } catch {
+    return 'auto'
+  }
+}
+
+/**
+ * Live process feed of a running turn.
+ *
+ * Shows the tool calls as they start and settle plus one line per prose step,
+ * inside a fixed-height viewport, so a long turn does not grow the card while
+ * the person waits. It follows the newest row only while the reader is at the
+ * bottom; scrolling up keeps the rows still and offers a way back. A status line
+ * under the rows always says what is happening now — a running call or the
+ * model thinking — so the block exists from the first second of the turn. It is
+ * dropped when the turn ends, because the answer replaces it.
+ * @param props.rows - rows folded from the turn's events, oldest first.
+ * @param props.rev - revision of the rows, used to scroll after an append.
+ * @param props.activityAt - moment the newest event landed; the thinking clock starts here.
+ * @param props.anchor - turn start, used before the turn produced any event.
+ * @param props.t - locale lookup.
+ */
+function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; activityAt?: number; anchor: number; board: Board; t: Locale }) {
+  const { rows, rev, dropped, activityAt, anchor, board, t } = props
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const pinnedRef = useRef(true)
+  const hoverRef = useRef(false)
+  const [atTop, setAtTop] = useState(true)
+  const [atBottom, setAtBottom] = useState(true)
+  // The box height is the user's: a drag changes this turn's viewport now and
+  // is saved, so the next process box opens at the same size.
+  const [height, setHeight] = useState(() => board.liveHeight())
+  const heightRef = useRef(height)
+  heightRef.current = height
+  const [resizing, setResizing] = useState(false)
+  const dragRef = useRef<{ y: number; height: number } | null>(null)
+  /** Re-read the viewport position after any scroll, whichever way it moved. */
+  const syncScroll = (): void => {
+    const body = bodyRef.current
+    if (body === null) return
+    const bottom = body.scrollHeight - body.scrollTop - body.clientHeight <= 6
+    pinnedRef.current = bottom
+    setAtBottom(bottom)
+    setAtTop(body.scrollTop <= 2)
+  }
+  useLayoutEffect(() => {
+    const body = bodyRef.current
+    if (body === null || !pinnedRef.current || hoverRef.current) return
+    body.scrollTop = body.scrollHeight
+    setAtTop(false)
+    setAtBottom(true)
+  }, [rev])
+  /** Follow the newest row again, whatever the reader scrolled to before. */
+  const jump = (): void => {
+    pinnedRef.current = true
+    setAtBottom(true)
+    const body = bodyRef.current
+    if (body !== null) body.scrollTo({ top: body.scrollHeight, behavior: 'auto' })
+  }
+  const scrollTop = (): void => {
+    pinnedRef.current = false
+    bodyRef.current?.scrollTo({ top: 0, behavior: liveScrollBehavior() })
+  }
+  const page = (direction: 1 | -1): void => {
+    const body = bodyRef.current
+    if (body === null) return
+    pinnedRef.current = false
+    body.scrollBy({ top: direction * Math.max(38, body.clientHeight - 19), behavior: liveScrollBehavior() })
+  }
+  const beginResize = (event: React.PointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    dragRef.current = { y: event.clientY, height: heightRef.current }
+    setResizing(true)
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* jsdom has no capture */ }
+    document.body.style.cursor = 'ns-resize'
+    document.body.style.userSelect = 'none'
+  }
+  const moveResize = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const drag = dragRef.current
+    if (drag === null) return
+    const next = clampLiveHeight(drag.height + (event.clientY - drag.y))
+    if (next === heightRef.current) return
+    heightRef.current = next
+    setHeight(next)
+  }
+  const endResize = (): void => {
+    if (dragRef.current === null) return
+    dragRef.current = null
+    setResizing(false)
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    board.setLiveHeight(heightRef.current)
+  }
+  useEffect(() => () => {
+    if (dragRef.current === null) return
+    // The turn may end mid-drag; keep the size the user already dragged to.
+    dragRef.current = null
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    board.setLiveHeight(heightRef.current)
+  }, [board])
+  return (
+    <div className={`db-live${resizing ? ' is-resizing' : ''}`}>
+      <div className="db-live-head">
+        <span className="db-live-title">{t('liveTitle')}</span>
+        {dropped > 0 ? <span className="db-live-hidden">{t('liveHidden', { n: dropped })}</span> : null}
+      </div>
+      {rows.length > 0 ? (
+        <div className="db-live-scroll">
+          <div
+            className="db-live-body"
+            style={{ height }}
+            ref={bodyRef}
+            onScroll={syncScroll}
+            onMouseEnter={() => { hoverRef.current = true }}
+            onMouseLeave={() => { hoverRef.current = false }}
+          >
+            {rows.map(row => row.kind === 'note' ? (
+              <div className="db-live-row is-note" key={row.id}>
+                <span className="db-live-note" title={row.summary}>{row.summary}</span>
+              </div>
+            ) : (
+              <div className={`db-live-row is-${row.status}`} key={row.id}>
+                <span className={`db-live-dot is-${row.status}`} aria-hidden />
+                <span className="db-live-name">{row.name}</span>
+                <span className="db-live-summary" title={row.summary}>{row.summary}</span>
+                <span className="db-live-time">{row.status === 'running' ? '' : toolDurationText(row.startedAt, row.endedAt)}</span>
+              </div>
+            ))}
+          </div>
+          <div className="db-live-nav">
+            <button
+              type="button"
+              className="db-live-navbtn"
+              title={t('liveTop')}
+              aria-label={t('liveTop')}
+              disabled={atTop}
+              onClick={scrollTop}
+            >
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="m17 11-5-5-5 5" />
+                <path d="m17 18-5-5-5 5" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="db-live-navbtn"
+              title={t('livePageUp')}
+              aria-label={t('livePageUp')}
+              disabled={atTop}
+              onClick={() => page(-1)}
+            >
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="m18 15-6-6-6 6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="db-live-navbtn"
+              title={t('livePageDown')}
+              aria-label={t('livePageDown')}
+              disabled={atBottom}
+              onClick={() => page(1)}
+            >
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="db-live-navbtn"
+              title={t('liveBottom')}
+              aria-label={t('liveBottom')}
+              disabled={atBottom}
+              onClick={jump}
+            >
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="m7 6 5 5 5-5" />
+                <path d="m7 13 5 5 5-5" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      ) : null}
+      <LiveStatus rows={rows} activityAt={activityAt} anchor={anchor} t={t} />
+      {rows.length > 0 ? (
+        <div
+          className="db-live-resize"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={t('liveResize')}
+          title={t('liveResize')}
+          tabIndex={0}
+          onPointerDown={beginResize}
+          onPointerMove={moveResize}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+            event.preventDefault()
+            const next = clampLiveHeight(heightRef.current + (event.key === 'ArrowDown' ? 19 : -19))
+            heightRef.current = next
+            setHeight(next)
+            board.setLiveHeight(next)
+          }}
+        />
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * What the running turn is doing right now, under the process rows.
+ *
+ * A tool in flight names itself with its elapsed time; otherwise the model is
+ * generating, and the clock restarts from the newest event so a long silence is
+ * visible instead of an apparently frozen card.
+ * @param props.rows - folded rows of the turn.
+ * @param props.activityAt - moment the newest event landed.
+ * @param props.anchor - turn start, used before any event.
+ * @param props.t - locale lookup.
+ */
+function LiveStatus(props: { rows: ProcessRow[]; activityAt?: number; anchor: number; t: Locale }) {
+  const { rows, activityAt, anchor, t } = props
+  useSecondTick(true)
+  const running = rows.find(row => row.status === 'running')
+  const since = running !== undefined ? running.startedAt : (activityAt ?? anchor)
+  return (
+    <div className="db-live-now">
+      <span className="db-spinner" />
+      <span>{running !== undefined
+        ? t('liveRunningTool', { name: running.name, elapsed: elapsedText(since) })
+        : t('liveThinking', { elapsed: elapsedText(since) })}</span>
+    </div>
+  )
+}
+
 /**
  * One turn of a card: the user's ask above a dashed divider and the answer
  * below it. The latest turn is always shown; earlier ones appear when the card
@@ -10400,8 +11441,13 @@ function TurnBlock(props: {
   const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, dragged = false, onPreviewFile, quoteSink } = props
   const [open, setOpen] = useState(false)
   // Older turns open with their answer folded: the card stays scannable while
-  // the whole history is in reach.
-  const [reportOpen, setReportOpen] = useState(latest)
+  // the whole history is in reach. A state the board already kept wins, because
+  // the panel unmounts when the user opens a Session and comes back.
+  const [reportOpen, setReportOpen] = useState(() =>
+    board.finishedWhileAway(turn) || (board.replyOpenOf(thread, turn) ?? latest))
+  useEffect(() => {
+    board.setReplyOpen(thread, turn, reportOpen)
+  }, [board, thread, turn, reportOpen])
   const long = turn.task.length > 260 || turn.task.split('\n').length > 4
   // A dispatch elsewhere folds this answer; the user can open it again. Only a
   // change of the signal counts: a turn that mounts after the dispatch (the
@@ -10433,6 +11479,7 @@ function TurnBlock(props: {
   // The queue row and the running line are one state apart: a prompt the Host
   // starts next is presented as running even before its own event lands.
   const shown = shownStatus
+  const live = board.processView(thread, turn)
   // A retry turn names the turn it continues, so the card shows which one it
   // resumes instead of reading like a user-written follow-up.
   const resumed = turn.resumeOf === undefined
@@ -10505,6 +11552,10 @@ function TurnBlock(props: {
             <span>{t('needsInputHint')}</span>
           </div>
         ) : null}
+
+        {shown === 'running' && turn.report === undefined
+          ? <LiveProcess rows={live.rows} rev={live.rev} dropped={live.dropped} anchor={turnAnchor(turn)} {...(live.activityAt === undefined ? {} : { activityAt: live.activityAt })} board={board} t={t} />
+          : null}
 
         {turn.report ? (
           <div className={`db-report${reportOpen ? '' : ' is-collapsed'}`}>
@@ -12445,10 +13496,12 @@ function Panel(props: any) {
       }
     }
     beat()
+    board.notePanelShown()
     const heartbeat = window.setInterval(beat, ACTIVE_HEARTBEAT_MS)
     return () => {
       window.clearInterval(heartbeat)
       board.panelOpen = false
+      board.notePanelHidden()
     }
   }, [board])
 

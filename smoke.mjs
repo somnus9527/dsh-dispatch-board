@@ -377,8 +377,9 @@ function startHeld(held) {
 // never reach the picker: it could not compose a Session.
 const agentPresetsRemote = {
   list: async () => ({ ok: true, value: { presets: [
-    { id: 'standard', name: '标准模式', description: '日常任务', isDefault: true },
-    { id: 'creator', name: '创造模式', description: '用对话定制 DSH' },
+    { id: 'standard', isDefault: true },
+    { id: 'ptc' }, { id: 'minimal' }, { id: 'cordis' },
+    { id: 'creator', name: '破甲模式', description: '用对话定制 DSH' },
     { id: 'broken-one', name: '坏掉的模式', broken: 'missing plugin' },
   ] } }),
 }
@@ -446,8 +447,8 @@ const ctx = {
     panelInfo: { getSnapshot: () => ({ activePanelId: null }), subscribe: () => () => {} },
   },
   locale: {
-    register() { return () => {} },
-    bind() { return (key, params) => interpolate(key, params) },
+    register(_ns, dicts) { this.zh = dicts.zh; return () => {} },
+    bind() { return interpolate },
     resolveText(text) { return text.zh ?? text.en },
   },
   slots: {
@@ -727,6 +728,7 @@ const ctx = {
     catalog: async () => ({
       ok: true,
       value: { defaultPreset: 'default', defaultOptions: [], options: [
+        ...['read-only', 'workspace-write', 'danger-full-access', 'auto'].map(value => ({ value })),
         { value: 'default', name: '默认预设' },
         { value: 'accept-edits', name: '自动接受编辑', description: '文件编辑不再逐次确认' },
         { value: 'ask', name: '每次询问', description: '每个工具都要确认' },
@@ -747,6 +749,7 @@ const ctx = {
 
 const registrations = new Map()
 function interpolate(key, params) {
+  if (/^(agent|permission)\./.test(key)) return ctx.locale.zh[key]
   const dict = {
     panel: '调度台', subtitle: '{workspaces} 个工作区 · {running} 个任务在跑', all: '全部工作区',
     emptyTitle: '还没有派发记录', emptyBody: '在下面输入 # 选会话', composerPlaceholder: '输入 # 选会话',
@@ -755,6 +758,8 @@ function interpolate(key, params) {
     continueFrom: '继续', remove: '删除', stop: '停止', retry: '重试', reuseSetup: '据此新开',
     resumeTag: '续跑第 {n} 轮', quoteAdd: '引用文本', quoteRemove: '移除引用',
     retryAttachmentsLost: '这条派发没进到会话，重发只带文字；附件需要重新贴上',
+    cardSetup: '会话配置',
+    cardSetupFailed: '配置没生效：{message}',
     reuseSetupHint: '把这张卡片的配置带进下面的对话框，并把它的会话设为交接来源',
     forkFrom: '分叉', confirmCancel: '取消', forkConfirmFork: '确认分叉', forkConfirmNew: '交接并新开',
     forkConfirmAsk: '从「{title}」分叉出新会话？', forkConfirmContext: '该会话上下文已 {percent}%',
@@ -963,6 +968,12 @@ const modeButton = (label) => [...document.querySelectorAll('.db-mode')].find(ca
 const click = async (element) => {
   if (!element) throw new Error('element to click is missing')
   await act(async () => { element.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+  await flush()
+}
+const firePointer = async (element, type, clientY) => {
+  await act(async () => {
+    element.dispatchEvent(new window.MouseEvent(type, { bubbles: true, clientY, button: 0 }))
+  })
   await flush()
 }
 const expect = (condition, message) => { if (!condition) throw new Error(`${message}\n---\n${text()}`) }
@@ -1616,36 +1627,41 @@ await typeInto(composerTextarea(), '#前端骨架')
 const skeletonRow = [...document.querySelectorAll('.db-mention-item')].find(row => row.textContent.includes('前端骨架'))
 await act(async () => { skeletonRow.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await flush()
-const controlLabels = () => [...document.querySelectorAll('.db-control-label')].map(node => node.textContent)
-await waitFor(() => controlLabels().includes('modelPick'), 'the model picker to appear once the catalog loads')
-expect(controlLabels().includes('permissionPick'), `the permission picker should appear, saw ${JSON.stringify(controlLabels())}`)
-expect(controlLabels().includes('effortPick'), 'the effort picker should appear beside the model')
-expect(controlLabels().includes('agentPick'), 'a new dispatch should offer the Agent mode picker')
-const trigger = (label) => [...document.querySelectorAll('.db-control')].find(node => node.querySelector('.db-control-label')?.textContent === label)?.querySelector('.db-control-btn')
-const control = (label) => [...document.querySelectorAll('.db-control')].find(node => node.querySelector('.db-control-label')?.textContent === label)
+// The pills are icon + value, so they are found by their accessible name; the
+// row is scoped to the composer, because cards carry pills with the same names.
+const composerControls = () => [...document.querySelectorAll('.db-composer .db-control')]
+const control = (label) => composerControls()
+  .find(node => node.querySelector('.db-control-btn')?.getAttribute('aria-label') === label)
+const trigger = (label) => control(label)?.querySelector('.db-control-btn')
+const controlNames = () => composerControls().map(node => node.querySelector('.db-control-btn')?.getAttribute('aria-label'))
+await waitFor(() => controlNames().includes('modelPick'), 'the model picker to appear once the catalog loads')
+expect(controlNames().includes('permissionPick'), `the permission pill should appear, saw ${JSON.stringify(controlNames())}`)
+expect(!controlNames().includes('effortPick'),
+  'reasoning effort lives inside the model pill, not beside it')
+expect(controlNames().includes('agentPick'), 'a new dispatch should offer the Agent mode picker')
 expect(Boolean(document.querySelector('.db-controls')), 'the composer should carry the picker row')
-// The whole pill is the click target: the label in front of the value opens the
-// same popup as the value itself.
-await click(control('modelPick').querySelector('.db-control-label'))
-expect(document.querySelectorAll('.db-popup').length === 1, 'clicking the label should open the picker popup')
-expect(control('modelPick').querySelector('.db-control-btn')?.getAttribute('aria-expanded') === 'true',
-  'the trigger should report itself expanded after a label click')
-await click(control('modelPick').querySelector('.db-control-label'))
-expect(!document.querySelector('.db-popup'), 'a second label click should close the popup')
-// With no target Session, the controls name the deployment default instead of
-// a "keep current" placeholder.
+// The whole pill is the click target: the glyph and the value both open it.
+await click(control('modelPick'))
+expect(document.querySelectorAll('.db-popup').length === 1, 'clicking the pill should open its popup')
+expect(trigger('modelPick')?.getAttribute('aria-expanded') === 'true',
+  'the trigger should report itself expanded')
+await click(control('modelPick'))
+expect(!document.querySelector('.db-popup'), 'a second pill click should close the popup')
+// With no target Session, the pills name the deployment default instead of a
+// "keep current" placeholder.
 expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Flash'),
   `a new dispatch should show the default model, saw ${trigger('modelPick')?.textContent}`)
-expect(trigger('effortPick')?.disabled === true, 'a default model without efforts must disable the effort picker')
-// A continuation target names its own recorded route instead of the default.
+expect(!trigger('modelPick')?.textContent.includes('·'),
+  `a model without levels should carry no effort caption, saw ${trigger('modelPick')?.textContent}`)
+// A continuation target names its own recorded route and level.
 await click(modeButton('续接'))
 expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'),
   `a continued Session should show its own model, saw ${trigger('modelPick')?.textContent}`)
-expect(trigger('effortPick')?.textContent.includes('High'),
-  `a continued Session should show its recorded effort, saw ${trigger('effortPick')?.textContent}`)
+expect(trigger('modelPick')?.textContent.includes('High'),
+  `a continued Session should show its recorded effort, saw ${trigger('modelPick')?.textContent}`)
 expect(trigger('permissionPick')?.textContent.includes('自动接受编辑'),
   `a continued Session should name its own permission, saw ${trigger('permissionPick')?.textContent}`)
-expect(trigger('agentPick')?.textContent.includes('创造模式'),
+expect(trigger('agentPick')?.textContent.includes('破甲模式'),
   `a continued Session should name its own Agent preset, saw ${trigger('agentPick')?.textContent}`)
 await click(modeButton('新开'))
 expect(trigger('permissionPick')?.textContent.includes('默认预设'),
@@ -1657,39 +1673,46 @@ expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Flash'),
 await click(trigger('modelPick'))
 expect(document.querySelectorAll('.db-popup').length === 1, `opening the model picker should show one popup, saw ${document.querySelectorAll('.db-popup').length}`)
 const popup = () => document.querySelector('.db-popup')
+const popupPane = (label) => [...popup().querySelectorAll('.db-seg button')].find(node => node.textContent === label)
 expect(Boolean(popup().querySelector('.db-popup-search input')), 'the model picker should open directly on the searchable catalog')
+expect(!popup().querySelector('.db-seg'), 'a model without levels needs no pane switch')
 expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent.includes('menuModel')),
   'the model picker must not carry an intermediate menu')
 expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent.includes('保持当前')),
   'the model picker must not offer a keep-current row')
-const proRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Pro'))
-expect(Boolean(proRow), 'the model list should show the catalog models')
-await click(proRow)
-expect(!popup(), 'picking a model should close the popup')
-expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'), `the trigger should show the picked model, saw ${trigger('modelPick')?.textContent}`)
-// The effort picker follows the chosen model and names the level actually in
-// effect: Pro's provider default is Medium, so the trigger reads Medium.
-expect(trigger('effortPick')?.textContent.includes('Medium'), `the effort trigger should name the default level, saw ${trigger('effortPick')?.textContent}`)
-expect(trigger('effortPick')?.disabled === false, 'a reasoning model should enable the effort picker')
-await click(trigger('effortPick'))
-expect(Boolean(popup()), 'the effort picker should open its own popup')
-const highRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('High'))
-expect(Boolean(highRow), 'the effort list should carry the model efforts')
-await click(highRow)
+const proRow = () => [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Pro'))
+expect(Boolean(proRow()), 'the model list should show the catalog models')
+// Picking another model advances the same popup to that model's effort list,
+// with the model's own default checked, instead of closing and reopening.
+await click(proRow())
+expect(Boolean(popup()), 'picking another model should keep the popup open on its effort list')
+expect(popupPane('effortPick')?.className === 'is-active', 'the popup should advance to the effort pane')
+expect(popupPane('modelPick')?.className !== 'is-active', 'the catalog tab must give way to the level tab')
+expect(Boolean(popupPane('modelPick')), 'the level pane keeps a way back to the catalog')
+expect([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('Medium'))?.getAttribute('aria-selected') === 'true',
+  `the new model's default level should be checked, saw ${popup().textContent}`)
+const highRow = () => [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('High'))
+expect(Boolean(highRow()), 'the effort list should carry the model efforts')
+await click(highRow())
 expect(!popup(), 'picking an effort should close the popup')
-expect(trigger('effortPick')?.textContent.includes('High'), 'the trigger should show the picked effort')
-// A model change clears the effort and disables the control for a model
-// without reasoning efforts.
+expect(trigger('modelPick')?.textContent.includes('High'), `the pill should show the picked effort, saw ${trigger('modelPick')?.textContent}`)
+// A model change drops the explicit level: the new model's own default applies,
+// and a model without levels never opens an effort list at all.
 await click(trigger('modelPick'))
-const flashRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Flash'))
-await click(flashRow)
-expect(trigger('effortPick')?.textContent.includes('effortProviderDefault'), 'changing the model should reset the effort to 默认')
-expect(trigger('effortPick')?.disabled === true, 'a model without efforts must disable the effort picker')
-// Go back to Pro + High for the dispatch assertions below.
+await click([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Flash')))
+expect(!popup(), 'a model without levels should close the popup after the pick')
+expect(!trigger('modelPick')?.textContent.includes('High'), 'changing the model should drop the old level')
+expect(!trigger('modelPick')?.textContent.includes('·'), 'a model without levels shows no effort caption')
+// Picking the model already in effect decides nothing and keeps the level.
 await click(trigger('modelPick'))
-await click([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Pro')))
-await click(trigger('effortPick'))
-await click([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('High')))
+await click(proRow())
+await click(highRow())
+await click(trigger('modelPick'))
+const checkedRow = () => [...popup().querySelectorAll('[role="option"]')].find(row => row.getAttribute('aria-selected') === 'true')
+await click(checkedRow())
+expect(!popup(), 'picking the model already in effect should just close the popup')
+expect(trigger('modelPick')?.textContent.includes('High'),
+  `picking the same model must keep the level, saw ${trigger('modelPick')?.textContent}`)
 // The Agent mode picker lists healthy presets, and a model that cannot compose
 // is not offered; continuing a Session disables the choice.
 await click(trigger('agentPick'))
@@ -1698,24 +1721,31 @@ expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textCon
   'a broken preset must not be offered')
 expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent === 'agentDefault'),
   'the roster row that already is the default replaces the placeholder row')
+for (const name of ['PTC 程序化工具调用', '极简模式', '创造模式（Cordis）']) {
+  expect(popup().textContent.includes(name), `Agent picker should show ${name}`)
+}
 const standardRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('标准模式'))
 expect(standardRow?.getAttribute('aria-selected') === 'true', 'the default preset should read as the current choice')
-const creatorRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('创造模式'))
+const creatorRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('破甲模式'))
 expect(Boolean(creatorRow), 'the Agent picker should list the roster')
 await click(creatorRow)
-expect(trigger('agentPick')?.textContent.includes('创造模式'), 'the trigger should show the picked Agent mode')
+expect(trigger('agentPick')?.textContent.includes('破甲模式'), 'the trigger should show the picked Agent mode')
 await click(modeButton('续接'))
 expect(trigger('agentPick')?.disabled === true, 'continuing must disable the Agent mode picker')
-expect(trigger('agentPick')?.textContent.includes('创造模式'),
+expect(trigger('agentPick')?.textContent.includes('破甲模式'),
   `a continued Session should name the preset it recorded, saw ${trigger('agentPick')?.textContent}`)
 await click(modeButton('新开'))
 expect(trigger('agentPick')?.disabled === false, 'a new dispatch can choose the Agent mode again')
-expect(trigger('agentPick')?.textContent.includes('创造模式'), 'switching modes keeps the picked Agent mode')
+expect(trigger('agentPick')?.textContent.includes('破甲模式'), 'switching modes keeps the picked Agent mode')
 await click(trigger('permissionPick'))
 expect(Boolean(popup()), 'the permission picker should open its popup')
+expect(!popup().querySelector('.db-seg'), 'the permission pill needs no pane switch')
 expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent.includes('keepCurrent')),
   'the permission picker must not offer a keep-current row')
 const permissionRow = (name) => [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes(name))
+for (const name of ['仅可查看', '工作区内修改', '完全权限', '自动审查（无沙箱）']) {
+  expect(Boolean(permissionRow(name)), `permission picker should show ${name}`)
+}
 const defaultPermissionRow = permissionRow('默认预设')
 expect(defaultPermissionRow?.getAttribute('aria-selected') === 'true',
   'the preset new sessions start with should read as the current choice')
@@ -1762,32 +1792,21 @@ expect(filterTrigger.textContent.includes('已完成'), 'the filter trigger shou
 await click(filterTrigger)
 await click([...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('statusAll')))
 
-// 21. The same pickers inside a card's reply box keep their popup when the
-//     user switches from the model list to the permission list.
+// 21. The reply box carries only attach, send, and close: the Session's model
+//     and permission live on the card's pills, so the box does not repeat them.
 const replyCard = cards().find(card => card.textContent.includes('带上模型和权限'))
 const continueButton = [...replyCard.querySelectorAll('button')].find(node => node.textContent === '继续')
 expect(Boolean(continueButton), 'a finished card should offer 继续')
 await click(continueButton)
-const replyPickers = replyCard.querySelector('.db-reply .db-controls')
-expect(Boolean(replyPickers), 'the reply box should carry the pickers')
-expect(replyPickers.querySelectorAll('.db-control').length === 3, 'the reply box should offer model, effort, and permission')
-const replyTrigger = (label) => [...replyPickers.querySelectorAll('.db-control')]
-  .find(node => node.querySelector('.db-control-label')?.textContent === label)?.querySelector('.db-control-btn')
-await click(replyTrigger('modelPick'))
-expect(Boolean(document.querySelector('.db-popup')), 'the reply model picker should open')
-await click(replyTrigger('permissionPick'))
-expect(Boolean(document.querySelector('.db-popup')), 'switching to the permission picker must keep the popup open')
-expect(document.querySelector('.db-popup')?.getAttribute('aria-label') === 'permissionPick',
-  `the popup should be the permission list, saw ${document.querySelector('.db-popup')?.getAttribute('aria-label')}`)
-expect(Boolean(replyCard.querySelector('.db-reply')), 'the reply box must survive the switch')
-expect(document.querySelectorAll('.db-popup').length === 1, 'only one picker popup may be open')
-// Escape closes the popup and returns focus to its trigger.
-await act(async () => {
-  document.querySelector('.db-popup').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-})
-await flush()
-expect(!document.querySelector('.db-popup'), 'Escape should close the picker')
-expect(Boolean(replyCard.querySelector('.db-reply')), 'closing the picker must not close the reply box')
+const replyRow = replyCard.querySelector('.db-reply .db-actions')
+expect(Boolean(replyRow), 'the reply box should carry its own action row')
+expect(replyRow.querySelectorAll('.db-control').length === 0,
+  'the reply box must not repeat the Session pills')
+expect(Boolean(replyRow.querySelector('.db-add')), 'the reply box keeps its attach control')
+const replyButtons = [...replyRow.querySelectorAll('button')].map(node => node.textContent)
+expect(replyButtons.includes('发送'), `the reply box should offer 发送, saw ${JSON.stringify(replyButtons)}`)
+expect(replyButtons.includes('关闭'), `the reply box should offer 关闭, saw ${JSON.stringify(replyButtons)}`)
+expect(Boolean(replyCard.querySelector('.db-reply')), 'the reply box stays open')
 
 // 21a. A reply is a prompt, so its box answers `@` and `/` exactly like the
 //      composer: the menu opens above the box, and Enter takes the active row.
@@ -1808,6 +1827,70 @@ await flush()
 expect(replyBox().__boardInput.text().includes('dsh-code-review'),
   `Enter should take the reply skill row, saw ${JSON.stringify(replyBox().__boardInput.text())}`)
 await typeInto(replyBox(), '')
+
+// 21b. A card owns its Session's settings: its two pills write a pick straight
+//      to the Session, so a failed turn can change its model and be retried on it.
+const setupCard = cards().find(card => card.textContent.includes('支付重构'))
+expect(Boolean(setupCard), 'the seeded card should be on screen')
+const setupPills = () => [...setupCard.querySelectorAll('.db-actions .db-control')]
+const setupPill = (label) => setupPills()
+  .find(node => node.querySelector('.db-control-btn')?.getAttribute('aria-label') === label)
+const setupPillText = (label) => setupPill(label)?.querySelector('.db-control-btn')?.textContent ?? ''
+expect(setupPills().length === 2, `a card should carry two pills, saw ${setupPills().length}`)
+expect(!setupPill('modelPick')?.querySelector('.db-control-label'),
+  'a pill is icon + value, so it carries no leading label')
+expect(setupPillText('modelPick').includes('DeepSeek V4.1 Pro'),
+  `the model pill should name the Session's model, saw ${setupPillText('modelPick')}`)
+expect(setupPillText('modelPick').includes('High'),
+  `the model pill should name the Session's level, saw ${setupPillText('modelPick')}`)
+expect(setupPillText('permissionPick').includes('自动接受编辑'),
+  `the permission pill should name the Session's preset, saw ${setupPillText('permissionPick')}`)
+const setupTurnsBefore = setupCard.querySelectorAll('.db-turn').length
+const setupPromptsBefore = calls.filter(([name]) => name === 'prompt').length
+await click(setupPill('modelPick').querySelector('.db-control-btn'))
+expect(document.querySelectorAll('.db-popup').length === 1, 'the pill should open exactly one popup')
+expect(document.querySelector('.db-popup').getAttribute('aria-label') === 'modelPick',
+  `the popup should belong to the model pill, saw ${document.querySelector('.db-popup')?.getAttribute('aria-label')}`)
+const setupPane = (label) => [...document.querySelectorAll('.db-popup .db-seg button')].find(node => node.textContent === label)
+expect(document.querySelectorAll('.db-popup .db-seg button').length === 2,
+  'the model pill switches between the catalog and the level list')
+expect(Boolean(document.querySelector('.db-popup .db-popup-search input')),
+  'the pill should open on the searchable model list')
+const capsuleFlash = [...document.querySelectorAll('.db-popup [role="option"]')]
+  .find(row => row.textContent.includes('DeepSeek V4.1 Flash'))
+expect(Boolean(capsuleFlash), 'the pill model list should carry the catalog')
+await click(capsuleFlash)
+const setupWrite = calls.filter(([name]) => name === 'selectModel').at(-1)?.[1]
+expect(setupWrite?.sessionId === 's1' && setupWrite?.model === 'deepseek-v4.1-flash',
+  `the pill should write the pick to its own Session, saw ${JSON.stringify(setupWrite)}`)
+expect(!('reasoningEffort' in (setupWrite ?? {})), 'a model pick should leave the level to the new model')
+await flush()
+expect(setupCard.querySelectorAll('.db-turn').length === setupTurnsBefore, 'a settings write must not add a turn')
+expect(calls.filter(([name]) => name === 'prompt').length === setupPromptsBefore, 'a settings write must not send a prompt')
+expect(!document.querySelector('.db-popup'), 'a model without levels closes the popup after the pick')
+expect(setupPillText('modelPick').includes('DeepSeek V4.1 Flash'),
+  `the pill should name the picked model, saw ${setupPillText('modelPick')}`)
+expect(!setupPillText('modelPick').includes('High'), 'the old level must not survive the model change')
+// The permission pill writes through the product's only permission path, and
+// picking the preset the Session already runs writes nothing.
+await click(setupPill('permissionPick').querySelector('.db-control-btn'))
+expect(document.querySelector('.db-popup')?.getAttribute('aria-label') === 'permissionPick',
+  'the second pill opens the permission list')
+expect(!document.querySelector('.db-popup .db-seg'), 'the permission pill needs no pane switch')
+const executeBefore = calls.filter(([name]) => name === 'execute').length
+await click([...document.querySelectorAll('.db-popup [role="option"]')]
+  .find(row => row.textContent.includes('自动接受编辑')))
+await flush()
+expect(calls.filter(([name]) => name === 'execute').length === executeBefore,
+  'picking the preset the Session already runs must not write')
+expect(!document.querySelector('.db-popup'), 'the pick should close the popup')
+await click(setupPill('permissionPick').querySelector('.db-control-btn'))
+await click([...document.querySelectorAll('.db-popup [role="option"]')]
+  .find(row => row.textContent.includes('每次询问')))
+const setupPermission = calls.filter(([name]) => name === 'execute').at(-1)
+expect(setupPermission?.[1] === 's1' && setupPermission?.[2] === '/permission ask',
+  `the pill should switch the Session preset, saw ${JSON.stringify(setupPermission)}`)
+await flush()
 
 // 22. A settings write publishes a fresh snapshot: the segmented control shows
 //     the new value immediately instead of the one it had when the popover
@@ -1957,17 +2040,14 @@ expect(cards().length === cardsBeforeReuse, '据此新开 must not create a card
 expect(document.querySelector('.db-mode.is-active')?.textContent === '新开', '据此新开 should switch to a new session')
 expect(document.querySelector('.db-target')?.textContent.includes('前端骨架'), '据此新开 should load the card workspace')
 expect(document.activeElement === composerTextarea(), '据此新开 should focus the composer input')
-// Card reply boxes carry the same controls; read the composer's own row.
-const composerTrigger = (label) => [...document.querySelectorAll('.db-composer .db-control')]
-  .find(node => node.querySelector('.db-control-label')?.textContent === label)?.querySelector('.db-control-btn')
-expect(composerTrigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'),
-  `据此新开 should load the recorded model, saw ${composerTrigger('modelPick')?.textContent}`)
-expect(composerTrigger('effortPick')?.textContent.includes('High'),
-  `据此新开 should load the recorded effort, saw ${composerTrigger('effortPick')?.textContent}`)
-expect(composerTrigger('permissionPick')?.textContent.includes('自动接受编辑'),
-  `据此新开 should load the recorded permission, saw ${composerTrigger('permissionPick')?.textContent}`)
-expect(composerTrigger('agentPick')?.textContent.includes('创造模式'),
-  `据此新开 should load the recorded Agent mode, saw ${composerTrigger('agentPick')?.textContent}`)
+expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'),
+  `据此新开 should load the recorded model, saw ${trigger('modelPick')?.textContent}`)
+expect(trigger('modelPick')?.textContent.includes('High'),
+  `据此新开 should load the recorded effort, saw ${trigger('modelPick')?.textContent}`)
+expect(trigger('permissionPick')?.textContent.includes('自动接受编辑'),
+  `据此新开 should load the recorded permission, saw ${trigger('permissionPick')?.textContent}`)
+expect(trigger('agentPick')?.textContent.includes('破甲模式'),
+  `据此新开 should load the recorded Agent mode, saw ${trigger('agentPick')?.textContent}`)
 
 // 25. 分叉 asks first, with the plain confirm while the context is under the
 //     configured threshold: cancel and one confirm, nothing red.
@@ -2478,6 +2558,15 @@ expect(Boolean(restoredCard.querySelector('.db-reply')), 'the reply box should r
 expect(restoredCard.querySelector('.db-reply .db-input')?.textContent === '回复草稿', 'the reply text should come back')
 expect(restoredCard.querySelectorAll('.db-reply .db-attach').length === 1, 'the reply attachment should come back')
 
+// 6j-bis. The box seeds itself when it opens, not once per card: sending the
+// restored draft clears it, and reopening must not bring that text back.
+await click([...restoredCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+await waitFor(() => !restoredCard.querySelector('.db-reply'), 'the reply box to close after sending the restored draft')
+await click([...restoredCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+await flush()
+expect(restoredCard.querySelector('.db-reply .db-input')?.textContent === '',
+  'a restored draft that was sent must not come back when the box reopens')
+
 // 6l. A running turn's mid-step narration never stands in for its reply: a step
 //     that called a tool is not the answer, so the card shows its progress line
 //     alone until the turn's own answer lands.
@@ -2500,15 +2589,130 @@ pushEvent('s1', 'assistant/message', {
   },
 })
 await flush()
-expect(!narrationCard.textContent.includes('现在改卡头结构'),
+expect(!narrationCard.querySelector('.db-report')?.textContent.includes('现在改卡头结构'),
   `a mid-turn narration must not become the reply: ${narrationCard.textContent.slice(0, 160)}`)
+expect(narrationCard.querySelector('.db-live')?.textContent.includes('现在改卡头结构'),
+  'a running turn should show the narration in its live process feed')
 expect(narrationCard.textContent.includes('已派发，等待结果'), 'a running turn should keep its progress line')
 releaseOpenTurns()
 await waitFor(() => narrationCard.textContent.includes('本轮回声：旁白不该当回复'), 'the turn answer to land')
 expect(!narrationCard.textContent.includes('现在改卡头结构'), 'the narration must stay out of the reply once the turn ends')
 expect(!narrationCard.textContent.includes('已派发，等待结果'), 'a finished turn should drop its progress line')
 
-// 6m. A card reloaded mid-turn must not resurrect the narration an earlier build
+// 6l-bis. A reply that was already sent must not come back when the box reopens:
+//     the card outlives the box, so a seed captured once per card would restore
+//     the text that just travelled as the turn's prompt.
+if (!narrationCard.querySelector('.db-reply')) {
+  await click([...narrationCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+  await flush()
+}
+await typeIntoEditor(narrationCard.querySelector('.db-reply .db-input'), '已经发出去的回复')
+await click([...narrationCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+await waitFor(() => narrationCard.textContent.includes('本轮回声：已经发出去的回复'), 'the sent reply to land as its own turn')
+expect(!narrationCard.querySelector('.db-reply'), 'the reply box should close once the reply is sent')
+await click([...narrationCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+await flush()
+expect(narrationCard.querySelector('.db-reply .db-input')?.textContent === '',
+  'a sent reply must not come back when the box reopens')
+
+// 6m. The body of an answer can travel beside the last tool call. The loop then
+//     ends on a short closing sentence, and the card must keep both blocks:
+//     taking only the final message loses the document the turn delivered.
+waitScript.push('hold-turn')
+await dispatchInto('支付重构', '正文和收尾分开的一轮')
+await waitFor(() => cardFor('正文和收尾分开的一轮')?.getAttribute('data-status') === 'running',
+  'the split-answer turn to run')
+const splitCard = cardFor('正文和收尾分开的一轮')
+const splitTurn = openTurns.at(-1)?.turn
+expect(typeof splitTurn === 'number', 'the split-answer turn should be known to the fake Host')
+const splitBody = `## 结论\n\n${'正文很长。'.repeat(80)}`
+pushEvent('s1', 'assistant/message', {
+  turn: splitTurn,
+  step: 1,
+  message: {
+    role: 'assistant',
+    content: [
+      { type: 'text', text: splitBody },
+      { type: 'tool-call', id: 'c-split', name: 'present', arguments: JSON.stringify({ files: [{ path: '/repo/web-architecture-skeleton/docs/plan.md', description: '方案' }] }) },
+    ],
+  },
+})
+await flush()
+releaseOpenTurns()
+await waitFor(() => splitCard.querySelector('.db-report')?.textContent.includes('正文很长'),
+  'the answer body written beside the tool call should survive the closing sentence')
+expect(splitCard.querySelector('.db-report')?.textContent.includes('本轮回声：正文和收尾分开的一轮'),
+  'the closing sentence should stay too')
+
+// 6n. While a turn runs, its tool calls and prose scroll through the live feed:
+//     a call appears as it starts, settles when its result lands, a replayed
+//     event is not appended twice, and the feed is gone once the answer lands.
+waitScript.push('hold-turn')
+await dispatchInto('支付重构', '过程滚动的一轮')
+await waitFor(() => cardFor('过程滚动的一轮')?.getAttribute('data-status') === 'running',
+  'the live-feed turn to run')
+const tickerCard = cardFor('过程滚动的一轮')
+expect(Boolean(tickerCard.querySelector('.db-live-now')),
+  'the process block should exist from the first second of the turn, before any tool call')
+const tickerTurn = openTurns.at(-1)?.turn
+expect(typeof tickerTurn === 'number', 'the live-feed turn should be known to the fake Host')
+const tickerArgs = JSON.stringify({ command: 'pnpm run test', description: '跑单测' })
+pushEvent('s1', 'tool/call', { turn: tickerTurn, step: 1, callId: 'call-live-1', name: 'bash', arguments: tickerArgs })
+await flush()
+const tickerFeed = tickerCard.querySelector('.db-live')
+expect(tickerFeed !== null, 'a running turn with tool activity should show its process feed')
+expect(tickerFeed.querySelectorAll('.db-live-navbtn').length === 4,
+  'the process feed should offer top, page-up, page-down, and bottom controls')
+const resizeHandle = tickerCard.querySelector('.db-live-resize')
+expect(resizeHandle !== null, 'the process box should offer a bottom resize handle')
+const heightBeforeDrag = tickerCard.querySelector('.db-live-body')?.style.height
+await firePointer(resizeHandle, 'pointerdown', 200)
+await firePointer(resizeHandle, 'pointermove', 240)
+await firePointer(resizeHandle, 'pointerup', 240)
+const heightAfterDrag = tickerCard.querySelector('.db-live-body')?.style.height
+expect(heightAfterDrag === '124px',
+  `dragging the bottom edge 40px should grow the viewport, saw ${heightBeforeDrag} -> ${heightAfterDrag}`)
+await waitFor(
+  () => JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').ui?.liveHeight === 124,
+  'the dragged process height to persist',
+)
+expect(tickerFeed.textContent.includes('bash') && tickerFeed.textContent.includes('跑单测'),
+  `the feed should name the running call: ${tickerFeed.textContent}`)
+pushEvent('s1', 'tool/result', {
+  turn: tickerTurn,
+  step: 1,
+  message: { role: 'tool', isError: false, toolCallId: 'call-live-1', content: [] },
+})
+await flush()
+expect(tickerFeed.querySelectorAll('.db-live-row.is-ok').length === 1, 'a settled call should show as done')
+pushEvent('s1', 'tool/call', { turn: tickerTurn, step: 1, callId: 'call-live-1', name: 'bash', arguments: tickerArgs })
+await flush()
+expect(tickerFeed.querySelectorAll('.db-live-row').length === 1, 'a replayed call must not be appended twice')
+releaseOpenTurns()
+await waitFor(() => tickerCard.querySelector('.db-live') === null,
+  'the process feed should be gone once the answer lands')
+expect(!tickerCard.textContent.includes('跑单测'), 'the finished card should not keep the live feed')
+
+// A later process box opens at the height the user dragged, not the old default.
+waitScript.push('hold-turn')
+await dispatchInto('支付重构', '记住高度的下一轮')
+await waitFor(() => cardFor('记住高度的下一轮')?.getAttribute('data-status') === 'running',
+  'the next turn to run')
+const rememberedCard = cardFor('记住高度的下一轮')
+const rememberedTurn = openTurns.at(-1)?.turn
+pushEvent('s1', 'tool/call', {
+  turn: rememberedTurn,
+  step: 1,
+  callId: 'call-height-1',
+  name: 'read',
+  arguments: JSON.stringify({ path: '/repo/web-architecture-skeleton/src/pay/callback.ts' }),
+})
+await flush()
+expect(rememberedCard.querySelector('.db-live-body')?.style.height === '124px',
+  'a later process box should open at the height the user dragged')
+releaseOpenTurns()
+
+// 6o. A card reloaded mid-turn must not resurrect the narration an earlier build
 //     stored as its reply: a turn that has not answered carries no answer, and the
 //     stream that would refill one has nothing to replay here.
 const staleAt = Date.now() - 30_000
@@ -2870,6 +3074,61 @@ await waitFor(() => focusCard().querySelector('[data-db-queue]'), 'the queued re
 expect(lastScroll()?.hasAttribute('data-db-queue') === true,
   `a queued reply should scroll its queue strip into view, saw ${lastScroll()?.className}`)
 releaseHeld()
+
+// 6p. Leaving the board to read a Session unmounts the panel; coming back must
+//     not change which answers are open. The fold state lives on the board, not
+//     in the card's own mount, so both directions survive the round trip.
+const foldSeedAt = Date.now()
+const foldCase = await reseed({
+  v: 4,
+  threads: [
+    {
+      id: 'fold-a', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '折叠甲', mode: 'continue',
+      createdAt: foldSeedAt - 90_000, updatedAt: foldSeedAt - 60_000,
+      turns: [{
+        id: 'fold-a:1', task: '折叠甲', status: 'done', createdAt: foldSeedAt - 90_000,
+        startedAt: foldSeedAt - 90_000, endedAt: foldSeedAt - 60_000, report: '甲的回复',
+      }],
+    },
+    {
+      id: 'fold-b', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '折叠乙', mode: 'continue',
+      createdAt: foldSeedAt - 80_000, updatedAt: foldSeedAt - 50_000,
+      turns: [{
+        id: 'fold-b:1', task: '折叠乙', status: 'done', createdAt: foldSeedAt - 80_000,
+        startedAt: foldSeedAt - 80_000, endedAt: foldSeedAt - 50_000, report: '乙的回复',
+      }],
+    },
+  ],
+  ...LEDGER_SHELL,
+})
+const foldMain = registrations.get('main')
+const foldRemount = async () => {
+  await act(async () => { foldCase.root.render(null) })
+  await act(async () => {
+    foldCase.root.render(React.createElement(foldMain.component, {
+      t: (key, params) => interpolate(key, params),
+      runtime: foldCase.injected.runtime,
+      useWorkspaces,
+      useSessions,
+      useSessionStatus,
+    }))
+  })
+  await flush()
+}
+const foldCards = () => [...foldCase.host.querySelectorAll('.db-card')]
+const isFolded = card => card.querySelector('.db-report')?.classList.contains('is-collapsed') === true
+expect(foldCards().length === 2 && foldCards().every(card => !isFolded(card)),
+  'both finished answers should start open')
+await click(foldCase.host.querySelector('.db-fold-all'))
+expect(foldCards().every(card => isFolded(card)), 'collapse-all should fold both cards')
+await foldRemount()
+expect(foldCards().every(card => isFolded(card)),
+  'returning to the board must keep the answers the user folded')
+await click(foldCase.host.querySelector('.db-fold-all'))
+expect(foldCards().every(card => !isFolded(card)), 'expand-all should open both cards again')
+await foldRemount()
+expect(foldCards().every(card => !isFolded(card)),
+  'returning to the board must keep the answers the user opened')
 
 console.log(JSON.stringify({
   ok: true,
