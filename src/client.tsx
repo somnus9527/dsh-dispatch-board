@@ -12597,6 +12597,8 @@ function Panel(props: any) {
     after: boolean
     /** Viewport box of the target, or null before the first dragover. */
     box: { left: number; top: number, width: number; height: number } | null
+    /** Space between two items, so the line can sit in the middle of it. */
+    gap: number
   } | null>(null)
   const layout = ui.feedLayout
 
@@ -12637,6 +12639,22 @@ function Panel(props: any) {
   const boxOf = (element: Element): { left: number; top: number; width: number; height: number } => {
     const rect = element.getBoundingClientRect()
     return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+  }
+
+  /**
+   * Space the feed keeps between two items.
+   *
+   * The insertion line is drawn in the middle of that space, so the gap reads
+   * as one separator instead of a line hugging one card's border.
+   * @param element - a card or tile whose parent holds the layout.
+   * @returns the gap in pixels.
+   */
+  const gapOf = (element: Element | null | undefined): number => {
+    const parent = element?.parentElement
+    if (parent === null || parent === undefined) return 12
+    const style = window.getComputedStyle(parent)
+    const gap = Number.parseFloat(style.rowGap) || Number.parseFloat(style.columnGap) || 12
+    return Number.isFinite(gap) ? gap : 12
   }
 
   /** The feed's scroll container, and where the pointer is while a drag runs. */
@@ -12682,6 +12700,7 @@ function Panel(props: any) {
               overId: id,
               after: dropSideFrom(box, at.x, at.y, layout === 'grid', null),
               box,
+              gap: gapOf(under),
             })
           }
         }
@@ -12703,7 +12722,7 @@ function Panel(props: any) {
       const box = card.getBoundingClientRect()
       event.dataTransfer.setDragImage(card, Math.min(Math.max(8, event.clientX - box.left), box.width - 8), Math.min(28, box.height / 2))
     }
-    setDrag({ id, overId: null, after: false, box: null })
+    setDrag({ id, overId: null, after: false, box: null, gap: 12 })
   }
 
   const endDrag = (): void => {
@@ -12722,7 +12741,13 @@ function Panel(props: any) {
     const after = dropSideOf(event, grid, drag.overId === id ? drag.after : null)
     if (drag.overId === id && drag.after === after) return
     const rect = event.currentTarget.getBoundingClientRect()
-    setDrag({ ...drag, overId: id, after, box: { left: rect.left, top: rect.top, width: rect.width, height: rect.height } })
+    setDrag({
+      ...drag,
+      overId: id,
+      after,
+      box: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      gap: gapOf(event.currentTarget),
+    })
   }
 
   const dropOn = (event: React.DragEvent<HTMLElement>, id: string, grid: boolean): void => {
@@ -12740,15 +12765,25 @@ function Panel(props: any) {
   const dropIndicator = (() => {
     if (drag === null || drag.overId === null || drag.box === null) return null
     const box = drag.box
-    const offset = drag.after ? (layout === 'grid' ? box.width : box.height) : 0
+    // Half the gap, so "after this card" and "before the next one" land on the
+    // same line: one separator in the space between two cards, never a pair.
+    const offset = Math.round(drag.gap / 2)
     return layout === 'grid'
       ? {
         className: 'db-drop-indicator is-vertical',
-        style: { left: Math.round(box.left + offset) - 2, top: Math.round(box.top) - 2, height: Math.round(box.height) + 4 },
+        style: {
+          left: Math.round(drag.after ? box.left + box.width + offset : box.left - offset) - 1,
+          top: Math.round(box.top) - 2,
+          height: Math.round(box.height) + 4,
+        },
       }
       : {
         className: 'db-drop-indicator is-horizontal',
-        style: { left: Math.round(box.left) - 2, top: Math.round(box.top + offset) - 2, width: Math.round(box.width) + 4 },
+        style: {
+          left: Math.round(box.left) - 2,
+          top: Math.round(drag.after ? box.top + box.height + offset : box.top - offset) - 1,
+          width: Math.round(box.width) + 4,
+        },
       }
   })()
 
