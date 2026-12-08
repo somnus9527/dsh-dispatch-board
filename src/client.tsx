@@ -252,7 +252,12 @@ interface BoardUi {
   filedCollapsed: boolean
   /** Workspace the composer targets; chosen by a workspace card or `#`. */
   selectedWorkspaceId: string | null
+  /** Shape of the task feed: full cards, or a grid of small ones. */
+  feedLayout: FeedLayout
 }
+
+/** How the task feed lays its cards out. */
+type FeedLayout = 'list' | 'grid'
 
 /** Status buckets offered by the task filter. */
 type StatusFilter = 'all' | 'running' | 'needs-input' | 'done' | 'failed' | 'stopped'
@@ -345,6 +350,8 @@ interface Snapshot {
    * folds the answers again, so the control stays repeatable.
    */
   replyFold?: number
+  /** Whether the last zone-wide fold closed every reply body. */
+  repliesFolded?: boolean
 }
 
 /**
@@ -697,6 +704,12 @@ const ZH: Dict = {
   tasksZone: '任务',
   collapseAll: '收起全部',
   collapseAllHint: '收起所有任务卡的回复',
+  expandAll: '展开全部',
+  expandAllHint: '展开所有任务卡的回复',
+  layoutList: '卡片列表',
+  layoutGrid: '小卡片',
+  layoutToggleHint: '切换任务卡的布局',
+  feedOrderHint: '拖动手柄可以把卡片排到别的位置',
   handoffChip: '交接 ·「{title}」',
   handoffPick: '选择交接',
   handoffClear: '移除交接',
@@ -745,6 +758,7 @@ const ZH: Dict = {
   noTarget: '没有可续接的会话',
   attachAdd: '附加',
   attachRemove: '移除附件',
+  previewOpen: '全屏预览',
   attachHint: '可粘贴截图、拖入文件',
   attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}，请压缩后再试',
   attachFailed: '读取附件失败：{message}',
@@ -969,6 +983,12 @@ const EN: Dict = {
   tasksZone: 'Tasks',
   collapseAll: 'Collapse all',
   collapseAllHint: 'Fold every task card’s reply',
+  expandAll: 'Expand all',
+  expandAllHint: 'Unfold every task card’s reply',
+  layoutList: 'Card list',
+  layoutGrid: 'Small cards',
+  layoutToggleHint: 'Switch the task card layout',
+  feedOrderHint: 'Drag the handle to move a card',
   handoffChip: 'Handoff · "{title}"',
   handoffPick: 'Pick a handoff',
   handoffClear: 'Clear the handoff',
@@ -1017,6 +1037,7 @@ const EN: Dict = {
   noTarget: 'No session to continue',
   attachAdd: 'Attach',
   attachRemove: 'Remove attachment',
+  previewOpen: 'Open full screen',
   attachHint: 'Paste a screenshot or drop files',
   attachTooLarge: '"{name}" is {size}, over the {limit} per-image limit; compress it first',
   attachFailed: 'Could not read the attachment: {message}',
@@ -1979,7 +2000,7 @@ class Board {
   private snapshot: Snapshot = { threads: [], unread: 0, error: null, ready: false, toast: null }
   private threads: Thread[] = []
   private settings: Settings = { ...DEFAULT_SETTINGS }
-  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null }
+  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list' }
   /** Unsent input per composer; in-memory, so a panel switch keeps it. */
   private readonly drafts = new Map<string, DraftState>()
   private unread = 0
@@ -2013,6 +2034,9 @@ class Board {
   private focusNonce = 0
   /** Nonce the panel folds every card's reply on; see `collapseReplies`. */
   private replyFold = 0
+
+  /** What the last zone-wide fold asked for; the header's control mirrors it. */
+  private repliesFolded = false
   /** Blank Session per workspace used for candidate queries and then the dispatch. */
   private readonly draftSessions = new Map<string, string>()
   private readonly draftCreating = new Map<string, Promise<string | null>>()
@@ -2047,6 +2071,41 @@ class Board {
     this.save()
   }
 
+  /**
+   * Choose how the task feed lays its cards out; the choice survives a reload.
+   * @param layout - full cards in one column, or a grid of small ones.
+   */
+  setFeedLayout(layout: FeedLayout): void {
+    if (this.ui.feedLayout === layout) return
+    this.ui = { ...this.ui, feedLayout: layout }
+    this.emit()
+    this.save()
+  }
+
+  /**
+   * Move one card to a new slot in the feed.
+   *
+   * Dragging is a deliberate order the user keeps: only the moved card and the
+   * slot it lands in travel, every other card keeps its place. Filed cards keep
+   * their own order in the folder strip.
+   * @param dragId - card being moved.
+   * @param targetId - card it was dropped on.
+   * @param after - whether it landed below/right of the target instead of above/left.
+   */
+  reorderFeed(dragId: string, targetId: string, after: boolean): void {
+    if (dragId === targetId) return
+    const moving = this.threads.find(thread => thread.id === dragId)
+    if (moving === undefined) return
+    if (!this.threads.some(thread => thread.id === targetId)) return
+    const rest = this.threads.filter(thread => thread.id !== dragId)
+    const index = rest.findIndex(thread => thread.id === targetId)
+    if (index < 0) return
+    rest.splice(after ? index + 1 : index, 0, moving)
+    this.threads = rest
+    this.emit()
+    this.save()
+  }
+
   /** Collapse or expand the filed folder strip; the choice survives a reload. */
   setFiledCollapsed(collapsed: boolean): void {
     if (this.ui.filedCollapsed === collapsed) return
@@ -2056,13 +2115,17 @@ class Board {
   }
 
   /**
-   * Fold the reply body of every card at once.
+   * Fold or unfold the reply body of every card at once.
    *
    * Each card owns whether its answers are open, so the request travels as a
-   * nonce: every card folds on a value it has not seen, and a later dispatch
-   * still folds only the cards around the one the user just acted on.
+   * nonce: every card applies a state it has not seen, and a later dispatch
+   * still folds only the cards around the one the user just acted on. The
+   * requested state is kept so the header's single control can offer the
+   * opposite action next.
+   * @param folded - whether every reply body should close.
    */
-  collapseReplies(): void {
+  foldReplies(folded: boolean): void {
+    this.repliesFolded = folded
     this.replyFold += 1
     this.emit()
   }
@@ -2116,7 +2179,7 @@ class Board {
     } catch {
       this.threads = []
       this.settings = { ...DEFAULT_SETTINGS }
-      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null }
+      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list' }
     }
     this.snapshot = { threads: this.threads.slice(), unread: 0, error: null, ready: true, toast: null }
   }
@@ -2136,6 +2199,7 @@ class Board {
       selectedWorkspaceId: typeof patch?.selectedWorkspaceId === 'string' && patch.selectedWorkspaceId.length > 0
         ? patch.selectedWorkspaceId
         : null,
+      feedLayout: patch?.feedLayout === 'grid' ? 'grid' : 'list',
     }
   }
 
@@ -2191,7 +2255,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+    const signature = `${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}`
     }).join(';')}`
@@ -2211,6 +2275,7 @@ class Board {
       ...(this.permissionDefault.length === 0 ? {} : { permissionDefault: this.permissionDefault }),
       ...(this.focus === null ? {} : { focus: this.focus }),
       ...(this.replyFold === 0 ? {} : { replyFold: this.replyFold }),
+      ...(this.repliesFolded ? { repliesFolded: true } : {}),
     }
     for (const listener of this.listeners) {
       try {
@@ -4543,6 +4608,64 @@ const CSS = `
 .db-fold-all:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .db-fold-all:disabled { opacity: .5; cursor: default; }
 .db-fold-all svg { flex: none; opacity: .85; }
+/* Two layouts, one segmented control beside the fold action. */
+.db-layout-tabs {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.db-layout-tab {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  transition: background .16s ease, color .16s ease;
+}
+.db-layout-tab:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.db-layout-tab.is-active {
+  background: var(--dsw-alias-state-business-tertiary, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-state-business-primary);
+}
+.db-layout-tab:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+/* Drag ordering: the grip is the only thing that starts a drag, so selecting
+   text inside a card still works. */
+.db-drag-handle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 18px;
+  margin: -1px 0 -1px -6px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary));
+  cursor: grab;
+  opacity: .45;
+  transition: opacity .14s ease, background .14s ease;
+}
+.db-card:hover .db-drag-handle { opacity: .9; }
+.db-drag-handle:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-drag-handle:active { cursor: grabbing; }
+.db-card.is-dragging, .db-tile.is-dragging { opacity: .45; }
+/* The slot a dragged card would land in: a line for the list, a ring for the
+   grid, both painted on the neighbour instead of a placeholder that shifts the
+   page while the pointer moves. */
+.db-card.is-drop-before { box-shadow: 0 -2px 0 0 var(--dsw-alias-state-business-primary); }
+.db-card.is-drop-after { box-shadow: 0 2px 0 0 var(--dsw-alias-state-business-primary); }
+.db-tile.is-drop-before { box-shadow: inset 2px 0 0 0 var(--dsw-alias-state-business-primary); }
+.db-tile.is-drop-after { box-shadow: inset -2px 0 0 0 var(--dsw-alias-state-business-primary); }
 /* Search and filter controls sit at the right edge of every zone header, so
    the three sections read as one column of the same header. */
 .db-search {
@@ -4725,6 +4848,53 @@ const CSS = `
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+/* The small-card layout: four to a row, and as many rows as the feed holds. */
+.db-feed-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  align-content: start;
+}
+@media (max-width: 1500px) { .db-feed-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1120px) { .db-feed-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .db-feed-grid { grid-template-columns: minmax(0, 1fr); } }
+.db-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 11px 13px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .16s ease, transform .16s ease, box-shadow .16s ease;
+}
+.db-tile:hover {
+  border-color: var(--dsw-alias-state-business-primary);
+  transform: translateY(-1px);
+  box-shadow: var(--dsw-elevation-soft);
+}
+.db-tile:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.db-tile[data-status='running'] { border-color: var(--dsw-alias-state-business-secondary, var(--dsw-alias-border-l2)); }
+.db-tile[data-status='needs-input'] { border-color: var(--dsw-alias-state-warn-secondary, var(--dsw-alias-border-l2)); }
+.db-tile-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.db-tile-head .db-badge { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-tile-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  min-height: 2.9em;
 }
 .db-error {
   margin-bottom: 4px;
@@ -6121,6 +6291,78 @@ const CSS = `
   font-size: 11.5px;
 }
 .db-attach-thumb { width: 24px; height: 24px; object-fit: cover; border-radius: var(--dsw-radius-xs, 3px); flex: none; }
+/* The thumbnail is the button that opens the full-screen viewer. */
+.db-attach-open {
+  display: grid;
+  place-items: center;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-xs, 3px);
+  background: none;
+  cursor: zoom-in;
+}
+.db-attach-open:hover .db-attach-thumb { outline: 1px solid var(--dsw-alias-state-business-primary); }
+.db-attach-open:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+/* Full-screen image viewer for a draft's screenshot. */
+.db-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 40px;
+  background: rgba(0, 0, 0, .78);
+  backdrop-filter: blur(2px);
+  animation: db-mask-in .16s ease both;
+  cursor: zoom-out;
+}
+.db-lightbox-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  max-height: 100%;
+  margin: 0;
+  cursor: default;
+}
+.db-lightbox img {
+  display: block;
+  max-width: min(96vw, 1600px);
+  max-height: calc(100vh - 130px);
+  border-radius: var(--dsw-radius-md);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .45);
+  background: var(--dsw-alias-bg-base);
+  object-fit: contain;
+}
+.db-lightbox-caption {
+  max-width: min(96vw, 900px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgba(255, 255, 255, .82);
+  font-size: 12px;
+}
+.db-lightbox-close {
+  position: absolute;
+  top: 18px;
+  right: 20px;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, .28);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .35);
+  color: #fff;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-lightbox-close:hover { background: rgba(0, 0, 0, .6); }
+.db-lightbox-close:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .db-attach-glyph { flex: none; opacity: .7; margin: 0 2px; }
 .db-attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-attach-size { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; flex: none; }
@@ -7836,26 +8078,128 @@ function useAttachmentDraft(board: Board, t: Locale, initial: readonly OutgoingA
 }
 
 /** Staged attachments of one composer, above its text field. */
+/**
+ * Place a hover preview beside the element it describes.
+ *
+ * The preview is fixed-positioned, so it is measured against the viewport and
+ * flipped above the element when there is room there instead of below it.
+ * @param element - the element being hovered.
+ * @param width - the preview's own width, used to keep it on screen.
+ * @returns viewport coordinates, or null when there is no element.
+ */
+function placePreview(element: HTMLElement | null, width = 340): { left: number; top: number; above: boolean } | null {
+  if (element === null) return null
+  const rect = element.getBoundingClientRect()
+  const left = Math.min(Math.max(12, rect.left - 12), Math.max(12, window.innerWidth - width - 12))
+  const above = rect.top > 250
+  return { left, top: above ? rect.top - 8 : rect.bottom + 8, above }
+}
+
+/** Data URL of one image attachment, or null when it has no bytes to show. */
+function imageSrcOf(attachment: OutgoingAttachment): string | null {
+  if (attachment.kind !== 'image' || attachment.data === undefined) return null
+  return `data:${attachment.mediaType ?? 'image/png'};base64,${attachment.data}`
+}
+
+/**
+ * Full-screen viewer for one image a draft carries.
+ *
+ * A pasted screenshot is often the whole point of the dispatch, so it opens at
+ * the size of the screen instead of a 24px thumbnail. Clicking the backdrop or
+ * the close control, or pressing Escape, closes it.
+ */
+function ImageLightbox(props: { src: string; name: string; t: Locale; onClose: () => void }) {
+  const { src, name, t, onClose } = props
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') onClose() }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose])
+  if (runtimeCreatePortal === null) return null
+  return runtimeCreatePortal(
+    <div className="db-lightbox" role="dialog" aria-modal="true" aria-label={name} onClick={onClose}>
+      <button type="button" className="db-lightbox-close" aria-label={t('filePreviewClose')} title={t('filePreviewClose')} onClick={onClose}>×</button>
+      <figure className="db-lightbox-body" onClick={event => event.stopPropagation()}>
+        <img src={src} alt={name} />
+        <figcaption className="db-lightbox-caption">{name}</figcaption>
+      </figure>
+    </div>,
+    document.body,
+  )
+}
+
+/**
+ * The attachments one draft carries, each with what an image needs: a hover
+ * preview of what will be sent, and a click that opens it full screen.
+ */
 function AttachmentTray(props: { items: readonly OutgoingAttachment[]; t: Locale; onRemove: (id: string) => void }) {
   const { items, t, onRemove } = props
+  const [preview, setPreview] = useState<{ id: string; left: number; top: number; above: boolean } | null>(null)
+  const [viewing, setViewing] = useState<{ src: string; name: string } | null>(null)
   if (items.length === 0) return null
+  const hovered = preview === null ? undefined : items.find(item => item.id === preview.id)
   return (
     <div className="db-attach-rail">
-      {items.map(attachment => (
-        <span className={`db-attach${attachment.kind === 'image' ? ' is-image' : ''}`} key={attachment.id} title={`${attachment.name} · ${bytesText(attachment.bytes)}`}>
-          {attachment.kind === 'image' && attachment.data
-            ? <img className="db-attach-thumb" src={`data:${attachment.mediaType ?? 'image/png'};base64,${attachment.data}`} alt="" />
-            : (
-              <svg className="db-attach-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
-                <path d="M14 3v5h5" />
-              </svg>
-            )}
-          <span className="db-attach-name">{attachment.name}</span>
-          <span className="db-attach-size">{bytesText(attachment.bytes)}</span>
-          <button className="db-attach-remove" aria-label={t('attachRemove')} onClick={() => onRemove(attachment.id)}>×</button>
+      {items.map(attachment => {
+        const src = imageSrcOf(attachment)
+        return (
+          <span
+            className={`db-attach${attachment.kind === 'image' ? ' is-image' : ''}${src === null ? '' : ' is-openable'}`}
+            key={attachment.id}
+            title={`${attachment.name} · ${bytesText(attachment.bytes)}`}
+            onMouseEnter={(event) => {
+              if (src === null) return
+              const placed = placePreview(event.currentTarget)
+              if (placed !== null) setPreview({ id: attachment.id, ...placed })
+            }}
+            onMouseLeave={() => setPreview(value => value?.id === attachment.id ? null : value)}
+          >
+            {src === null
+              ? (
+                <svg className="db-attach-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+                  <path d="M14 3v5h5" />
+                </svg>
+              )
+              : (
+                <button
+                  type="button"
+                  className="db-attach-open"
+                  aria-label={`${attachment.name} · ${t('previewOpen')}`}
+                  title={t('previewOpen')}
+                  onClick={() => { setViewing({ src, name: attachment.name }) }}
+                >
+                  <img className="db-attach-thumb" src={src} alt="" />
+                </button>
+              )}
+            <span className="db-attach-name">{attachment.name}</span>
+            <span className="db-attach-size">{bytesText(attachment.bytes)}</span>
+            <button
+              className="db-attach-remove"
+              aria-label={t('attachRemove')}
+              onClick={(event) => { event.stopPropagation(); onRemove(attachment.id) }}
+            >
+              ×
+            </button>
+          </span>
+        )
+      })}
+      {preview === null || hovered === undefined || imageSrcOf(hovered) === null ? null : (
+        <span
+          className={`db-preview${preview.above ? ' is-above' : ''}`}
+          style={{ left: preview.left, top: preview.top }}
+          role="tooltip"
+        >
+          <img src={imageSrcOf(hovered) ?? ''} alt={hovered.name} />
+          <span className="db-preview-meta">
+            <span className="db-preview-name">{hovered.name}</span>
+            <span>{bytesText(hovered.bytes)}</span>
+          </span>
         </span>
-      ))}
+      )}
+      {viewing === null ? null : (
+        <ImageLightbox src={viewing.src} name={viewing.name} t={t} onClose={() => setViewing(null)} />
+      )}
     </div>
   )
 }
@@ -9355,6 +9699,28 @@ function flashFocus(node: HTMLElement): () => void {
   }
 }
 
+/**
+ * What the feed lends a card so the user can drag it into a new slot.
+ *
+ * The grip arms the card: a card that is always draggable would fight text
+ * selection inside its answer, and dragging the whole card instead of the head
+ * is a gesture users make by accident when they try to select a sentence.
+ */
+interface CardDrag {
+  /** Whether the card may start a drag right now (its grip is held). */
+  draggable: boolean
+  /** Whether this card is the one in flight. */
+  dragging: boolean
+  /** Side of this card the dragged card would land on. */
+  dropSide: 'before' | 'after' | null
+  /** Arm the card, called from the grip's mousedown. */
+  onArm: () => void
+  onDragStart: (event: React.DragEvent<HTMLElement>) => void
+  onDragEnd: () => void
+  onDragOver: (event: React.DragEvent<HTMLElement>) => void
+  onDrop: (event: React.DragEvent<HTMLElement>) => void
+}
+
 function ThreadCard(props: {
   thread: Thread
   sessions: SessionList
@@ -9366,10 +9732,14 @@ function ThreadCard(props: {
   permissionDefault: string
   /** Context percentage above which the fork bubble recommends a handoff instead. */
   suggestNewAbove: number
+  /** Drag wiring when the feed lets the user reorder cards. */
+  drag?: CardDrag
   /** Card the user just acted on; only that one scrolls and keeps its answers open. */
   focus: FocusTarget | null
   /** Zone-wide fold signal; a value this card has not seen folds its answers. */
   replyFold: number
+  /** Whether the zone-wide control last asked every reply to close. */
+  repliesFolded: boolean
   /** Open one file the card's answer names, in the panel's own viewer. */
   onPreviewFile: (thread: Thread, turn: Turn, path: string, line?: number) => void
   onSelectWorkspace: (workspaceId: string) => void
@@ -9378,7 +9748,7 @@ function ThreadCard(props: {
   /** Send one quoted excerpt to the panel composer, when this card's box is closed. */
   onQuote: (text: string) => void
 }) {
-  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, replyFold, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props
+  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, replyFold, repliesFolded, drag, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props
   const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined
   const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault)
   const replyPermissionCurrent = permissionOf(sessions, thread.sessionId)
@@ -9433,9 +9803,12 @@ function ThreadCard(props: {
     return flashFocus(node)
   }, [focused, focus])
   // Every other card folds its answers: the new dispatch is what the panel is
-  // about now, and a page of open replies buries it. The zone-wide control
-  // raises `replyFold`, which folds this card too.
-  const foldAnswers = Math.max(focus === null || focused ? 0 : focus.nonce, replyFold)
+  // about now, and a page of open replies buries it. The zone-wide control has
+  // its own signal, newer than a dispatch once the user presses it.
+  const focusFold = focus === null || focused ? 0 : focus.nonce
+  const foldAnswers = Math.max(focusFold, replyFold)
+  /** What the newest of those two signals asked for. */
+  const foldOpen = focusFold < replyFold && repliesFolded === false
   useEffect(() => {
     if (replyText.trim().length === 0 && draft.attachments.length === 0 && !replying) {
       board.clearDraft(replyDraftKey)
@@ -9608,9 +9981,34 @@ function ThreadCard(props: {
   }
 
   return (
-    <article className={`db-card${filing ? ' is-filing' : ''}`} data-status={status} ref={cardRef}>
+    <article
+      className={`db-card${filing ? ' is-filing' : ''}${drag?.dragging === true ? ' is-dragging' : ''}${drag?.dropSide === undefined || drag?.dropSide === null ? '' : ` is-drop-${drag.dropSide}`}`}
+      data-status={status}
+      data-thread-id={thread.id}
+      ref={cardRef}
+      draggable={drag?.draggable === true}
+      onDragStart={drag?.onDragStart}
+      onDragEnd={drag?.onDragEnd}
+      onDragOver={drag?.onDragOver}
+      onDrop={drag?.onDrop}
+    >
       <QuoteSelection rootRef={cardRef} t={t} onQuote={quoteFromCard} />
       <div className="db-card-head">
+        {drag === undefined ? null : (
+          <button
+            type="button"
+            className="db-drag-handle"
+            title={t('feedOrderHint')}
+            aria-label={t('feedOrderHint')}
+            onMouseDown={(event) => { event.preventDefault(); drag.onArm() }}
+          >
+            <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden>
+              <circle cx="2.5" cy="2.5" r="1.3" /><circle cx="7.5" cy="2.5" r="1.3" />
+              <circle cx="2.5" cy="7" r="1.3" /><circle cx="7.5" cy="7" r="1.3" />
+              <circle cx="2.5" cy="11.5" r="1.3" /><circle cx="7.5" cy="11.5" r="1.3" />
+            </svg>
+          </button>
+        )}
         <button className="db-badge is-workspace" title={thread.workspaceTitle} onClick={() => onSelectWorkspace(thread.workspaceId)}>
           {thread.workspaceTitle}
         </button>
@@ -9668,6 +10066,7 @@ function ThreadCard(props: {
             board={board}
             t={t}
             fold={foldAnswers}
+            foldOpen={foldOpen}
             onPreviewFile={path => onPreviewFile(thread, candidate, path)}
             quoteSink={answerQuote}
           />
@@ -9845,6 +10244,72 @@ function ThreadCard(props: {
 }
 
 /**
+ * One task in the feed's small-card layout.
+ *
+ * The grid is for scanning, not for reading: it shows which workspace the task
+ * belongs to, what it is about, and where it stands, and clicking it opens the
+ * Session the way the card's title does. Everything else lives in the full card.
+ */
+function TaskTile(props: {
+  thread: Thread
+  t: Locale
+  board: Board
+  /** Whether this tile is the one being dragged. */
+  dragging: boolean
+  /** Which edge of this tile the dragged card would land on. */
+  dropSide: 'before' | 'after' | null
+  /** Point the card's own controls at this thread's workspace. */
+  onSelectWorkspace: (workspaceId: string) => void
+  onDragStart: (event: React.DragEvent<HTMLElement>) => void
+  onDragEnd: () => void
+  onDragOver: (event: React.DragEvent<HTMLElement>) => void
+  onDrop: (event: React.DragEvent<HTMLElement>) => void
+}) {
+  const { thread, t, board, dragging, dropSide, onSelectWorkspace, onDragStart, onDragEnd, onDragOver, onDrop } = props
+  const status = threadStatus(thread)
+  const title = thread.sessionTitle ?? thread.title
+  const open = (): void => {
+    if (thread.sessionId === undefined) return
+    board.openSessionFromBoard(thread.sessionId)
+  }
+  return (
+    <article
+      className={`db-tile${dragging ? ' is-dragging' : ''}${dropSide === null ? '' : ` is-drop-${dropSide}`}`}
+      data-status={status}
+      data-thread-id={thread.id}
+      draggable
+      role="button"
+      tabIndex={0}
+      title={`${title}\n${t('openSession')}`}
+      onDragStart={onDragStart}
+      onDragEnd={onDragEnd}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+      onClick={() => open()}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        open()
+      }}
+    >
+      <span className="db-tile-head">
+        <button
+          type="button"
+          className="db-badge is-workspace"
+          title={thread.workspaceTitle}
+          onClick={(event) => { event.stopPropagation(); onSelectWorkspace(thread.workspaceId) }}
+        >
+          {thread.workspaceTitle}
+        </button>
+        <span className="db-spacer" />
+        <span className="db-status"><span className={`db-dot ${statusClass(status)}`} />{statusLabel(status, t)}</span>
+      </span>
+      <span className="db-tile-title">{title}</span>
+    </article>
+  )
+}
+
+/**
  * Re-render the calling component once per whole second while `active`.
  *
  * The timer is aligned to the wall clock's second boundary, so a clock reading
@@ -9901,14 +10366,16 @@ function TurnBlock(props: {
   elsewhereOwner: Thread | undefined
   board: Board
   t: Locale
-  /** Non-zero when another card was just dispatched into; folds this answer. */
+  /** Drag wiring when the feed lets the user reorder cards. */
   fold: number
+  /** Whether the fold signal that raised {@link fold} opens the answer. */
+  foldOpen: boolean
   /** Open one file this turn's answer names. */
   onPreviewFile: (path: string, line?: number) => void
   /** Card-level quote handoff for the pending question box. */
   quoteSink: React.MutableRefObject<((text: string) => boolean) | null>
 }) {
-  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, onPreviewFile, quoteSink } = props
+  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, onPreviewFile, quoteSink } = props
   const [open, setOpen] = useState(false)
   // Older turns open with their answer folded: the card stays scannable while
   // the whole history is in reach.
@@ -9921,8 +10388,8 @@ function TurnBlock(props: {
   useEffect(() => {
     if (fold === seenFold.current) return
     seenFold.current = fold
-    setReportOpen(false)
-  }, [fold])
+    setReportOpen(foldOpen)
+  }, [fold, foldOpen])
   // The queue row and the running line are one state apart: a prompt the Host
   // starts next is presented as running even before its own event lands.
   const shown = turnShown(thread, turn)
@@ -11958,8 +12425,9 @@ function Panel(props: any) {
   // The card the user just dispatched into, or restored: it is scrolled into
   // view and every other card folds its answers.
   const focus = snapshot.focus ?? null
-  /** Zone-wide fold signal behind the header's 收起全部 control. */
+  /** Zone-wide fold signal behind the header's 收起全部 / 展开全部 control. */
   const replyFold = snapshot.replyFold ?? 0
+  const repliesFolded = snapshot.repliesFolded === true
   const workspaces: WorkspaceRow[] = workspacesSnapshot?.items ?? []
   const threads = snapshot.threads
   // Filing moves a card out of the feed; the folder strip above keeps it.
@@ -12079,6 +12547,119 @@ function Panel(props: any) {
     if (left === 0) closeFolder()
   }
 
+  // --- Feed order -------------------------------------------------------------
+  // One drag serves both layouts: the card being moved, the card under the
+  // pointer, and which of its two edges the drop lands on.
+  const [drag, setDrag] = useState<{ id: string; overId: string | null; after: boolean } | null>(null)
+  /** Card whose grip is held; only then does its element start a drag. */
+  const [armed, setArmed] = useState<string | null>(null)
+  const layout = ui.feedLayout
+
+  /**
+   * Which of the target's two edges the pointer is past.
+   * @param event - the dragover event on the target.
+   * @param grid - whether the feed flows in rows (right half counts as after).
+   * @returns whether the drop lands after the target.
+   */
+  const dropSideOf = (event: React.DragEvent<HTMLElement>, grid: boolean): boolean => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    const x = (event.clientX - rect.left) / Math.max(1, rect.width)
+    const y = (event.clientY - rect.top) / Math.max(1, rect.height)
+    return grid ? x > 0.5 || y > 0.75 : y > 0.5
+  }
+
+  const beginDrag = (event: React.DragEvent<HTMLElement>, id: string): void => {
+    // The payload is what makes a browser start a drag at all; the ids travel
+    // in state because a drop target has to know which card is above it.
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', id)
+    setDrag({ id, overId: null, after: false })
+  }
+
+  const endDrag = (): void => {
+    setDrag(null)
+    setArmed(null)
+  }
+
+  const overCard = (event: React.DragEvent<HTMLElement>, id: string, grid: boolean): void => {
+    if (drag === null || drag.id === id) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    const after = dropSideOf(event, grid)
+    if (drag.overId === id && drag.after === after) return
+    setDrag({ ...drag, overId: id, after })
+  }
+
+  const dropOn = (event: React.DragEvent<HTMLElement>, id: string, grid: boolean): void => {
+    if (drag === null || drag.id === id) return
+    event.preventDefault()
+    board.reorderFeed(drag.id, id, drag.overId === id ? drag.after : dropSideOf(event, grid))
+    endDrag()
+  }
+
+  /** Drop class for the card or tile under the pointer. */
+  const dropSideFor = (id: string): 'before' | 'after' | null => (
+    drag === null || drag.id === id || drag.overId !== id ? null : drag.after ? 'after' : 'before'
+  )
+
+  /** One feed item in either layout. */
+  const feedItem = (thread: Thread): React.ReactNode => (layout === 'grid'
+    ? (
+      <TaskTile
+        key={thread.id}
+        thread={thread}
+        t={t}
+        board={board}
+        dragging={drag?.id === thread.id}
+        dropSide={dropSideFor(thread.id)}
+        onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
+        onDragStart={event => beginDrag(event, thread.id)}
+        onDragEnd={endDrag}
+        onDragOver={event => overCard(event, thread.id, true)}
+        onDrop={event => dropOn(event, thread.id, true)}
+      />
+    )
+    : (
+      <ThreadCard
+        key={thread.id}
+        thread={thread}
+        sessions={sessions}
+        board={board}
+        t={t}
+        models={snapshot.models ?? null}
+        modelDefault={snapshot.modelDefault ?? null}
+        permissions={snapshot.permissions ?? null}
+        permissionDefault={snapshot.permissionDefault ?? ''}
+        suggestNewAbove={settings.suggestNewAbove}
+        focus={focus}
+        replyFold={replyFold}
+        repliesFolded={repliesFolded}
+        drag={{
+          draggable: armed === thread.id,
+          dragging: drag?.id === thread.id,
+          dropSide: dropSideFor(thread.id),
+          onArm: () => setArmed(thread.id),
+          onDragStart: event => beginDrag(event, thread.id),
+          onDragEnd: endDrag,
+          onDragOver: event => overCard(event, thread.id, false),
+          onDrop: event => dropOn(event, thread.id, false),
+        }}
+        onPreviewFile={(card, turn, path, line) => {
+          if (!card.sessionId) return
+          setPreview({
+            sessionId: card.sessionId,
+            path,
+            ...(line === undefined ? {} : { line }),
+            ...(turn.agentTurn === undefined ? {} : { agentTurn: turn.agentTurn }),
+            ...(turn.promptSeq === undefined ? {} : { promptSeq: turn.promptSeq }),
+          })
+        }}
+        onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
+        onReuse={reuseSetup}
+        onQuote={text => setComposerQuote({ text, nonce: quoteNonce.current += 1 })}
+      />
+    ))
+
   return (
     <div className="db-root">
       <header className="db-head">
@@ -12130,20 +12711,55 @@ function Panel(props: any) {
           count={visibleThreads.length}
           glyph={<TasksGlyph />}
           lead={(
-            <button
-              type="button"
-              className="db-fold-all"
-              title={t('collapseAllHint')}
-              aria-label={t('collapseAll')}
-              disabled={visibleThreads.length === 0}
-              onClick={() => board.collapseReplies()}
-            >
-              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="m7 15 5-5 5 5" />
-                <path d="m7 10 5-5 5 5" />
-              </svg>
-              <span className="db-fold-all-label">{t('collapseAll')}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="db-fold-all"
+                title={repliesFolded ? t('expandAllHint') : t('collapseAllHint')}
+                aria-label={repliesFolded ? t('expandAll') : t('collapseAll')}
+                disabled={visibleThreads.length === 0}
+                onClick={() => board.foldReplies(!repliesFolded)}
+              >
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  {repliesFolded
+                    ? <path d="m7 9 5 5 5-5 M 7 4 l 5 5 5-5" />
+                    : <path d="m7 15 5-5 5 5 M 7 20 l 5-5 5 5" />}
+                </svg>
+                <span className="db-fold-all-label">{repliesFolded ? t('expandAll') : t('collapseAll')}</span>
+              </button>
+              <div className="db-layout-tabs" role="tablist" aria-label={t('layoutToggleHint')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={layout === 'list'}
+                  className={`db-layout-tab${layout === 'list' ? ' is-active' : ''}`}
+                  title={t('layoutList')}
+                  aria-label={t('layoutList')}
+                  onClick={() => board.setFeedLayout('list')}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    <rect x="3" y="4" width="18" height="5" rx="1.5" />
+                    <rect x="3" y="15" width="18" height="5" rx="1.5" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={layout === 'grid'}
+                  className={`db-layout-tab${layout === 'grid' ? ' is-active' : ''}`}
+                  title={t('layoutGrid')}
+                  aria-label={t('layoutGrid')}
+                  onClick={() => board.setFeedLayout('grid')}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    <rect x="3" y="4" width="8" height="7" rx="1.5" />
+                    <rect x="13" y="4" width="8" height="7" rx="1.5" />
+                    <rect x="3" y="13" width="8" height="7" rx="1.5" />
+                    <rect x="13" y="13" width="8" height="7" rx="1.5" />
+                  </svg>
+                </button>
+              </div>
+            </>
           )}
         >
           <StatusTally t={t} running={tally.running} waiting={tally.waiting} done={tally.done} failed={tally.failed} stopped={tally.stopped} />
@@ -12164,35 +12780,11 @@ function Panel(props: any) {
               <strong>{t('searchEmptyTasks')}</strong>
               <span>{`「${taskQuery.trim()}」`}</span>
             </div>
-          ) : visibleThreads.map(thread => (
-            <ThreadCard
-              key={thread.id}
-              thread={thread}
-              sessions={sessions}
-              board={board}
-              t={t}
-              models={snapshot.models ?? null}
-              modelDefault={snapshot.modelDefault ?? null}
-              permissions={snapshot.permissions ?? null}
-              permissionDefault={snapshot.permissionDefault ?? ''}
-              suggestNewAbove={settings.suggestNewAbove}
-              focus={focus}
-              replyFold={replyFold}
-              onPreviewFile={(card, turn, path, line) => {
-                if (!card.sessionId) return
-                setPreview({
-                  sessionId: card.sessionId,
-                  path,
-                  ...(line === undefined ? {} : { line }),
-                  ...(turn.agentTurn === undefined ? {} : { agentTurn: turn.agentTurn }),
-                  ...(turn.promptSeq === undefined ? {} : { promptSeq: turn.promptSeq }),
-                })
-              }}
-              onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
-              onReuse={reuseSetup}
-              onQuote={text => setComposerQuote({ text, nonce: quoteNonce.current += 1 })}
-            />
-          ))}
+          ) : layout === 'grid' ? (
+            <div className="db-feed-grid">{visibleThreads.map(feedItem)}</div>
+          ) : (
+            visibleThreads.map(feedItem)
+          )}
         </main>
       </section>
 

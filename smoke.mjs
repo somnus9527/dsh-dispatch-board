@@ -820,6 +820,9 @@ function interpolate(key, params) {
     pageOf: '第 {page} / {total} 页', fileAway: '收纳', fileAwayHint: '收进「{title}」的文件夹',
     filedTag: '已收纳', tasksZone: '任务', tasksCount: '{n} 个任务',
     collapseAll: '收起全部', collapseAllHint: '收起所有任务卡的回复',
+    expandAll: '展开全部', expandAllHint: '展开所有任务卡的回复',
+    layoutList: '卡片列表', layoutGrid: '小卡片', layoutToggleHint: '切换任务卡的布局',
+    feedOrderHint: '拖动手柄可以把卡片排到别的位置', previewOpen: '全屏预览',
     handoffChip: '交接 ·「{title}」', handoffPick: '选择交接',
     handoffSources: '可交接的会话', handoffEmpty: '还没有可交接的会话',
     handoffEmptySession: '这个会话里还没有可交接的内容',
@@ -1215,6 +1218,25 @@ expect(text().includes('shot.png'), 'pasted screenshot should appear in the rail
 const txt = new window.File([new Uint8Array([104, 105])], 'notes.txt', { type: 'text/plain' })
 await fireDrop(document.querySelector('.db-composer-box'), [txt])
 expect(text().includes('notes.txt'), 'dropped file should appear in the rail')
+
+// A staged screenshot previews on hover and opens full screen on click, which
+// is how the user checks what the dispatch is about to carry.
+const staged = document.querySelector('.db-composer .db-attach.is-image')
+expect(Boolean(staged), 'the pasted screenshot should sit in the rail as an image')
+await act(async () => { staged.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })) })
+await flush()
+expect(Boolean(document.querySelector('.db-composer .db-preview')), 'hovering a staged screenshot should preview it')
+await act(async () => { staged.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true })) })
+await flush()
+expect(!document.querySelector('.db-composer .db-preview'), 'the preview should close with the pointer')
+const openFull = staged.querySelector('.db-attach-open')
+expect(Boolean(openFull), 'the thumbnail should be the control that opens the viewer')
+await click(openFull)
+expect(Boolean(document.querySelector('.db-lightbox')), 'clicking the thumbnail should open the full-screen viewer')
+expect(document.querySelector('.db-lightbox img')?.getAttribute('src')?.startsWith('data:image/png;base64,'),
+  'the viewer should show the attachment image itself')
+await click(document.querySelector('.db-lightbox'))
+expect(!document.querySelector('.db-lightbox'), 'the backdrop should close the viewer')
 
 await typeInto(composerTextarea(), '改一下支付回调')
 expect(document.querySelectorAll('.db-attach').length === 2, 'both attachments should still be staged')
@@ -2623,6 +2645,32 @@ expect(foldedCard()?.querySelector('.db-report')?.classList.contains('is-collaps
   'collapse-all should leave an already folded card folded')
 expect(freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
   'collapse-all must fold the card the last dispatch left open')
+// The same control now offers the opposite action, and taking it unfolds every
+// answer again instead of folding twice.
+const foldAllLabel = () => folding.host.querySelector('.db-fold-all-label')?.textContent
+expect(foldAllLabel() === '展开全部', `collapse-all should turn into expand-all, saw ${foldAllLabel()}`)
+await click(folding.host.querySelector('.db-fold-all'))
+expect(!freshCard.querySelector('.db-report')?.classList.contains('is-collapsed'),
+  'expand-all should open the answer the dispatch folded')
+expect(foldAllLabel() === '收起全部', 'expand-all should turn back into collapse-all')
+
+// The tasks header switches the feed between full cards and a grid of tiles;
+// the choice is a panel preference, so it survives a reload.
+const layoutTab = (label) => folding.host.querySelector(`.db-layout-tab[aria-label="${label}"]`)
+expect(Boolean(layoutTab('卡片列表')) && Boolean(layoutTab('小卡片')), 'the tasks header should offer both layouts')
+await click(layoutTab('小卡片'))
+expect(folding.host.querySelectorAll('.db-tile').length >= 2, `the grid should show a tile per task, saw ${folding.host.querySelectorAll('.db-tile').length}`)
+expect(folding.host.querySelectorAll('.db-card').length === 0, 'the grid layout should replace the full cards')
+expect(folding.host.querySelector('.db-tile')?.textContent.includes('前端骨架'),
+  'a tile should name the workspace the task belongs to')
+expect(folding.host.querySelector('.db-tile .db-status') !== null, 'a tile should show where the task stands')
+await waitFor(
+  () => JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').ui?.feedLayout === 'grid',
+  'the picked layout to persist',
+)
+await click(layoutTab('卡片列表'))
+expect(folding.host.querySelectorAll('.db-card').length >= 2, 'the card list should come back')
+expect(folding.host.querySelectorAll('.db-tile').length === 0, 'the tiles should leave with the grid layout')
 
 // 10. The card counts the Session's background jobs and can stop them from the
 //     panel: one row each, one stop per row, and one action for all live rows.
