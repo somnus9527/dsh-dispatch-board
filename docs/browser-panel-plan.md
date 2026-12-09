@@ -1,25 +1,25 @@
-# 调度台内建浏览器（分栏 + 浮窗 + 标注）实施方案
+# 调度台内置浏览器（分栏 + 浮窗 + 标注）方案 v2
 
-状态：**未实施**（本文件先行；实现完成后回补“实施记录”章节）
+状态：**方案定稿、未实施**（POC 已于 2026-12-09 通过，见 [browser-poc.md](browser-poc.md)；实现完成后回补 §12）
 目标版本：0.10.0
-日期：2026-12-08
+日期：2026-12-09（v1 为 2026-12-08）
 
-## 0. 结论摘要
+## 0. v2 相对 v1 的改动
 
-- 能在调度台面板内做一个常驻网页区，**不需要改 DSH 内核**：插件可以自己向主进程申请 guest lease 并创建 `<webview>`。
-- 面板是 keyed main 插槽，切走会卸载，所以网页不能住在 React 树里；用**自持载体**（挂在 body、只改 rect 与显隐、永不 reparent）实现等价于 `keepMounted` 的保活。
-- 两种形态共用同一个载体，只是“位置来源”不同：**分栏**跟随面板里的占位 div，**浮窗**跟随自己的 `{x,y,w,h}`。
-- 标签条、历史、书签、标注都在本插件内实现；租约、导航、崩溃恢复是主要的复杂度所在。
-- 分 6 批落地，预计 4–5 天工作量。
+1. **工具栏并入载体**：v1 说“壳的 DOM 可以随面板卸载”，实测证明浮窗形态下用户要能跨面板操作，所以工具栏必须和网页同住在自持载体里。
+2. **标注落点身份化**：不再依赖“最近焦点的输入框”这个 DOM 引用，改为记录目标身份（派发框 / 某张卡片的回复框），目标失效时保留标注让用户重选。
+3. **启动文档必须过滤**：`about:blank#<lease>` 是一次真实导航，不处理会污染历史、白跑一次注入。
+4. **标签上限语义改为“全保活”**：同时最多 5 页且都在保活，第 6 页提示先关一个，不做 LRU 回收。
+5. **补齐能力清单**：页内查找、网页缩放、恢复刚关闭的标签、被标注元素截图，进入独立批次。
 
 ## 1. 目标与非目标
 
 ### 目标
 
-1. 调度台面板内出现一个可切换的网页区：左侧任务流 + 右侧网页（分栏），或独立浮窗。
-2. 浏览器能力：内部标签条（多页）、地址栏、前进 / 后退 / 刷新、页面标题、历史列表、书签。
-3. 标注：检视模式下鼠标悬停高亮 DOM，单击选中，写备注，结果落进调度台输入框（派发框或卡片回复框）。
-4. 形态与数据在重启后恢复：上次的形态、浮窗位置、标签集合、历史、书签。
+1. 调度台里有网页区：左侧任务流 + 右侧网页（分栏），或独立浮窗，两种形态共用同一个浏览器。
+2. 常用浏览能力：多标签、地址栏、前进 / 后退 / 刷新、标题、错误重试、跨标签与跨会话历史、书签、页内查找、缩放、恢复刚关闭的标签。
+3. 标注：检视模式下悬停高亮、单击选中、页内写备注，结果落进调度台的输入框。
+4. 形态与数据可恢复：形态、浮窗位置、标签集合、历史、书签。
 
 ### 非目标
 
@@ -27,108 +27,109 @@
 - 不修改 DSH 仓库，不接管原生 `browser` tab 类型。
 - 不改变调度台现有派发 / 卡片 / 草稿逻辑。
 
-## 2. 已核实的事实（方案前提）
+## 2. 已核实事实
 
 | # | 事实 | 出处 | 影响 |
 |---|---|---|---|
-| 1 | 主面板是 `main` 插槽的 keyed 入口（`entryKey: panelId ?? 'conversation'`），切走即卸载 | `packages/client/ui-layout/src/client/AppFrame.tsx:49` | 网页不能放 React 树里 |
-| 2 | 主面板激活时右栏 `show(undefined)` → `closeRightbar()`，右栏不存在 | `packages/client/ui-sidebar-right/src/client/index.ts:171`、`ui-layout/src/client/stores.ts:139` | 不能依赖 DSH 右栏 |
-| 3 | 右栏标签按会话存（`SidebarState.bySession`） | `ui-sidebar-right/src/client/stores.ts:270` 起 | 即使能用也不是跨会话 |
-| 4 | `keepMounted` 只对 `sidebar.right.pane.tab` 座位生效 | `ui-sidebar-right/src/client/shell/SidebarRight.tsx:208` | 主面板内没有现成保活 |
-| 5 | 插件可调 `window.dshDesktop.browser.acquire(workspace)` 拿 lease+partition | `apps/desktop/src/preload-app.ts:118`、`preload-browser.ts` | 可自建 webview |
-| 6 | 主进程 `will-attach-webview` 校验 `src=about:blank#<lease>`、partition、`attached` 一次性 | `apps/desktop/src/browser-guests.ts` | 同一 lease 不能二次挂载；webview 不能 reparent |
-| 7 | 固定 guest 策略：`sandbox:true`、`nodeIntegration:false`、`disableDialogs:true`、`devTools:!app.isPackaged`、权限/下载/原生弹窗拒绝 | 同上 | 页面 `alert/confirm` 不可用；标注退出确认需自绘 |
-| 8 | 分区按 workspace 的 canonical CWD：`cwd:<path>`，无 workspace 用 `session:<id>` | `ui-sidebar-browser/src/client/electron/workspace.ts` | 调度台需自选一个分区键 |
-| 9 | 调度台输入框是 `BoardInput`（Lexical），暴露 `append/insertQuote/setText/replaceWithText` | `src/editor.tsx:255-285` | 标注落点实现简单 |
-| 10 | 第三方标注插件只认 `webview[data-sidebar-browser-frame="webview"]` 与 `webview[data-bt-browser]` | `dsh-browser-annotation/client.js` | 自建 webview 用自有标记，两插件互不干扰 |
-| 11 | 调度台账本已持久化到 localStorage（`STORE_KEY`），草稿只在内存 | `src/client.tsx:2163/2220/4010` | 草稿跨重载会丢，见 §7 风险 6 |
+| 1 | 主面板是 `main` 插槽的 keyed 入口，切走即卸载 | `packages/client/ui-layout/src/client/AppFrame.tsx` | 网页不能放 React 树里 |
+| 2 | 主面板激活时右栏关闭；右栏标签按会话存 | `packages/client/ui-sidebar-right/src/client/index.ts` | 不能依赖 DSH 右栏 |
+| 3 | 插件可调 `dshDesktop.browser.acquire(workspace)` 拿 lease + partition | `apps/desktop/src/preload-browser.ts`、`preload-app.ts` | 可自建 webview |
+| 4 | `will-attach-webview` 校验 `src=about:blank#<lease>`、partition，且同一 lease 只能挂一次 | `apps/desktop/src/browser-guests.ts` | 物理重建必须重新 acquire |
+| 5 | guest 固定策略：`sandbox:true`、`contextIsolation:true`、`nodeIntegration:false`、`disableDialogs:true`、权限/下载/原生弹窗拒绝 | 同上 | 页面 `alert/confirm` 不可用；不能加自定义 preload |
+| 6 | 分区按 workspace 的 canonical CWD（`cwd:<path>`），无 workspace 用 `session:<id>` | `packages/client/ui-sidebar-browser/src/client/electron/workspace.ts` | 调度台需自选分区键 |
+| 7 | 调度台输入框是 Lexical，暴露 `append/insertQuote/setText` | `src/editor.tsx` | 标注回填有现成接口 |
+| 8 | 调度台草稿存在插件级 `Board.drafts`（内存 Map），面板卸载不丢 | `src/client.tsx` | 说明“状态移出 Panel 即可跨卸载保留” |
+| 9 | **POC 实测**：载体只改 rect / display，面板卸载后 guest 与页面 DOM 存活 | [browser-poc.md](browser-poc.md) | 分栏按“跟随占位 + 卸载即隐藏”实现 |
+| 10 | **POC 实测**：`executeJavaScript` 可注入检视脚本并轮询取回标注，无需 preload | 同上 | 标注方案成立 |
+| 11 | **POC 实测**：`about:blank#<lease>` 触发 `did-navigate` 与第一次 `dom-ready` | 同上 | 必须过滤启动文档 |
+| 12 | 调度台账本已持久化到 localStorage，草稿只在内存 | `src/client.tsx` | 草稿跨重载会丢，不在本方案范围 |
 
 ## 3. 架构
 
 ### 3.1 三层
 
 ```
-React 面板（会被卸载）
-  └─ BrowserSlot：占位 div，只做两件事
-        · 上报自己的 getBoundingClientRect()
-        · 渲染壳的一部分（模式切换按钮、标签条、地址栏）——壳的 DOM 可以随面板卸载
-自持载体（插件创建，挂在 body，永不 reparent）
-  └─ Carrier div（position: fixed）
-        └─ <webview data-db-browser>（每个标签一个，常驻）
-标注层
-  └─ 注入 guest 的脚本（检视模式 / 高亮 / 备注面板）
+调度台面板（React，会被卸载）
+  └─ BrowserSlot：一个占位 div，只上报 getBoundingClientRect()
+自持载体（插件创建，挂 body，永不 reparent）
+  ├─ Chrome 宿主：插件级 React root 渲染标签条 / 地址栏 / 工具按钮
+  └─ Page 宿主：每个标签一个 <webview>，常驻
+注入层
+  └─ guest 内的检视脚本（executeJavaScript 注入）
 ```
 
-要点：**只有 webview 必须自持**。壳（地址栏、标签条）可以留在 React 里，因为它没有进程状态，重渲染即可。
+要点：**载体是唯一的 DOM 宿主**。面板只提供矩形，工具栏和网页都住在载体里，所以面板卸载不影响任何一方。
 
-### 3.2 载体（Carrier）
+### 3.2 载体
 
-- 插件 `apply()` 时创建一个 `div` 追加到 `document.body`，`position: fixed`，内含 `webview` 容器。
-- 只允许两种变更：`display` 与 `left/top/width/height`。**禁止移动 DOM 节点**（reparent 会销毁 guest，且 lease 一次性）。
-- 层级：必须高于面板内容层（DSH 面板自身是 `z-index: 10`），低于浮层层（菜单 / 弹层是 70/71），初值取 `25`，实测后调整。
-- 裁切：因为挂 body，不受面板 `overflow` 影响；但需自己保证 rect 不越出窗口。
+- 插件 `apply()` 时创建 `div` 追加到 `document.body`，`position: fixed`。
+- 只允许两种变更：`display` 与 `left/top/width/height`；**禁止 reparent**。
+- 层级：高于面板内容层、低于 shell 浮层；实测“压住侧栏入口”是真实问题，所以默认位置必须避开侧栏与任务区头部，且浮窗可拖动。
+- 分栏：载体按占位 div 的 rect 定位；面板卸载 → `display:none`（实测：元素与页面状态都还在）。
+- 浮窗：载体按自己的 `{x,y,w,h}` 定位，跨面板常驻。
 
-### 3.3 页面与租约（Page）
+### 3.3 工具栏
+
+- 由**插件级 React root** 渲染进载体的 Chrome 宿主：`ReactDOM.createRoot(chromeHost).render(...)`，不挂在任何 slot 上。
+- 状态放插件级 store（`createBrowserStore()`），组件用 `useSyncExternalStore` 读；不放进 `Board`，避免和派发逻辑耦合。
+- 内容：标签条、地址栏、前进 / 后退 / 刷新、查找、缩放、标注、形态切换、归位、历史 / 书签入口。
+- 分栏与浮窗共用同一份工具栏实现，只换载体位置；面板卸载时分栏工具栏随载体隐藏，浮窗工具栏继续可用。
+
+### 3.4 页面与租约
 
 每个标签一个 webview，生命周期：
 
-1. 激活标签 → `acquire(partitionKey)` → 创建 `<webview name=lease partition=... src=about:blank#lease data-db-browser>` → 追加到载体 → `loadURL(target)`。
+1. 新建标签 → `acquire(partitionKey)` → 创建 `<webview name=lease partition=… src=about:blank#lease data-db-browser>` → 追加到 Page 宿主 → `dom-ready` 后 `loadURL(target)`。
 2. 关闭标签 → `release(lease)`，元素移除。
-3. 面板卸载（分栏模式）→ 载体 `display:none`，**不 release、不移动**。
-4. guest 崩溃（`render-process-gone` / 元素失联）→ `release` 旧 lease、`acquire` 新 lease、重建元素、重载当前 URL。
-5. 应用重启 → 全部重建，按保存的 URL 重载（页面内存 / 表单 / 登录态不恢复）。
+3. 面板卸载（分栏）→ 载体 `display:none`，**不 release、不移动**。
+4. guest 崩溃（`render-process-gone` / `destroyed`）→ `release` 旧 lease、`acquire` 新 lease、重建元素、重载当前 URL。
+5. 插件卸载 → 释放全部 lease、移除载体、停掉所有轮询与监听。
+6. 应用重启 → 全部重建，按保存的 URL 重载（页面内存 / 表单 / 登录态不恢复）。
 
-导航事件：`did-navigate`、`did-navigate-in-page`、`page-title-updated`、`did-start-loading`、`did-stop-loading`、`did-fail-load`（错误码分类展示）。
+导航事件：`did-navigate`、`did-navigate-in-page`、`page-title-updated`、`did-start-loading`、`did-stop-loading`、`did-fail-load`（按错误码分类展示）。
 
-### 3.4 壳（Shell）
+**启动文档处理（POC 结论）**：`about:blank#<lease>` 的 `did-navigate` 与第一次 `dom-ready` 必须被识别并跳过——不计历史、不注入脚本、不算首次导航。
 
-- 标签条：内部多标签（上限见 §10），标签 = 标题 + 关闭 + 拖拽排序（可后置）。
-- 地址栏：输入 → 校验（复用 `url.ts` 的解析规则：只接受 http/https、拒绝 file/script/data、拒绝带凭据、拒绝 DSH 自身 origin）→ `loadURL`。
-- 前进 / 后退 / 刷新：`canGoBack/canGoForward` 由事件维护。
-- 历史：每次 `did-navigate` 记录 `{url, title, at}`，去重、限 500 条；点击历史项在当前标签打开。
-- 书签：`{url, title, at}`，加/删/列表。
-- 模式切换按钮：分栏 ↔ 浮窗。
+### 3.5 标注
 
-### 3.5 标注（Annotator）
+- 入口：工具栏「标注」→ 载体进入检视模式 → 对当前标签 `executeJavaScript` 注入脚本并 `start()`。
+- 脚本：悬停画蓝框 → 单击选中（绿框）→ 页内备注面板 → 「加入对话」→ 结果写进页面全局，宿主轮询取回。
+- 退出：`Esc` 或工具栏再点一次；页面 `confirm` 不可用，退出确认自绘或不做。
+- 注入时机：目标文档每次 `did-navigate` 后失效，下次进入检视时重新注入；不做常驻注入。
+- 落点（**v2 改动**）：
+  - 开始标注时锁定目标：`{ kind: 'composer' }` 或 `{ kind: 'reply', threadId, turnId }`，并在工具栏显示目标名（如「派发框」「卡片《标题》的回复框」）。
+  - 提交时按身份找当前挂载的输入框回填；找不到（面板已关、卡片被删）则保留标注内容，提示「选择落点」。
+  - 不保存 DOM 引用、不依赖“最近焦点”。
+- 回填格式：`【标注】` 块 + 页面 / 标题 / 选择器 / 元素文字 / 方位 + `我的备注：`，以纯文本追加，不覆盖已有草稿。
 
-- 入口：壳上的「标注」按钮 → 载体进入检视模式 → 通知 guest 脚本 `start()`。
-- guest 脚本：改编自 `dsh-browser-annotation`（Apache-2.0，保留 NOTICE，注明修改），关键改动：
-  - 全局键改为 `__dshBoardAnnotationV1`，检测旧键避免冲突；
-  - 增加 `start()` 主动进入检视模式（现状只有右键入口）；
-  - 去掉 `sessionId` 耦合；
-  - 文案表通过参数传入，避免打包后闭包引用失效；
-  - 退出确认改为页面内自绘（`disableDialogs` 使 `confirm` 失效）。
-- 交互：hover 画蓝框 → 单击选中（绿框）→ 页面内备注面板 → 「完成并加入对话」→ payload 经轮询回宿主。
-- 落点：`insertAnnotationToComposer()` 写入「最近焦点」的 `BoardInput`（派发框 / 卡片回复框），用 `append()` 追加纯文本块；无焦点时落到派发框。
-- 格式：`【标注】` 块 + `页面/标题/元素/定位/文字/方位` 的 JSON + `我的备注：`。
-
-### 3.6 形态（Placement）
+### 3.6 形态
 
 | | 分栏 split | 浮窗 float |
 |---|---|---|
 | 位置来源 | 占位 div 的 rect | `{x,y,w,h}` 状态 |
 | 面板卸载 | 载体 `display:none` | 继续显示 |
-| 交互 | 无 | 拖动（地址栏区域）、四角缩放、贴边钳制 |
+| 交互 | 无 | 拖动（工具栏空白处）、四角缩放、贴边钳制 |
 | 记忆 | `mode` | `mode` + rect |
 
 切换：分栏 → 浮窗时以当前占位 rect 作为初始 rect；浮窗 → 分栏时若不在调度台面板，先 `selectPanel(PANEL_ID)` 再吸附（复用现有自愈动作）。
 
 ## 4. 模块与接口
 
-新增文件（全部在 `src/browser/` 下，均按本仓库现有注释风格写 JSDoc）：
+新增文件（`src/browser/`，注释风格与本仓库一致）：
 
 ```
-src/browser/carrier.ts     自持容器、rect 同步、显隐、层级
-src/browser/lease.ts       acquire/release、元素创建、事件桥
-src/browser/tabs.ts        标签状态机（打开/关闭/激活/上限/LRU）
-src/browser/history.ts     历史与书签记录（纯函数，可单测）
-src/browser/url.ts         地址校验（移植 ui-sidebar-browser 的规则）
-src/browser/shell.tsx      地址栏、标签条、历史/书签面板、模式切换
-src/browser/annotator.ts   guest 注入 + 检视模式 + payload + 落点
-src/browser/panel.tsx      BrowserSlot 占位与面板内集成
+src/browser/carrier.ts    自持容器、rect 同步、显隐、层级
+src/browser/store.ts      插件级浏览器 store（标签、形态、历史、书签、查找、缩放）
+src/browser/lease.ts      acquire/release、元素创建、事件桥、崩溃恢复
+src/browser/tabs.ts       标签状态机（打开/关闭/激活/上限/恢复关闭）
+src/browser/history.ts    历史与书签（纯函数，可单测）
+src/browser/url.ts        地址校验（沿用 ui-sidebar-browser 的规则）
+src/browser/chrome.tsx    工具栏 React root：标签条、地址栏、查找、缩放、形态
+src/browser/annotator.ts  注入、检视模式、payload、落点回填
+src/browser/panel.tsx     BrowserSlot 占位与面板内集成
 ```
 
-对外接口（示意，实施时按需微调）：
+对外接口（示意，实施时微调）：
 
 ```ts
 /** 载体：插件级单例，与 React 生命周期无关。 */
@@ -142,13 +143,10 @@ export interface Carrier {
   dispose(): void
 }
 
-/** 标签：一个标签一页，独立租约。 */
-export interface Tabs {
-  open(url: string): Promise<void>
-  close(tabId: string): Promise<void>
-  activate(tabId: string): void
-  snapshot(): readonly TabState[]
-}
+/** 标注落点：身份，而不是 DOM 引用。 */
+export type AnnotationTarget =
+  | { readonly kind: 'composer' }
+  | { readonly kind: 'reply'; readonly threadId: string; readonly turnId?: string }
 ```
 
 ## 5. 数据与持久化
@@ -157,102 +155,115 @@ localStorage（与账本分开的 key）：
 
 | key | 内容 | 说明 |
 |---|---|---|
-| `db-browser.tabs.v1` | 标签 URL、标题、激活序 | 重启后只恢复 URL，不恢复页面状态 |
-| `db-browser.history.v1` | 最近 500 条历史 | 去重、按时间倒序 |
+| `db-browser.tabs.v1` | 标签 URL、标题、激活序、所属分区键 | 重启后只恢复 URL |
+| `db-browser.history.v1` | 最近 500 条历史 | 按 URL 去重、时间倒序 |
 | `db-browser.bookmarks.v1` | 书签 | — |
 | `db-browser.placement.v1` | `mode` + 浮窗 rect | — |
 
-容量：文本类数据远低于配额；不存页面内容。`quota` 超限时丢弃最旧记录（和账本 `save()` 的降级策略一致）。
+容量：不存页面内容；`quota` 超限时丢最旧记录，与账本 `save()` 的降级策略一致。
 
 ## 6. 与现有系统 / 插件的关系
 
-- **原生浏览器**：保留不动。两套浏览器并存，用户可各开各的。
-- **`dsh-browser-annotation`**：保留不动。它只认原生标记，不会碰自建 webview；本插件的标注用自己的键与标记，两者可同时启用。
-- **调度台现有逻辑**：只在 `db-root` 内增加分栏容器与占位，不改派发 / 卡片 / 草稿 / 自愈逻辑。
-- **DSH 版本**：依赖 `dshDesktop.browser` 协议与 lease 语义；`package.json` 已声明 `dsh: >=0.2.2-rc.3 <0.3.0-0`，0.3 升级前需复核。
+- **原生浏览器**：保留不动，两套并存。
+- **`dsh-browser-annotation`**：保留不动；本插件用自己的全局键与元素标记，两者可同时启用。
+- **调度台现有逻辑**：只在面板里增加占位区，不改派发 / 卡片 / 草稿 / 自愈逻辑。
+- **DSH 版本**：依赖 `dshDesktop.browser` 协议与 lease 语义；`package.json` 声明 `dsh: >=0.2.2-rc.3 <0.3.0-0`，0.3 升级前需复核。
 
 ## 7. 风险与缓解
 
 | # | 风险 | 等级 | 缓解 |
 |---|---|---|---|
-| 1 | webview reparent 导致 guest 销毁、lease 无法复用 | 高 | 载体固定、只改 rect/显隐；所有标签共用一个容器 |
-| 2 | 分栏模式下载体与面板脱节（错位一帧） | 中 | ResizeObserver + rAF 合并；面板动画期间隐藏再显示 |
-| 3 | 层级：浏览器挡住 DSH 菜单 / 弹层 | 中 | z-index 介于面板内容层（10）与浮层层（70/71）之间；打开系统菜单时可选临时降级 |
-| 4 | 多标签内存：每个标签一个 Chromium guest | 中 | 标签上限（默认 5）+ LRU 释放（release，保留 URL） |
-| 5 | 登录态不持久：分区按 workspace，重启丢 cookie | 中 | UI 明示；需要登录的页面建议用原生浏览器（分区行为一致） |
-| 6 | 插件重载 / 应用重启后页面与草稿丢失 | 中 | 标签只恢复 URL；草稿持久化列入 P5（见 §10 未决 3） |
-| 7 | 页面 `alert/confirm` 被禁用 | 低 | 不依赖页面对话框；标注退出确认自绘 |
-| 8 | 小屏分栏过窄 | 低 | 宽度阈值建议浮窗；不强制 |
-| 9 | 与原生浏览器快捷键冲突（Cmd+T 等） | 低 | 本期不做快捷键，壳上放按钮 |
-| 10 | DSH 0.3 协议变更 | 中 | 版本上限锁定；升级前跑真机清单 |
-| 11 | 浮窗拖拽与面板内卡片拖拽（HTML5 drag）抢指针 | 中 | 拖动只在浮窗自己的 chrome 上 `pointerdown` 启动，主体区域不拦截 |
-| 12 | 面板内的文件预览对话框与浏览器抢层级 / 焦点 | 低 | 预览对话框属于 DSH 主面板内容，层级 10 以下；必要时打开预览时把载体降到 `display:none` 旁路 |
+| 1 | webview reparent 导致 guest 销毁、lease 无法复用 | 高 | 载体固定、只改 rect / display |
+| 2 | 启动文档 `about:blank#<lease>` 被当成真实导航 | 高 | 显式识别并跳过：不计历史、不注入、不算首次导航 |
+| 3 | 工具栏两套实现（面板内 / 载体）导致行为分叉 | 中 | 只保留载体里的一套，面板不渲染工具栏 |
+| 4 | 标注落点失效（面板关闭、卡片删除） | 中 | 落点身份化 + 失效时保留标注让用户重选 |
+| 5 | 多标签内存：每标签一个 guest | 中 | 上限 5 且全保活，第 6 个提示先关 |
+| 6 | 登录态不持久：分区按 workspace，重启丢 cookie | 中 | UI 明示；需要登录的页面建议用原生浏览器 |
+| 7 | 浮窗遮挡侧栏入口 / 面板控件 | 中 | 可拖动 + 默认位置避开侧栏；层级低于 shell 浮层 |
+| 8 | 页面 `alert/confirm` 被禁用 | 低 | 不依赖页面对话框 |
+| 9 | 与原生浏览器快捷键冲突 | 低 | 本期不做快捷键，壳上放按钮 |
+| 10 | DSH 0.3 协议变更 | 中 | 版本上限锁定，升级前跑真机清单 |
+| 11 | 页面 CSP 严格 | 低 | `executeJavaScript` 不受 CSP 约束；第一版用真实站点验一次 |
+| 12 | 跨域 iframe 内元素无法标注 | 低 | 设计上接受，提示只能选外层元素 |
+| 13 | 元素截图坐标随滚动 / 缩放 / DPR 偏移 | 中 | 独立批次，裁切前隐藏高亮框与备注面板，用元素视口坐标换算 |
 
 ## 8. 分批实施
 
 | 批次 | 内容 | 改动 | 验收 |
 |---|---|---|---|
-| **P0 载体与租约** | 自持容器、acquire/release、单页加载、前进/后退/刷新、崩溃恢复 | `carrier.ts`、`lease.ts`、`url.ts` | 面板内出现网页，可导航；切面板回来页面不重载 |
-| **P1 分栏壳** | 占位跟随、标签条（多标签）、地址栏、标题、错误态 | `panel.tsx`、`shell.tsx`、`tabs.ts` | 多标签切换不重载；切会话回来仍在 |
-| **P2 浮窗形态** | 拖动、缩放、钳制、形态记忆、归位 | `shell.tsx`、`carrier.ts` | 浮窗跨面板常驻；切回分栏能吸附 |
-| **P3 历史与书签** | 记录、面板、持久化 | `history.ts`、`shell.tsx` | 重启后历史书签仍在 |
-| **P4 标注** | 注入、检视模式、hover 高亮、备注、落点 | `annotator.ts` | hover 高亮；标注落进派发框/回复框 |
-| **P5 可选** | `capturePage` 截图进附件、草稿持久化 | `annotator.ts`、`client.tsx` | 按需 |
+| **P0 载体与租约** | 自持载体、acquire/release、单页加载、前进/后退/刷新、错误态、崩溃恢复、启动文档过滤 | `carrier.ts`、`lease.ts`、`url.ts` | 页面可导航；切面板回来不重载；启动文档不进历史 |
+| **P1 分栏与工具栏** | 占位跟随、插件级 React root、标签条、地址栏、标题、查找、缩放 | `panel.tsx`、`chrome.tsx`、`store.ts` | 分栏可用；工具栏不随面板卸载而失效（分栏隐藏即整体隐藏） |
+| **P2 浮窗** | 拖动、缩放、钳制、形态记忆、归位、跨面板常驻 | `chrome.tsx`、`carrier.ts` | 浮窗在会话视图可用；归位能吸附回分栏 |
+| **P3 标签与数据** | 多标签、恢复关闭标签、历史、书签、持久化 | `tabs.ts`、`history.ts` | 重启后标签 / 历史 / 书签 / 形态恢复 |
+| **P4 标注** | 注入、检视、hover、备注、落点身份化与回填 | `annotator.ts` | hover 高亮；派发框与卡片回复框都能收到；目标失效可重选 |
+| **P5 截图** | 元素区域截图进附件 | `annotator.ts` | 滚动 / 缩放 / 高分屏下对准元素；失败不丢文字 |
 
 每批完成后：`node build.mjs` → `node --check client.js` → `node smoke.mjs` → 真机清单相关项。
 
-## 9. 测试方案
+## 9. 测试与验收
 
 自动化：
 
-- `src/browser/url.ts`、`history.ts`、`tabs.ts`：纯函数单测（地址拒绝矩阵、历史去重/上限、标签上限与 LRU）。
-- guest 脚本：用 DOM double 跑（参考原插件的测试方式），覆盖检视模式进入/退出、hover 命中、备注提交、无 document 环境降级。
-- `node smoke.mjs`：至少覆盖“无 dshDesktop 时入口禁用”的降级路径。
+- `url.ts`、`history.ts`、`tabs.ts`：纯函数单测（地址拒绝矩阵、历史去重与上限、标签上限与恢复关闭）。
+- 启动文档过滤：给 `lease.ts` 一个纯函数入口，单测 `about:blank#<lease>` 被识别。
+- `node smoke.mjs`：至少覆盖“无 `dshDesktop` 时入口禁用”的降级路径。
 
 真机清单（webview 无法自动化）：
 
 1. 分栏显示页面，地址栏导航 3 个站点。
-2. 标签条新开 / 切换 / 关闭，切换不重载。
+2. 标签新开 / 切换 / 关闭，切换不重载。
 3. 切到会话再回调度台，页面与滚动位置保留。
-4. 切为浮窗，拖动、缩放、跨面板常驻。
+4. 切为浮窗，拖动、缩放、跨面板常驻，工具栏在会话视图可操作。
 5. 浮窗切回分栏，吸附位置正确。
-6. 刷新页面（Cmd+R）后标签按 URL 恢复。
+6. 刷新页面后标签按 URL 恢复。
 7. 关闭 DSH 重开，标签 / 历史 / 书签 / 形态恢复。
 8. 故意访问错误地址，错误态展示。
-9. 标注：hover 高亮、单击选中、备注、落进派发框。
-10. 与原生浏览器、标注插件同时开启，互不干扰。
+9. 标注：hover 高亮、单击选中、备注、落进派发框与卡片回复框。
+10. 标注目标失效：关闭面板后再提交，标注保留并可重选落点。
+11. 与原生浏览器、标注插件同时开启，互不干扰。
 
-## 10. 未决项（需拍板，括号内为默认）
+## 10. 待拍板（本版默认值）
 
-1. **分区归属**：调度台的浏览器没有会话归属，租约分区用「当前选中 workspace 的 CWD」，未选中时用固定 `dispatch-board` 分区（`cwd:<path>` / `dispatch-board`）。
-2. **标签上限**：默认 5 个，超出按 LRU 释放（保留 URL，切回时重载）。
-3. **草稿持久化是否本期做**：默认不做（独立批次 P5）。
-4. **Web 版行为**：无 `dshDesktop` 时入口禁用并提示“仅桌面版可用”，默认不做 iframe 降级。
-5. **截图**：默认不做，列为 P5。
+1. **工具栏宿主**：默认放进载体（与网页同容器、一起拖动、一起收起），不注册 `shell.overlay`。
+2. **标签上限**：默认 5，全部保活，第 6 个提示先关，不做 LRU 回收。
+3. **分区归属**：默认用当前选中 workspace 的 `cwd:<path>`，未选中时用固定 `dispatch-board` 分区。
+4. **Web 版行为**：无 `dshDesktop` 时入口禁用并提示“仅桌面版可用”，不做 iframe 降级。
+5. **草稿持久化**：不做，留作独立需求。
 
 ## 11. 交接 prompt
 
 ```text
 在 /Users/somnuszyy9527/workspace/test/deepseek-harness/.dsh-plugins/dsh-dispatch-board 实施
-《调度台内建浏览器》方案，方案文档：docs/browser-panel-plan.md（先读它）。
+《调度台内置浏览器》方案 v2，方案文档：docs/browser-panel-plan.md（先读它），
+POC 结论：docs/browser-poc.md（含已实测的载体、租约、标注结论）。
 
 硬约束：
 1. 不改 DSH 仓库；只改本插件。
-2. 开工前先 `git status`：确认工作区干净；若有未提交改动（可能是别人在改），先向用户确认归属，
-   不要覆盖；本方案优先新增文件，接线改动保持最小。
-3. 网页必须住在插件自持的 body 级容器里，webview 永不 reparent；只允许改 rect 与 display。
-4. lease 一次性：每次物理重建都要重新 acquire；关闭标签要 release。
-5. 页面 alert/confirm 被主进程禁用，不要依赖。
-6. 不接管原生 browser tab 类型，不动 dsh-browser-annotation。
+2. 开工前先 `git status`：确认工作区干净；有未提交改动先问用户归属，不要覆盖。
+3. 网页与工具栏都必须住在插件自持的 body 级载体里，webview 永不 reparent，只允许改 rect 与 display。
+4. lease 一次性：每次物理重建都要重新 acquire；关闭标签与插件卸载都要 release。
+5. 启动文档 about:blank#<lease> 是真实导航，必须过滤：不计历史、不注入脚本、不算首次导航。
+6. 标注落点用身份（派发框 / 卡片回复框），不保存 DOM 引用。
+7. 页面 alert/confirm 被禁用，不要依赖。
+8. 不接管原生 browser tab 类型，不动 dsh-browser-annotation。
 
-实施顺序：P0 载体与租约 → P1 分栏壳 → P2 浮窗 → P3 历史书签 → P4 标注。
+实施顺序：P0 → P1 → P2 → P3 → P4 → P5。
 每批完成后跑 `node build.mjs && node --check client.js && node smoke.mjs`，
-并按方案 §9 的真机清单逐项验证。未决项按 §10 的默认值执行，实现前把选择写进文档状态区。
+并按 §9 真机清单逐项验证。未决项按 §10 默认值执行，实现前把选择写进文档状态区。
 
-交付：代码 + 更新 docs/browser-panel-plan.md 的“实施记录”（每批状态：已实现/未实现），
-以及一段可直接复制的变更说明（改了什么、怎么验证、已知限制）。
+交付：代码 + 更新本文件 §12「实施记录」（每批状态：已实现/未实现）
++ 一段可直接复制的变更说明（改了什么、怎么验证、已知限制）。
 ```
 
 ## 12. 实施记录
 
 （实现完成后回补；每批一行：批次 / 状态 / 日期 / 变更摘要 / 验证结果）
+
+| 批次 | 状态 | 日期 | 变更摘要 | 验证结果 |
+|---|---|---|---|---|
+| P0 | 未实现 | — | — | — |
+| P1 | 未实现 | — | — | — |
+| P2 | 未实现 | — | — | — |
+| P3 | 未实现 | — | — | — |
+| P4 | 未实现 | — | — | — |
+| P5 | 未实现 | — | — | — |
