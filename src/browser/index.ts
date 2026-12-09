@@ -23,7 +23,7 @@ import {
 import { activeTabOf, clampZoom, TAB_LIMIT, type TabRecord, type TabPhase } from './tabs.ts'
 import { normalizeAddress } from './url.ts'
 import {
-  annotationText, captureRect, concealOverlay, inspectionActive, revealOverlay,
+  annotationFileName, annotationText, captureRect, concealOverlay, inspectionActive, revealOverlay,
   startInspection, stopInspection, takePayload, type AnnotatorLabels, type AnnotationPayload,
 } from './annotator.ts'
 import { BROWSER_CSS } from './styles.ts'
@@ -235,8 +235,10 @@ class BrowserController implements Browser, BrowserActions {
       this.tell(this.options.t('browserNoPage'), 'warn')
       return
     }
-    const chosen = target ?? state.annotation.target ?? this.defaultTarget()
-    this.store.patch({ annotation: { running: true, target: chosen, pending: state.annotation.pending } })
+    // An explicit target wins; otherwise the landing spot is decided when the
+    // note is committed, so a reply box opened (or closed) mid-annotation is
+    // honored instead of a target frozen at the start.
+    this.store.patch({ annotation: { running: true, target: target ?? null, pending: state.annotation.pending } })
     void startInspection(guest, this.annotatorLabels()).then((started) => {
       if (!started) {
         this.store.patch({ annotation: { running: false, target: null, pending: this.store.get().annotation.pending } })
@@ -783,13 +785,20 @@ class BrowserController implements Browser, BrowserActions {
    */
   private async commitAnnotation(guest: Guest, payload: AnnotationPayload): Promise<void> {
     const state = this.store.get()
-    const target = state.annotation.target ?? this.defaultTarget()
+    const target = state.annotation.target ?? this.preferredTarget()
     let file: File | null = null
+    let shotName: string | null = null
     if (payload.shot) {
-      file = await this.shoot(guest, payload)
-      if (file === null) this.tell(this.options.t('browserShotFailed'), 'warn')
+      shotName = annotationFileName(new Date())
+      file = await this.shoot(guest, payload, shotName)
+      if (file === null) {
+        shotName = null
+        this.tell(this.options.t('browserShotFailed'), 'warn')
+      }
     }
-    const text = annotationText(payload)
+    // The block names the image it travels with: a draft can carry several
+    // annotations and several screenshots, and the name is what pairs them.
+    const text = annotationText(payload, shotName)
     if (this.writeInto(keyOf(target), { text, file })) {
       this.store.patch({ annotation: { running: false, target: null, pending: null } })
       return
@@ -797,23 +806,24 @@ class BrowserController implements Browser, BrowserActions {
     this.store.patch({
       annotation: { running: false, target: null, pending: { text, file } },
     })
-    this.tell(this.options.t('browserTargetGone'), 'warn')
+    this.tell(this.options.t('browserAnnotationMissed'), 'warn')
   }
 
   /**
    * Capture the annotated element.
    * @param guest - the guest the payload came from.
    * @param payload - validated page result.
+   * @param name - file name the generated block refers to.
    * @returns the image as a file, or `null` when the capture failed.
    */
-  private async shoot(guest: Guest, payload: AnnotationPayload): Promise<File | null> {
+  private async shoot(guest: Guest, payload: AnnotationPayload, name: string): Promise<File | null> {
     try {
       await concealOverlay(guest)
       await new Promise<void>((resolve) => { window.requestAnimationFrame(() => resolve()) })
       const dataUrl = await guest.capture(captureRect(payload.rect, guest.zoomFactor(), guest.viewportSize()))
       const response = await fetch(dataUrl)
       const blob = await response.blob()
-      return new File([blob], `annotation-${Date.now()}.png`, { type: 'image/png' })
+      return new File([blob], name, { type: 'image/png' })
     } catch {
       return null
     } finally {
@@ -845,12 +855,17 @@ class BrowserController implements Browser, BrowserActions {
     this.store.patch({ annotation: { running: false, target: null, pending: null } })
   }
 
-  /** Where an annotation lands when the user did not pick. */
-  private defaultTarget(): AnnotationTarget {
-    const composer = this.targets.get('composer')
-    if (composer !== undefined) return { kind: 'composer' }
-    const reply = [...this.targets.values()].find(entry => entry.key.startsWith('reply:'))
-    if (reply !== undefined) return { kind: 'reply', threadId: reply.key.slice('reply:'.length) }
+  /**
+   * Where an annotation lands when the user did not pick.
+   *
+   * A reply box the user opened with 「继续」 is a deliberate place to write, so
+   * it outranks the always-mounted dispatch composer. Several open reply boxes
+   * are ordered by when they were registered, which is when they were opened.
+   * @returns the target to try first.
+   */
+  private preferredTarget(): AnnotationTarget {
+    const openReply = [...this.targets.keys()].filter(key => key.startsWith('reply:')).pop()
+    if (openReply !== undefined) return { kind: 'reply', threadId: openReply.slice('reply:'.length) }
     return { kind: 'composer' }
   }
 
@@ -899,9 +914,9 @@ function usableRect(rect: Rect | null): rect is Rect {
   return rect !== null && rect.width >= 80 && rect.height >= 80
 }
 
-/** Sort key placing the composer before every reply box. */
+/** Sort key placing reply boxes before the always-mounted composer. */
 function rank(key: string): number {
-  return key === 'composer' ? 0 : 1
+  return key === 'composer' ? 1 : 0
 }
 
 /**

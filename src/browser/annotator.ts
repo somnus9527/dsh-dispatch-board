@@ -47,6 +47,115 @@ const SCRIPT_KEY = '__dshBoardInspectV1'
 /** Page global the script leaves its committed result on. */
 const RESULT_KEY = '__dshBoardAnnotation'
 
+/** Page stylesheet for the note popover; injected once per document. */
+const NOTE_CSS = `#__dshBoardNote {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 2147483001;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(300px, calc(100vw - 20px));
+  padding: 10px 10px 8px;
+  background: #fff;
+  color: #111827;
+  font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  border: 1px solid #e2e6ee;
+  border-radius: 12px;
+  box-shadow: 0 18px 44px rgba(15, 23, 42, .2), 0 2px 8px rgba(15, 23, 42, .08);
+  transition: border-color .12s ease;
+}
+#__dshBoardNote:focus-within { border-color: #b9c8ef; }
+#__dshBoardNote textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 21px;
+  max-height: 240px;
+  margin: 0;
+  padding: 2px 1px;
+  border: 0;
+  outline: 0;
+  resize: none;
+  overflow-y: auto;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+#__dshBoardNote textarea::placeholder { color: #98a1b1; }
+#__dshBoardNote .db-note-foot { display: flex; align-items: center; gap: 6px; }
+#__dshBoardNote .db-note-shot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 7px 3px 3px;
+  border-radius: 7px;
+  color: #5b6472;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+#__dshBoardNote .db-note-shot > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#__dshBoardNote .db-note-shot:hover { background: #f3f6fb; }
+#__dshBoardNote .db-note-shot input { position: absolute; opacity: 0; pointer-events: none; }
+#__dshBoardNote .db-note-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border: 1px solid #c8cfdc;
+  border-radius: 4px;
+  background: #fff;
+  transition: background .12s ease, border-color .12s ease;
+}
+#__dshBoardNote .db-note-box::after {
+  content: '';
+  width: 7px;
+  height: 4px;
+  border-left: 2px solid #fff;
+  border-bottom: 2px solid #fff;
+  transform: rotate(-45deg) translateY(-1px);
+  opacity: 0;
+}
+#__dshBoardNote .db-note-shot input:checked + .db-note-box {
+  background: #2f6fed;
+  border-color: #2f6fed;
+}
+#__dshBoardNote .db-note-shot input:checked + .db-note-box::after { opacity: 1; }
+#__dshBoardNote .db-note-shot input:focus-visible + .db-note-box {
+  box-shadow: 0 0 0 3px rgba(47, 111, 237, .25);
+}
+#__dshBoardNote .db-note-spacer { flex: 1; }
+#__dshBoardNote button { flex: none; font: inherit; border: 0; cursor: pointer; }
+#__dshBoardNote .db-note-cancel {
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: transparent;
+  color: #5b6472;
+  font-size: 12px;
+}
+#__dshBoardNote .db-note-cancel:hover { background: #f3f6fb; color: #111827; }
+#__dshBoardNote .db-note-submit {
+  padding: 5px 12px;
+  border-radius: 8px;
+  background: #2f6fed;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .18);
+}
+#__dshBoardNote .db-note-submit:hover { background: #2560d8; }
+#__dshBoardNote .db-note-submit:active { background: #1f55c0; }
+`
+
 /**
  * The inspection script.
  *
@@ -62,6 +171,7 @@ export function annotationScript(labels: AnnotatorLabels): string {
   var KEY = '${SCRIPT_KEY}'
   var RESULT = '${RESULT_KEY}'
   var LABELS = ${JSON.stringify(labels)}
+  var CSS = ${JSON.stringify(NOTE_CSS)}
   var own = ['__dshBoardBox', '__dshBoardNote']
   if (window[KEY]) return 'already-installed'
   var active = false
@@ -164,53 +274,54 @@ export function annotationScript(labels: AnnotatorLabels): string {
     return payload
   }
 
+  function ensureNoteStyle() {
+    if (document.getElementById('__dshBoardNoteStyle') !== null) return
+    var style = document.createElement('style')
+    style.id = '__dshBoardNoteStyle'
+    style.textContent = CSS
+    document.documentElement.appendChild(style)
+  }
+
+  // Follow the note's line count, up to a ceiling; the popover is re-placed so
+  // it keeps flipping inside the viewport while it grows.
+  function growNote(area, panel, at) {
+    area.style.height = 'auto'
+    area.style.height = Math.min(240, Math.max(21, area.scrollHeight || 21)) + 'px'
+    place(panel, at)
+  }
+
   function showNote(el, at) {
     closeNote()
     selected = el
+    ensureNoteStyle()
     var panel = document.createElement('div')
     panel.id = '__dshBoardNote'
-    panel.style.cssText = [
-      'position:fixed', 'left:0', 'top:0', 'width:min(284px,calc(100vw - 16px))', 'box-sizing:border-box',
-      'z-index:2147483001', 'background:#fff', 'color:#111',
-      'font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-      'border:1px solid #d7dbe4', 'border-radius:10px', 'padding:8px 10px 7px',
-      'box-shadow:0 16px 40px rgba(15,23,42,.28)', 'display:flex', 'flex-direction:column', 'gap:6px'
-    ].join(';')
     var area = document.createElement('textarea')
     area.rows = 1
     area.placeholder = LABELS.placeholder
-    area.style.cssText = [
-      'width:100%', 'box-sizing:border-box', 'resize:none', 'border:0', 'outline:0',
-      'padding:2px 0', 'min-height:24px', 'max-height:88px', 'overflow-y:auto',
-      'font:inherit', 'color:inherit', 'background:transparent', 'display:block'
-    ].join(';')
     var foot = document.createElement('div')
-    foot.style.cssText = 'display:flex;align-items:center;gap:7px'
+    foot.className = 'db-note-foot'
     var shotRow = document.createElement('label')
-    shotRow.style.cssText = 'display:flex;align-items:center;gap:5px;font-size:12px;color:#5b6472;cursor:pointer;user-select:none'
+    shotRow.className = 'db-note-shot'
     var shotBox = document.createElement('input')
     shotBox.type = 'checkbox'
-    shotBox.style.cssText = 'margin:0;cursor:pointer'
+    var shotMark = document.createElement('span')
+    shotMark.className = 'db-note-box'
     var shotText = document.createElement('span')
     shotText.textContent = LABELS.shot
     shotRow.appendChild(shotBox)
+    shotRow.appendChild(shotMark)
     shotRow.appendChild(shotText)
     var spacer = document.createElement('span')
-    spacer.style.cssText = 'flex:1'
+    spacer.className = 'db-note-spacer'
     var cancel = document.createElement('button')
     cancel.type = 'button'
+    cancel.className = 'db-note-cancel'
     cancel.textContent = LABELS.cancel
-    cancel.style.cssText = [
-      'font:inherit', 'font-size:12px', 'padding:4px 8px', 'border:0', 'border-radius:7px',
-      'background:transparent', 'color:#5b6472', 'cursor:pointer'
-    ].join(';')
     var submit = document.createElement('button')
     submit.type = 'button'
+    submit.className = 'db-note-submit'
     submit.textContent = LABELS.submit
-    submit.style.cssText = [
-      'font:inherit', 'font-size:12px', 'padding:4px 10px', 'border:0', 'border-radius:7px',
-      'background:#2f6fed', 'color:#fff', 'cursor:pointer'
-    ].join(';')
     cancel.addEventListener('click', function (event) { event.stopPropagation(); stop() })
     submit.addEventListener('click', function (event) {
       event.stopPropagation()
@@ -224,12 +335,7 @@ export function annotationScript(labels: AnnotatorLabels): string {
         submit.click()
       }
     })
-    area.addEventListener('input', function () {
-      // Grow with the note instead of scrolling a one-line box.
-      area.style.height = 'auto'
-      area.style.height = Math.min(88, Math.max(24, area.scrollHeight)) + 'px'
-      place(panel, at)
-    })
+    area.addEventListener('input', function () { growNote(area, panel, at) })
     foot.appendChild(shotRow)
     foot.appendChild(spacer)
     foot.appendChild(cancel)
@@ -239,6 +345,7 @@ export function annotationScript(labels: AnnotatorLabels): string {
     document.documentElement.appendChild(panel)
     note = panel
     place(panel, at)
+    growNote(area, panel, at)
     area.focus()
   }
 
@@ -466,28 +573,47 @@ function readViewport(value: unknown): { width: number; height: number } | null 
 /**
  * The block an annotation inserts into a draft.
  *
- * Plain text, appended after whatever the draft already holds: a selector, the
- * element's own words, and where it sits on the page, followed by the user's
- * note. Everything here is text the user can edit before sending.
+ * A draft can collect several annotations, so each one is a self-contained
+ * block a reader (human or model) can split on: where it came from, which
+ * element, how big it is on the page, the image that shows it, and the request.
+ * The screenshot's file name is the same as the attached file, which is what
+ * ties one block to one image.
  * @param payload - the committed annotation.
+ * @param screenshot - file name attached to the same draft, or `null`.
  * @returns the block, ending with a newline.
  */
-export function annotationText(payload: AnnotationPayload): string {
+export function annotationText(payload: AnnotationPayload, screenshot: string | null = null): string {
   const { rect, viewport } = payload
   const x = viewport.width === 0 ? 0 : Math.round((rect.x / viewport.width) * 100)
   const y = viewport.height === 0 ? 0 : Math.round((rect.y / viewport.height) * 100)
-  const horizontal = x <= 33 ? '左' : x >= 67 ? '右' : '中'
-  const vertical = y <= 33 ? '上' : y >= 67 ? '下' : '中'
+  const horizontal = x <= 33 ? 'left' : x >= 67 ? 'right' : 'center'
+  const vertical = y <= 33 ? 'top' : y >= 67 ? 'bottom' : 'middle'
   const lines = [
-    '【标注】',
-    `页面：${payload.url}`,
-    `标题：${payload.title}`,
-    `元素：${payload.selector}`,
-    `文字：${payload.text.length > 0 ? payload.text : '（无文字）'}`,
-    `方位：${horizontal}${vertical} · ${Math.round(rect.width)}×${Math.round(rect.height)}px · ${x}% / ${y}%`,
-    `我的备注：${payload.note.length > 0 ? payload.note : '（无）'}`,
+    '<page_annotation>',
+    `url: ${payload.url.slice(0, 1000)}`,
+    `title: ${payload.title.length > 0 ? payload.title.slice(0, 200) : '(untitled)'}`,
+    `element: ${payload.selector}`,
+    `element_text: ${payload.text.length > 0 ? payload.text : '(none)'}`,
+    `box: ${Math.round(rect.width)}x${Math.round(rect.height)}px at ${horizontal} ${x}% / ${vertical} ${y}% of ${viewport.width}x${viewport.height}`,
   ]
+  if (screenshot !== null) {
+    const subject = payload.text.length > 0 ? `${payload.selector} (${payload.text.slice(0, 80)})` : payload.selector
+    lines.push(`screenshot: ${screenshot} — attached to this message, cropped to ${subject}`)
+  }
+  lines.push(`note: ${payload.note.length > 0 ? payload.note : '(none)'}`)
+  lines.push('</page_annotation>')
   return `${lines.join('\n')}\n`
+}
+
+/**
+ * Name an annotation's screenshot after the moment it was taken.
+ * @param at - capture time.
+ * @returns a readable, unique PNG name.
+ */
+export function annotationFileName(at: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `annotation-${at.getFullYear()}${pad(at.getMonth() + 1)}${pad(at.getDate())}-`
+    + `${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}.png`
 }
 
 /**

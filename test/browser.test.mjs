@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { annotationText, captureRect, readPayload } from '../src/browser/annotator.ts'
+import { annotationFileName, annotationText, captureRect, readPayload } from '../src/browser/annotator.ts'
 import {
   bookmarked, emptyHistory, readEntries, rememberEntry, toggleBookmark, HISTORY_LIMIT,
 } from '../src/browser/history.ts'
@@ -208,12 +208,28 @@ test('annotationText states the page, element, position, and note', () => {
     viewport: { width: 800, height: 600 },
   }
   const text = annotationText(payload)
-  assert.match(text, /^【标注】\n/)
-  assert.match(text, /页面：https:\/\/a\.test\//)
-  assert.match(text, /元素：p\.intro/)
-  assert.match(text, /文字：hi/)
-  assert.match(text, /右|中/)
-  assert.match(text, /我的备注：make it bigger\n$/)
+  assert.match(text, /^<page_annotation>\n/)
+  assert.match(text, /\nurl: https:\/\/a\.test\//)
+  assert.match(text, /\ntitle: A\n/)
+  assert.match(text, /\nelement: p\.intro\n/)
+  assert.match(text, /\nelement_text: hi\n/)
+  assert.match(text, /\nbox: 100x40px at center 50% \/ top 5% of 800x600\n/)
+  assert.match(text, /\nnote: make it bigger\n<\/page_annotation>\n$/)
+  // No screenshot was asked for, so the block makes no promise about one.
+  assert.doesNotMatch(text, /screenshot:/)
+})
+
+test('annotationText names the screenshot a block travels with', () => {
+  const payload = {
+    url: 'https://a.test/', title: 'A', selector: 'p.intro', tagName: 'p', text: 'hi', note: 'fix',
+    shot: true, rect: { x: 1, y: 2, width: 3, height: 4 },
+    viewport: { width: 800, height: 600 },
+  }
+  const text = annotationText(payload, 'annotation-20261209-191234.png')
+  assert.match(text, /\nscreenshot: annotation-20261209-191234\.png — attached to this message, cropped to p\.intro \(hi\)\n/)
+  // The image is announced before the request that refers to it.
+  assert.ok(text.indexOf('screenshot:') < text.indexOf('note:'))
+  assert.equal(annotationFileName(new Date(2026, 11, 9, 19, 12, 34)), 'annotation-20261209-191234.png')
 })
 
 test('captureRect scales by zoom and stays inside the widget', () => {

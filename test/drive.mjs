@@ -296,12 +296,21 @@ check('the docked column resizes from its west edge', () => {
 
 // -- annotation: the page's note reaches a draft ---------------------------
 
-const notes = []
+const composerNotes = []
+const replyNotes = []
 const shots = []
-const unregister = browser.registerTarget({
+const unregisterComposer = browser.registerTarget({
   key: 'composer',
   label: 'composer',
-  input: { current: { focus() {}, append(text) { notes.push(text) } } },
+  input: { current: { focus() {}, append(text) { composerNotes.push(text) } } },
+  addFiles: files => { shots.push(...files) },
+})
+// A reply box the user opened with 继续 is a deliberate place to write, so it
+// has to outrank the always-mounted dispatch composer.
+const unregisterReply = browser.registerTarget({
+  key: 'reply:thread-1',
+  label: 'reply',
+  input: { current: { focus() {}, append(text) { replyNotes.push(text) } } },
   addFiles: files => { shots.push(...files) },
 })
 
@@ -320,26 +329,51 @@ check('the note popover opens beside the click, as one input and one row', () =>
   expect(popover.style.left === '38px' && popover.style.top === '48px', 'placed at the click', `${popover.style.left},${popover.style.top}`)
   expect(popover.querySelectorAll('textarea').length === 1, 'one input')
   expect(popover.querySelectorAll('input[type=checkbox]').length === 1, 'the screenshot checkbox')
+  expect(popover.querySelector('.db-note-submit') !== null, 'the submit button is styled by class')
   expect(guestDocument.getElementById('__dshBoardBox') !== null, 'the element is outlined')
+  expect(guestDocument.getElementById('__dshBoardNoteStyle') !== null, 'the popover stylesheet is installed')
 })
 
 const noteArea = popover.querySelector('textarea')
 noteArea.value = '把按钮改成主色'
 noteArea.dispatchEvent(new guestWindow.Event('input', { bubbles: true }))
 popover.querySelector('input[type=checkbox]').checked = true
-const noteSubmit = [...popover.querySelectorAll('button')].find(node => node.textContent === 'annotatorSubmit')
-noteSubmit.click()
-for (let i = 0; i < 20 && notes.length === 0; i += 1) await tick(100)
-check('加入对话 writes the note into the draft', () => {
-  expect(notes.length === 1, 'one block', notes.length)
-  expect(notes[0].includes('元素：button#cta'), 'the selector', notes[0])
-  expect(notes[0].includes('我的备注：把按钮改成主色'), 'the note', notes[0])
+popover.querySelector('.db-note-submit').click()
+for (let i = 0; i < 20 && replyNotes.length === 0; i += 1) await tick(100)
+check('加入对话 prefers the open reply box and pairs the screenshot with it', () => {
+  expect(replyNotes.length === 1, 'the open reply box took the note', replyNotes.length)
+  expect(composerNotes.length === 0, 'the composer was not used', composerNotes.length)
+  const block = replyNotes[0]
+  expect(block.startsWith('<page_annotation>\n'), 'a delimited block', block.slice(0, 40))
+  expect(block.includes('element: button#cta'), 'the selector', block)
+  expect(block.includes('note: 把按钮改成主色'), 'the note', block)
+  const named = /screenshot: (annotation-[0-9-]+\.png)/.exec(block)
+  expect(named !== null, 'the block names its screenshot', block)
   expect(shots.length === 1, 'the element screenshot came with it', shots.length)
+  expect(shots[0].name === named[1], 'the attached file carries the referenced name', shots[0].name)
   expect(browser.get().notice?.text === 'browserAnnotationAdded', 'the toolbar confirms', browser.get().notice?.text)
   expect(browser.get().annotation.running === false, 'inspection ended')
 })
 
-unregister()
+unregisterReply()
+await click(button('browserAnnotate'))
+await tick(60)
+guestTarget.dispatchEvent(new guestWindow.MouseEvent('mousemove', { bubbles: true, clientX: 30, clientY: 40 }))
+guestTarget.dispatchEvent(new guestWindow.MouseEvent('click', { bubbles: true, clientX: 30, clientY: 40 }))
+await tick(30)
+const secondNote = guestDocument.getElementById('__dshBoardNote')
+secondNote.querySelector('textarea').value = '把文案改短'
+secondNote.querySelector('textarea').dispatchEvent(new guestWindow.Event('input', { bubbles: true }))
+secondNote.querySelector('.db-note-submit').click()
+for (let i = 0; i < 20 && composerNotes.length === 0; i += 1) await tick(100)
+check('with no open reply box the composer takes it, without a screenshot line', () => {
+  expect(composerNotes.length === 1, 'the composer took the note', composerNotes.length)
+  expect(composerNotes[0].includes('note: 把文案改短'), 'the second note', composerNotes[0])
+  expect(!composerNotes[0].includes('screenshot:'), 'no screenshot was requested', composerNotes[0])
+  expect(shots.length === 1, 'only the first annotation carried an image', shots.length)
+})
+
+unregisterComposer()
 
 // -- close, and leases -----------------------------------------------------
 
