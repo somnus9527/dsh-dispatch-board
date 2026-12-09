@@ -23,6 +23,21 @@ import { createEmptyHistoryState, registerHistory } from '@lexical/history'
 /** Serialized form of one inline quote inside the editor state. */
 export type SerializedQuoteChip = Spread<{ markdown: string; label: string }, SerializedLexicalNode>
 
+/** Serialized form of one inline annotation inside the editor state. */
+export type SerializedAnnotationChip = Spread<{ block: string; label: string; shot: boolean }, SerializedLexicalNode>
+
+/** One page annotation a draft carries as an inline chip. */
+export interface AnnotationEntry {
+  /** Structured block the prompt carries for this annotation. */
+  readonly block: string
+  /** Short face shown in the draft. */
+  readonly label: string
+  /** Whether a screenshot travels with it. */
+  readonly shot: boolean
+  /** Accessible name of the chip's remove control. */
+  readonly remove: string
+}
+
 /** What one picked reference, session, workspace, skill, or command is. */
 export interface InlineChip {
   /** Source of the pick; decides the chip's tint. */
@@ -172,6 +187,111 @@ function $isQuoteChip(node: LexicalNode | null | undefined): node is QuoteChipNo
 }
 
 /**
+ * One page annotation, held as a single inline unit.
+ *
+ * The chip shows the short face `label`; `getTextContent()` is the structured
+ * block the prompt carries, so a draft reads as a few chips while the model
+ * still receives url, element, box, screenshot, and note for each one.
+ */
+class AnnotationChipNode extends DecoratorNode<HTMLElement> {
+  __block: string
+  __label: string
+  __shot: boolean
+  __remove: string
+
+  constructor(block: string, label: string, shot: boolean, remove: string, key?: string) {
+    super(key)
+    this.__block = block
+    this.__label = label
+    this.__shot = shot
+    this.__remove = remove
+  }
+
+  static override getType(): string {
+    return 'board-annotation'
+  }
+
+  static override clone(node: AnnotationChipNode): AnnotationChipNode {
+    return new AnnotationChipNode(node.__block, node.__label, node.__shot, node.__remove, node.__key)
+  }
+
+  static override importJSON(json: SerializedAnnotationChip): AnnotationChipNode {
+    return new AnnotationChipNode(json.block, json.label, json.shot === true, '')
+  }
+
+  override exportJSON(): SerializedAnnotationChip {
+    return {
+      ...super.exportJSON(), type: 'board-annotation', version: 1,
+      block: this.__block, label: this.__label, shot: this.__shot,
+    }
+  }
+
+  /** Structured block this chip stands for. */
+  getAnnotationBlock(): string {
+    return this.__block
+  }
+
+  override getTextContent(): string {
+    // The draft writer owns the layout; this only keeps the block off the
+    // surrounding text when the tree is read plainly.
+    return `${this.__block}\n\n`
+  }
+
+  override createDOM(): HTMLElement {
+    const chip = document.createElement('span')
+    chip.className = 'db-quote-chip db-anno-chip'
+    chip.dataset.annotationChip = 'true'
+    chip.contentEditable = 'false'
+    chip.title = this.__label
+    const mark = document.createElement('span')
+    mark.className = 'db-quote-chip-mark db-anno-mark'
+    mark.setAttribute('aria-hidden', 'true')
+    mark.textContent = '⌖'
+    const body = document.createElement('span')
+    body.className = 'db-quote-chip-text'
+    body.textContent = this.__label
+    const remove = document.createElement('button')
+    remove.type = 'button'
+    remove.className = 'db-quote-chip-x'
+    remove.setAttribute('aria-label', this.__remove)
+    remove.title = this.__remove
+    remove.textContent = '×'
+    remove.addEventListener('mousedown', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+    })
+    remove.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      const host = chip.closest('[data-lexical-editor]')
+      const owner = host === null ? undefined : editorOfSurface.get(host as HTMLElement)
+      if (owner === undefined) return
+      const key = this.getKey()
+      owner.update(() => { $getNodeByKey(key)?.remove() })
+    })
+    chip.append(mark, body, remove)
+    return chip
+  }
+
+  override updateDOM(): false {
+    return false
+  }
+
+  override isInline(): true {
+    return true
+  }
+
+  override isKeyboardSelectable(): true {
+    return true
+  }
+}
+
+/** @param node - candidate node. @returns whether it is one of this module's annotations. */
+function $isAnnotationChip(node: LexicalNode | null | undefined): node is AnnotationChipNode {
+  return node instanceof AnnotationChipNode
+}
+
+/**
  * The editable surface, with the editor instance reachable from the DOM.
  *
  * jsdom cannot produce real contenteditable keystrokes, so the smoke run drives
@@ -291,6 +411,8 @@ export interface BoardInputHandle {
   setText(text: string): void
   /** Add text after whatever the draft already holds, at the end. */
   append(text: string): void
+  /** Add one page annotation as an inline chip at the end of the draft. */
+  appendAnnotation(entry: AnnotationEntry): void
 }
 
 /** Copy for the find bar every draft carries. */
@@ -538,9 +660,14 @@ function $draftText(): string {
       runs.push({ quote: true, text: block.getQuoteMarkdown() })
       continue
     }
+    if ($isAnnotationChip(block)) {
+      runs.push({ quote: true, text: block.getAnnotationBlock() })
+      continue
+    }
     if ($isElementNode(block)) {
       for (const child of block.getChildren()) {
         if ($isQuoteChip(child)) runs.push({ quote: true, text: child.getQuoteMarkdown() })
+        else if ($isAnnotationChip(child)) runs.push({ quote: true, text: child.getAnnotationBlock() })
         else pushText(child.getTextContent())
       }
     }
@@ -714,6 +841,27 @@ function $insertQuoteAtCaret(chip: QuoteChipNode): void {
 }
 
 /**
+ * Put one annotation chip at the end of the draft.
+ *
+ * An annotation arrives from a click in the page, so this box's caret is stale;
+ * the end is where the ask it belongs to is written next.
+ * @param chip - the annotation to append.
+ */
+function $appendAnnotationChip(chip: AnnotationChipNode): void {
+  const root = $getRoot()
+  const tail = root.getLastChild()
+  if (tail !== null && $isElementNode(tail)) {
+    tail.append(chip)
+    tail.selectEnd()
+    return
+  }
+  const paragraph = $createParagraphNode()
+  paragraph.append(chip)
+  root.append(paragraph)
+  paragraph.selectEnd()
+}
+
+/**
  * Persistent editor bound to one board draft.
  *
  * The component keeps the draft's plain text in React state so the owner's
@@ -727,7 +875,7 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   } = props
   const [editor] = useState<LexicalEditor>(() => createEditor({
     namespace: 'dsh-dispatch-board',
-    nodes: [QuoteChipNode, ChipNode],
+    nodes: [QuoteChipNode, AnnotationChipNode, ChipNode],
     onError: (error: Error) => { throw error },
   }))
   const [empty, setEmpty] = useState(initialText.trim().length === 0)
@@ -902,6 +1050,13 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
     editor.focus()
   }, [editor, removeQuoteLabel])
 
+  const appendAnnotation = useCallback((entry: AnnotationEntry) => {
+    editor.update(() => {
+      $appendAnnotationChip(new AnnotationChipNode(entry.block, entry.label, entry.shot, entry.remove))
+    }, { discrete: true, tag: SKIP_SCROLL })
+    editor.focus()
+  }, [editor])
+
   const append = useCallback((value: string) => {
     editor.update(() => {
       const root = $getRoot()
@@ -943,7 +1098,7 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   }, [editor])
   const handle: BoardInputHandle = {
     focus: () => { editor.focus() }, paragraph, replaceWithChip, replaceWithText,
-    text, setText, append, insertQuote,
+    text, setText, append, appendAnnotation, insertQuote,
   }
   useImperativeHandle(ref, () => handle, [handle])
   // The same surface for the smoke run, which cannot type into contenteditable.

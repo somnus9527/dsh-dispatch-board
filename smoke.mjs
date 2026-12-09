@@ -1152,6 +1152,28 @@ await pressFind('Escape')
 expect(findInput() === null, 'Escape should close the draft find bar')
 await typeIntoEditor(composerTextarea(), '')
 
+// 0c. An annotation enters the draft as one chip, not as a wall of text: the
+// block behind it is what a prompt carries, and one click removes it.
+const annotationBlock = '<page_annotation>\nurl: http://localhost:5173/base\nnote: 把按钮改成主色\n</page_annotation>\n'
+await act(async () => {
+  composerTextarea().__boardInput.appendAnnotation({
+    block: annotationBlock, label: '标注 · 加入购物车', shot: true, remove: '移除标注',
+  })
+})
+await flush()
+expect(composerValue().includes('<page_annotation>'), 'the block should reach the draft text')
+expect(composerValue().includes('note: 把按钮改成主色'), 'the note should reach the draft text')
+const annotationChip = document.querySelector('.db-anno-chip')
+expect(annotationChip !== null, 'the draft should show one annotation chip')
+expect(annotationChip.textContent.includes('标注 · 加入购物车'), 'the chip should show its short face')
+await act(async () => {
+  annotationChip.querySelector('.db-quote-chip-x').dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+})
+await flush()
+console.log('[smoke] after x click chips=', document.querySelectorAll('.db-anno-chip').length, 'value=', JSON.stringify(composerValue()))
+expect(document.querySelector('.db-anno-chip') === null, 'one click should remove the chip')
+expect(!composerValue().includes('<page_annotation>'), 'the block should leave with the chip')
+
 // 0a. A workspace card only targets its workspace; the feed keeps every workspace.
 const wsCards = () => [...document.querySelectorAll('.db-ws-card')]
 const skeletonCard = () => wsCards().find(card => card.textContent.includes('前端骨架'))

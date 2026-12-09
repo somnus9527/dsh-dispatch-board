@@ -57,7 +57,7 @@ const NOTE_CSS = `#__dshBoardNote {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: min(300px, calc(100vw - 20px));
+  width: min(600px, calc(100vw - 20px));
   padding: 10px 10px 8px;
   background: #fff;
   color: #111827;
@@ -603,6 +603,20 @@ export function annotationText(payload: AnnotationPayload, screenshot: string | 
   lines.push(`note: ${payload.note.length > 0 ? payload.note : '(none)'}`)
   lines.push('</page_annotation>')
   return `${lines.join('\n')}\n`
+}
+
+/**
+ * Short, human-readable name of the annotated element.
+ *
+ * The element's own words are what the user recognises on the page; a box with
+ * no text falls back to its selector.
+ * @param payload - the committed annotation.
+ * @returns at most 32 characters, ellipsized.
+ */
+export function annotationTarget(payload: AnnotationPayload): string {
+  const text = payload.text.replace(/\s+/gu, ' ').trim()
+  const face = text.length > 0 ? text : payload.selector
+  return face.length > 32 ? `${face.slice(0, 32)}…` : face
 }
 
 /**

@@ -38,7 +38,10 @@ export type AnnotationTarget =
 
 /** An annotation whose target went away, kept until the user picks another. */
 export interface PendingAnnotation {
+  /** Structured block the prompt carries. */
   readonly text: string
+  /** Short face the draft chip shows. */
+  readonly label: string
   /** Element screenshot taken with the annotation, when the page offered one. */
   readonly file: File | null
 }

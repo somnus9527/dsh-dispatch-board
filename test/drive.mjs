@@ -162,7 +162,13 @@ const type = async (node, value) => {
 const results = []
 const check = (name, fn) => { fn(); results.push(name) }
 
-const browser = createBrowser({ t: (key) => key, selectPanel: () => { stats.selected = true } })
+// The chip face is built from the dictionary, so label in the draft's names.
+const t = (key, params) => {
+  if (key === 'browserAnnotationChip') return `anno:${params?.target}`
+  if (key === 'browserAnnotationChipShot') return `anno:${params?.target}:shot`
+  return key
+}
+const browser = createBrowser({ t, selectPanel: () => { stats.selected = true } })
 
 // -- availability and mount ------------------------------------------------
 
@@ -299,10 +305,11 @@ check('the docked column resizes from its west edge', () => {
 const composerNotes = []
 const replyNotes = []
 const shots = []
+const sink = (list) => ({ current: { focus() {}, append() {}, appendAnnotation(entry) { list.push(entry) } } })
 const unregisterComposer = browser.registerTarget({
   key: 'composer',
   label: 'composer',
-  input: { current: { focus() {}, append(text) { composerNotes.push(text) } } },
+  input: sink(composerNotes),
   addFiles: files => { shots.push(...files) },
 })
 // A reply box the user opened with 继续 is a deliberate place to write, so it
@@ -310,7 +317,7 @@ const unregisterComposer = browser.registerTarget({
 const unregisterReply = browser.registerTarget({
   key: 'reply:thread-1',
   label: 'reply',
-  input: { current: { focus() {}, append(text) { replyNotes.push(text) } } },
+  input: sink(replyNotes),
   addFiles: files => { shots.push(...files) },
 })
 
@@ -343,7 +350,10 @@ for (let i = 0; i < 20 && replyNotes.length === 0; i += 1) await tick(100)
 check('加入对话 prefers the open reply box and pairs the screenshot with it', () => {
   expect(replyNotes.length === 1, 'the open reply box took the note', replyNotes.length)
   expect(composerNotes.length === 0, 'the composer was not used', composerNotes.length)
-  const block = replyNotes[0]
+  const entry = replyNotes[0]
+  const block = entry.block
+  expect(entry.label === 'anno:加入购物车:shot', 'the chip face names the element and its screenshot', entry.label)
+  expect(entry.shot === true, 'the chip knows a screenshot travels with it')
   expect(block.startsWith('<page_annotation>\n'), 'a delimited block', block.slice(0, 40))
   expect(block.includes('element: button#cta'), 'the selector', block)
   expect(block.includes('note: 把按钮改成主色'), 'the note', block)
@@ -368,8 +378,10 @@ secondNote.querySelector('.db-note-submit').click()
 for (let i = 0; i < 20 && composerNotes.length === 0; i += 1) await tick(100)
 check('with no open reply box the composer takes it, without a screenshot line', () => {
   expect(composerNotes.length === 1, 'the composer took the note', composerNotes.length)
-  expect(composerNotes[0].includes('note: 把文案改短'), 'the second note', composerNotes[0])
-  expect(!composerNotes[0].includes('screenshot:'), 'no screenshot was requested', composerNotes[0])
+  expect(composerNotes[0].label === 'anno:加入购物车', 'the chip face has no screenshot mark', composerNotes[0].label)
+  expect(composerNotes[0].shot === false, 'no screenshot travels with it')
+  expect(composerNotes[0].block.includes('note: 把文案改短'), 'the second note', composerNotes[0].block)
+  expect(!composerNotes[0].block.includes('screenshot:'), 'no screenshot was requested', composerNotes[0].block)
   expect(shots.length === 1, 'only the first annotation carried an image', shots.length)
 })
 

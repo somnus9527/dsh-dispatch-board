@@ -23,8 +23,8 @@ import {
 import { activeTabOf, clampZoom, TAB_LIMIT, type TabRecord, type TabPhase } from './tabs.ts'
 import { normalizeAddress } from './url.ts'
 import {
-  annotationFileName, annotationText, captureRect, concealOverlay, inspectionActive, revealOverlay,
-  startInspection, stopInspection, takePayload, type AnnotatorLabels, type AnnotationPayload,
+  annotationFileName, annotationTarget, annotationText, captureRect, concealOverlay, inspectionActive,
+  revealOverlay, startInspection, stopInspection, takePayload, type AnnotatorLabels, type AnnotationPayload,
 } from './annotator.ts'
 import { BROWSER_CSS } from './styles.ts'
 import type { BoardInputHandle } from '../editor.tsx'
@@ -799,12 +799,16 @@ class BrowserController implements Browser, BrowserActions {
     // The block names the image it travels with: a draft can carry several
     // annotations and several screenshots, and the name is what pairs them.
     const text = annotationText(payload, shotName)
-    if (this.writeInto(keyOf(target), { text, file })) {
+    // The draft shows a chip; the block behind it is what the prompt carries.
+    const label = this.options.t(shotName === null ? 'browserAnnotationChip' : 'browserAnnotationChipShot', {
+      target: annotationTarget(payload),
+    })
+    if (this.writeInto(keyOf(target), { text, label, file })) {
       this.store.patch({ annotation: { running: false, target: null, pending: null } })
       return
     }
     this.store.patch({
-      annotation: { running: false, target: null, pending: { text, file } },
+      annotation: { running: false, target: null, pending: { text, label, file } },
     })
     this.tell(this.options.t('browserAnnotationMissed'), 'warn')
   }
@@ -842,7 +846,12 @@ class BrowserController implements Browser, BrowserActions {
     if (entry === undefined) return false
     const handle = entry.input.current
     if (handle === null || handle === undefined) return false
-    handle.append(content.text)
+    handle.appendAnnotation({
+      block: content.text,
+      label: content.label,
+      shot: content.file !== null,
+      remove: this.options.t('browserAnnotationRemove'),
+    })
     if (content.file !== null) entry.addFiles?.([content.file])
     handle.focus()
     this.tell(this.options.t('browserAnnotationAdded', { target: entry.label }))

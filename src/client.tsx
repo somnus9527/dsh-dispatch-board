@@ -762,6 +762,9 @@ const ZH: Dict = {
   browserAnnotationAdded: '已加入{target}',
   browserAnnotationMissed: '没找到能写入的输入框，标注先留着',
   browserAnnotationBroken: '标注内容不完整，已丢弃；请重试',
+  browserAnnotationChip: '标注 · {target}',
+  browserAnnotationChipShot: '标注 · {target} · 含图',
+  browserAnnotationRemove: '移除标注',
   browserShotFailed: '截图没取到，文字标注已保留',
   browserStartTitle: '输入网址开始',
   browserStartBody: '切去会话、再回调度台，网页和滚动位置都还在。',
@@ -6638,6 +6641,15 @@ const CSS = `
   opacity: .55;
 }
 .db-quote-chip-x:hover { opacity: 1; color: var(--dsw-alias-label-primary); }
+/* One page annotation inside the draft: the same inline shape as a quote, with a
+   warm tint and a target mark so the two are told apart at a glance. The block
+   behind it is what the prompt carries; clicking the chip removes it. */
+.db-anno-chip {
+  background: var(--dsw-alias-state-warn-tertiary, var(--dsw-alias-bg-layer-2));
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+  cursor: pointer;
+}
+.db-anno-mark { font-size: 12px; }
 /* One picked reference, session, workspace, skill, or command inside the draft. */
 .db-chip {
   display: inline-flex;
