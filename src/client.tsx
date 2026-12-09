@@ -20,6 +20,8 @@ import * as React from 'react'
 import * as ReactDOM from 'react-dom'
 import { BoardInput } from './editor.tsx'
 import type { BoardInputHandle, InlineChip } from './editor.tsx'
+import { createBrowserPoc } from './poc/index.ts'
+import type { BrowserPoc } from './poc/index.ts'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -566,6 +568,8 @@ interface SessionList {
 interface Runtime {
   ctx: any
   board: Board
+  /** Browser POC controller; null outside the desktop shell. */
+  poc: BrowserPoc | null
 }
 
 interface Locale {
@@ -13905,6 +13909,9 @@ function Panel(props: any) {
           </div>
         </div>
         <div className="db-head-actions">
+          {runtime.poc?.available() === true ? (
+            <button className="db-btn" title="浏览器 POC（桌面端）" onClick={() => runtime.poc?.toggle()}>POC</button>
+          ) : null}
           <button className="db-btn" title={t('refreshTitle')} onClick={() => { void ctx.sessions.refresh().catch(() => undefined) }}>
             {t('refreshTitle')}
           </button>
@@ -14185,8 +14192,9 @@ export function apply(ctx: any): void {
     return () => { board.dispose() }
   }, 'dispatch-board: engine')
 
-  const runtime: Runtime = { ctx, board }
+  const runtime: Runtime = { ctx, board, poc: createBrowserPoc() }
   currentRuntime = runtime
+  ctx.effect(() => () => { runtime.poc?.dispose() }, 'dispatch-board: browser poc')
 
   // The permission domain is optional for this plugin: when both remotes are
   // composed the picker appears, otherwise the board keeps working without it.
