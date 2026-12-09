@@ -293,6 +293,161 @@ export interface BoardInputHandle {
   append(text: string): void
 }
 
+/** Copy for the find bar every draft carries. */
+export interface DraftFindLabels {
+  readonly placeholder: string
+  readonly none: string
+  readonly prev: string
+  readonly next: string
+  readonly close: string
+}
+
+/** One block of the draft's rendered text, with the nodes it came from. */
+interface FindSegment {
+  readonly text: string
+  readonly nodes: readonly Text[]
+}
+
+/** Registry name painting every match. */
+const FIND_ALL = 'db-find-all'
+
+/** Registry name painting the match the bar is on. */
+const FIND_ACTIVE = 'db-find-active'
+
+/** Minimal typed view of the CSS Custom Highlight API. */
+interface HighlightRegistry {
+  set(name: string, value: unknown): void
+  delete(name: string): void
+}
+
+/** Constructor shape of `Highlight`, which the DOM lib may not declare. */
+type HighlightCtor = new (...ranges: Range[]) => unknown
+
+/**
+ * The highlight registry, when the renderer ships the Custom Highlight API.
+ *
+ * Paint-only: matches are shown by the browser without touching the editor's
+ * DOM, so the Lexical reconciler never sees foreign markup.
+ * @returns the registry and constructor, or `null`.
+ */
+function highlightApi(): { registry: HighlightRegistry; ctor: HighlightCtor } | null {
+  const scope = window as Window & { CSS?: { highlights?: HighlightRegistry }; Highlight?: HighlightCtor }
+  const registry = scope.CSS?.highlights
+  const ctor = scope.Highlight
+  return registry !== undefined && typeof ctor === 'function' ? { registry, ctor } : null
+}
+
+/**
+ * Show every match, with the current one in a stronger colour.
+ * @param ranges - match ranges in document order.
+ * @param active - index of the current match.
+ */
+function paintMatches(ranges: readonly Range[], active: number): void {
+  const api = highlightApi()
+  if (api === null) return
+  api.registry.delete(FIND_ALL)
+  api.registry.delete(FIND_ACTIVE)
+  if (ranges.length === 0) return
+  api.registry.set(FIND_ALL, new api.ctor(...ranges))
+  const current = ranges[Math.min(Math.max(active, 0), ranges.length - 1)]
+  if (current !== undefined) api.registry.set(FIND_ACTIVE, new api.ctor(current))
+}
+
+/**
+ * Split the rendered draft into blocks.
+ *
+ * Matches are searched per block so one cannot run across a paragraph break,
+ * and the text-node list keeps the mapping back to document offsets.
+ * @param root - the editor's editable element.
+ * @returns one segment per rendered block.
+ */
+function findSegments(root: HTMLElement): FindSegment[] {
+  const segments: FindSegment[] = []
+  let nodes: Text[] = []
+  let text = ''
+  let block: Element | null = null
+  const flush = (): void => {
+    if (nodes.length > 0) segments.push({ text, nodes })
+    nodes = []
+    text = ''
+  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    const textNode = node as Text
+    const owner = textNode.parentElement?.closest('p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th') ?? root
+    if (owner !== block) {
+      flush()
+      block = owner
+    }
+    nodes.push(textNode)
+    text += textNode.data
+  }
+  flush()
+  return segments
+}
+
+/**
+ * Locate one text offset inside a segment.
+ * @param segment - the block the offset belongs to.
+ * @param offset - offset in the segment's concatenated text.
+ * @returns the DOM node and offset inside it, or `null` past the end.
+ */
+function nodeAt(segment: FindSegment, offset: number): { node: Text; offset: number } | null {
+  let left = offset
+  for (const node of segment.nodes) {
+    if (left <= node.data.length) return { node, offset: left }
+    left -= node.data.length
+  }
+  return null
+}
+
+/**
+ * Find every occurrence of the query in the rendered draft.
+ *
+ * Matching is case-insensitive until the query carries an uppercase letter,
+ * which is what makes typing `Button` narrow the list while `button` does not.
+ * @param root - the editor's editable element.
+ * @param query - what the find bar holds.
+ * @returns match ranges in document order.
+ */
+function findRanges(root: HTMLElement, query: string): Range[] {
+  const ranges: Range[] = []
+  if (query.length === 0) return ranges
+  const sensitive = /[A-Z]/.test(query)
+  const needle = sensitive ? query : query.toLowerCase()
+  for (const segment of findSegments(root)) {
+    const haystack = sensitive ? segment.text : segment.text.toLowerCase()
+    let at = haystack.indexOf(needle)
+    while (at !== -1) {
+      const start = nodeAt(segment, at)
+      const end = nodeAt(segment, at + query.length)
+      if (start !== null && end !== null) {
+        const range = document.createRange()
+        range.setStart(start.node, start.offset)
+        range.setEnd(end.node, end.offset)
+        ranges.push(range)
+      }
+      at = haystack.indexOf(needle, at + Math.max(needle.length, 1))
+    }
+  }
+  return ranges
+}
+
+/**
+ * Scroll the draft so one match is visible.
+ * @param root - the editor's editable element.
+ * @param range - the match to bring into view.
+ */
+function revealRange(root: HTMLElement, range: Range): void {
+  // Robust to a DOM without range geometry (jsdom, the smoke harness).
+  if (typeof range.getBoundingClientRect !== 'function') return
+  const rect = range.getBoundingClientRect()
+  if (rect.width === 0 && rect.height === 0) return
+  const box = root.getBoundingClientRect()
+  if (rect.top < box.top + 4) root.scrollTop -= box.top - rect.top + 8
+  else if (rect.bottom > box.bottom - 4) root.scrollTop += rect.bottom - box.bottom + 8
+}
+
 /** Props shared by every place the board edits text. */
 export interface BoardInputProps {
   /** Text the editor starts with; later changes are pushed through `onChange`. */
@@ -316,6 +471,8 @@ export interface BoardInputProps {
   label?: string
   /** Accessible name of the chip's remove control. */
   removeQuoteLabel?: string
+  /** Copy for the in-draft find bar. */
+  find: DraftFindLabels
   /** Keys the owning box handles itself, such as a candidate menu. */
   onKeyDown?(event: React.KeyboardEvent<HTMLDivElement>): void
   /**
@@ -566,7 +723,7 @@ function $insertQuoteAtCaret(chip: QuoteChipNode): void {
 export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function BoardInput(props, ref) {
   const {
     initialText, placeholder, onChange, onSubmit, onFiles, disabled, className, boxClassName, minHeight, label,
-    onKeyDown, onEnter, removeQuoteLabel,
+    onKeyDown, onEnter, removeQuoteLabel, find,
   } = props
   const [editor] = useState<LexicalEditor>(() => createEditor({
     namespace: 'dsh-dispatch-board',
@@ -578,6 +735,77 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   const surface = useRef<HTMLDivElement | null>(null)
   const latest = useRef({ onChange, onSubmit, onEnter })
   latest.current = { onChange, onSubmit, onEnter }
+
+  // -- find in draft -------------------------------------------------------
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findTotal, setFindTotal] = useState(0)
+  const [findAt, setFindAt] = useState(0)
+  const findInput = useRef<HTMLInputElement | null>(null)
+  const matches = useRef<Range[]>([])
+  /** The bar's own values, readable from editor listeners and timers. */
+  const findLive = useRef({ open: false, query: '', at: 0 })
+  findLive.current = { open: findOpen, query: findQuery, at: findAt }
+  const findFrame = useRef<number | null>(null)
+
+  /** Re-read the draft and repaint the matches. */
+  const applyFind = useCallback((query: string, preferred: number) => {
+    const root = surface.current
+    const ranges = root === null ? [] : findRanges(root, query)
+    matches.current = ranges
+    const at = ranges.length === 0 ? 0 : Math.min(Math.max(preferred, 0), ranges.length - 1)
+    setFindTotal(ranges.length)
+    setFindAt(at)
+    paintMatches(ranges, at)
+    const current = ranges[at]
+    if (root !== null && current !== undefined) revealRange(root, current)
+  }, [])
+
+  const openFind = useCallback(() => {
+    // A selection inside the draft becomes the query, the way browsers seed
+    // their find bar from the highlighted text.
+    const root = surface.current
+    const selection = window.getSelection()
+    const inside = selection !== null && root !== null && selection.anchorNode !== null && root.contains(selection.anchorNode)
+    const picked = inside ? selection.toString().replace(/\s+/gu, ' ').trim().slice(0, 80) : ''
+    const query = picked.length > 0 ? picked : findLive.current.query
+    setFindOpen(true)
+    setFindQuery(query)
+    applyFind(query, 0)
+    window.requestAnimationFrame(() => {
+      findInput.current?.focus()
+      findInput.current?.select()
+    })
+  }, [applyFind])
+
+  const closeFind = useCallback((refocus: boolean) => {
+    setFindOpen(false)
+    setFindTotal(0)
+    setFindAt(0)
+    matches.current = []
+    paintMatches([], 0)
+    if (findFrame.current !== null) {
+      window.cancelAnimationFrame(findFrame.current)
+      findFrame.current = null
+    }
+    if (refocus) editor.focus()
+  }, [editor])
+
+  const stepFind = useCallback((delta: number) => {
+    const ranges = matches.current
+    if (ranges.length === 0) return
+    const at = (findLive.current.at + delta + ranges.length) % ranges.length
+    setFindAt(at)
+    paintMatches(ranges, at)
+    const root = surface.current
+    const current = ranges[at]
+    if (root !== null && current !== undefined) revealRange(root, current)
+  }, [])
+
+  const changeFindQuery = useCallback((value: string) => {
+    setFindQuery(value)
+    applyFind(value, 0)
+  }, [applyFind])
 
   // The editable surface attaches once; the editor keeps it for the component's
   // lifetime, and the shell's DOM is the only one it ever sees.
@@ -612,7 +840,29 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
       setEmpty(text.trim().length === 0)
       latest.current.onChange(text, $caretParagraph())
     })
+    if (!findLive.current.open || findFrame.current !== null) return
+    // The new text reaches the DOM after this listener, so re-read it next frame
+    // instead of matching against the previous draft.
+    findFrame.current = window.requestAnimationFrame(() => {
+      findFrame.current = null
+      const live = findLive.current
+      const root = surface.current
+      if (!live.open || root === null) return
+      const ranges = findRanges(root, live.query)
+      matches.current = ranges
+      const at = ranges.length === 0 ? 0 : Math.min(live.at, ranges.length - 1)
+      setFindTotal(ranges.length)
+      setFindAt(at)
+      paintMatches(ranges, at)
+    })
   }), [editor])
+
+  // The highlight registry is document-wide, so a box that unmounts with its bar
+  // open has to take its paint down with it.
+  useEffect(() => () => {
+    if (findFrame.current !== null) window.cancelAnimationFrame(findFrame.current)
+    paintMatches([], 0)
+  }, [])
 
   // Enter belongs to the box before the editor sees it: the plain-text
   // extension answers the same command at editor priority by inserting a line
@@ -708,8 +958,77 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
   }, [onFiles])
 
   return (
-    <div className={boxClassName ?? 'db-input-box'}>
-      {empty ? <div className="db-input-placeholder" aria-hidden>{placeholder}</div> : null}
+    <div
+      className={boxClassName ?? 'db-input-box'}
+      onBlur={(event) => {
+        if (!findOpen) return
+        // Focus moving between the draft and the bar keeps it open; leaving the
+        // box closes it without pulling focus back from wherever the user went.
+        const next = event.relatedTarget
+        if (next instanceof Node && event.currentTarget.contains(next)) return
+        closeFind(false)
+      }}
+    >
+      {findOpen ? (
+        <div className="db-find" role="search">
+          <input
+            ref={findInput}
+            className="db-find-input"
+            type="text"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder={find.placeholder}
+            aria-label={find.placeholder}
+            value={findQuery}
+            onChange={event => changeFindQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                closeFind(true)
+                return
+              }
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                event.stopPropagation()
+                stepFind(event.shiftKey ? -1 : 1)
+                return
+              }
+              if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+                event.preventDefault()
+                findInput.current?.select()
+              }
+            }}
+          />
+          <span className="db-find-count" aria-live="polite">
+            {findQuery.length === 0 ? '' : findTotal === 0 ? find.none : `${findAt + 1}/${findTotal}`}
+          </span>
+          <button
+            type="button"
+            className="db-find-btn"
+            title={find.prev}
+            aria-label={find.prev}
+            disabled={findTotal === 0}
+            onClick={() => stepFind(-1)}
+          >↑</button>
+          <button
+            type="button"
+            className="db-find-btn"
+            title={find.next}
+            aria-label={find.next}
+            disabled={findTotal === 0}
+            onClick={() => stepFind(1)}
+          >↓</button>
+          <button
+            type="button"
+            className="db-find-btn"
+            title={find.close}
+            aria-label={find.close}
+            onClick={() => closeFind(true)}
+          >×</button>
+        </div>
+      ) : null}
+      {empty && !findOpen ? <div className="db-input-placeholder" aria-hidden>{placeholder}</div> : null}
       <div
         ref={surface}
         className={className ?? 'db-input'}
@@ -726,7 +1045,14 @@ export const BoardInput = forwardRef<BoardInputHandle, BoardInputProps>(function
             dropFiles(files)
           }
         }}
-        onKeyDown={onKeyDown}
+        onKeyDown={(event) => {
+          if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'f') {
+            event.preventDefault()
+            openFind()
+            return
+          }
+          onKeyDown?.(event)
+        }}
         onDragOver={event => { if (onFiles !== undefined) event.preventDefault() }}
         onDrop={(event) => {
           if (onFiles === undefined) return

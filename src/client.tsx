@@ -19,7 +19,7 @@
 import * as React from 'react'
 import * as ReactDOM from 'react-dom'
 import { BoardInput } from './editor.tsx'
-import type { BoardInputHandle, InlineChip } from './editor.tsx'
+import type { BoardInputHandle, DraftFindLabels, InlineChip } from './editor.tsx'
 import { createBrowser, browserStyles } from './browser/index.ts'
 import type { Browser } from './browser/index.ts'
 import { BrowserSlot, leaseWorkspace, useBrowserState, wantsSplit } from './browser/panel.tsx'
@@ -780,6 +780,11 @@ const ZH: Dict = {
   browserFindPrev: '上一处',
   browserFindNext: '下一处',
   browserFindClose: '关闭查找',
+  draftFindPlaceholder: '在草稿里查找…',
+  draftFindNone: '无结果',
+  draftFindPrev: '上一处',
+  draftFindNext: '下一处',
+  draftFindClose: '关闭查找',
   browserZoomOut: '缩小',
   browserZoomIn: '放大',
   browserZoomReset: '恢复 100%',
@@ -1139,6 +1144,11 @@ const EN: Dict = {
   browserFindPrev: 'Previous match',
   browserFindNext: 'Next match',
   browserFindClose: 'Close find',
+  draftFindPlaceholder: 'Find in draft…',
+  draftFindNone: 'No results',
+  draftFindPrev: 'Previous match',
+  draftFindNext: 'Next match',
+  draftFindClose: 'Close find',
   browserZoomOut: 'Zoom out',
   browserZoomIn: 'Zoom in',
   browserZoomReset: 'Reset to 100%',
@@ -6539,6 +6549,56 @@ const CSS = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Find in a draft: a strip inside the box, so the bar never covers the text it
+   is pointing at. Matches are painted with the Custom Highlight API, which keeps
+   foreign markup out of the editor's DOM. */
+.db-find {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 2px 3px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.db-find-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 2px 4px;
+}
+.db-find-count {
+  flex: none;
+  padding: 0 2px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.db-find-btn {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-find-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-find-btn:disabled { opacity: .4; cursor: default; }
+::highlight(db-find-all) { background-color: rgba(255, 196, 64, .45); }
+::highlight(db-find-active) { background-color: rgba(255, 138, 0, .85); color: #1b1b1b; }
 /* One quoted excerpt, inline in the text it will be sent with: typing continues
    after it on the same line, the way a Session composer's quote does. The chip
    is as wide as its text, up to a ceiling; past that it clips, and the hover
@@ -7753,6 +7813,17 @@ function formatQuote(text: string): string {
  * @param text - what the user typed.
  * @returns the prompt text, or the typed text alone when nothing is quoted.
  */
+/** Find-bar copy shared by every draft editor. */
+function findLabels(t: Locale): DraftFindLabels {
+  return {
+    placeholder: t('draftFindPlaceholder'),
+    none: t('draftFindNone'),
+    prev: t('draftFindPrev'),
+    next: t('draftFindNext'),
+    close: t('draftFindClose'),
+  }
+}
+
 function composeQuoted(quotes: readonly QuoteDraft[], text: string): string {
   const body = text.trim()
   if (quotes.length === 0) return body
@@ -8102,6 +8173,7 @@ function QuestionSteps(props: {
         boxClassName="db-input-box"
         minHeight={38}
         removeQuoteLabel={t('quoteRemove')}
+        find={findLabels(t)}
         onChange={value => setCustom(previous => ({ ...previous, [current.id]: value }))}
         onSubmit={() => { if (last) submit() }}
       />
@@ -11230,6 +11302,7 @@ function ThreadCard(props: {
               className="db-input db-ta"
               boxClassName="db-input-box"
               minHeight={62}
+              find={findLabels(t)}
               onChange={(value, paragraph) => {
                 setReplyText(value)
                 replyTriggers.scan(paragraph)
@@ -13394,6 +13467,7 @@ function Composer(props: {
           boxClassName="db-input-box is-flush"
           minHeight={52}
           removeQuoteLabel={t('quoteRemove')}
+          find={findLabels(t)}
           onChange={(value, paragraph) => {
             setText(value)
             // A candidate token can only be typed in the paragraph being

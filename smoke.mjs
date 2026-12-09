@@ -838,6 +838,8 @@ function interpolate(key, params) {
     handoffPreviewHint: '这段内容会放在新会话最前面，后面接你写的任务；可以直接改。',
     handoffPreviewReset: '按源会话重新生成', handoffNeedReady: '交接还没准备好，不能发送',
     emptyFiledTitle: '任务都收纳好了', emptyFiledBody: '已收纳的任务在上面的工作区文件夹里',
+    draftFindPlaceholder: '在草稿里查找…', draftFindNone: '无结果',
+    draftFindPrev: '上一处', draftFindNext: '下一处', draftFindClose: '关闭查找',
   }
   const template = dict[key] ?? key
   return template.replace(/\{(\w+)\}/g, (_m, name) => String(params?.[name] ?? `{${name}}`))
@@ -1111,6 +1113,43 @@ await click(modeButton('新开'))
 await typeIntoEditor(composerTextarea(), '')
 expect(await typeKeystroke(composerTextarea(), 'x'), 'the composer should handle the browser typing command')
 expect(composerValue() === 'x', `a keystroke should reach the draft, saw ${JSON.stringify(composerValue())}`)
+await typeIntoEditor(composerTextarea(), '')
+
+// 0b. A draft can be searched. Cmd/Ctrl+F opens a bar over the box, the counter
+// follows the query, Enter and Shift+Enter step through matches with wraparound,
+// and Escape closes it.
+const findInput = () => document.querySelector('.db-find-input')
+const findCount = () => document.querySelector('.db-find-count')?.textContent ?? ''
+const setFindQuery = async (value) => {
+  // jsdom's dispatched `input` events do not reach React's onChange; this is the
+  // same synthetic path the rest of the harness uses for controlled fields.
+  await act(async () => { Simulate.change(findInput(), { target: { value } }) })
+  await flush()
+}
+const pressFind = async (key, shiftKey = false) => {
+  await act(async () => {
+    findInput().dispatchEvent(new window.KeyboardEvent('keydown', { key, shiftKey, bubbles: true }))
+  })
+  await flush()
+}
+await typeIntoEditor(composerTextarea(), 'alpha beta alpha')
+await act(async () => {
+  composerTextarea().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'f', metaKey: true, bubbles: true }))
+})
+await flush()
+expect(findInput() !== null, 'Cmd+F should open the draft find bar')
+await setFindQuery('alpha')
+expect(findCount() === '1/2', `the counter should show 1/2, saw ${JSON.stringify(findCount())}`)
+await pressFind('Enter')
+expect(findCount() === '2/2', `Enter should step to the second match, saw ${JSON.stringify(findCount())}`)
+await pressFind('Enter')
+expect(findCount() === '1/2', `Enter should wrap around, saw ${JSON.stringify(findCount())}`)
+await pressFind('Enter', true)
+expect(findCount() === '2/2', `Shift+Enter should step back, saw ${JSON.stringify(findCount())}`)
+await setFindQuery('gamma')
+expect(findCount() === '无结果', `a missing query should say so, saw ${JSON.stringify(findCount())}`)
+await pressFind('Escape')
+expect(findInput() === null, 'Escape should close the draft find bar')
 await typeIntoEditor(composerTextarea(), '')
 
 // 0a. A workspace card only targets its workspace; the feed keeps every workspace.
