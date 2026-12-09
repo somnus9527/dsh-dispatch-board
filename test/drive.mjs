@@ -1,0 +1,287 @@
+/**
+ * Drive the browser module in jsdom.
+ *
+ * `test/browser.test.mjs` covers pure functions; this covers the wiring that
+ * unit tests cannot see — a bound action table, the toolbar's controls, the
+ * address bar's suggestions, guest attachment, and both resize gestures. It
+ * builds the module on its own so the React tree is exercised exactly as the
+ * plugin bundle ships it, then clicks every control a user would.
+ *
+ * Run with `pnpm run test:drive`. It is not part of `pnpm test`: it needs a
+ * bundler pass and a jsdom mount.
+ */
+import { execFileSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const plugin = join(here, '..')
+const checkout = join(plugin, '..', '..')
+const requireFromUi = createRequire(join(checkout, 'packages/client/ui-schedule/package.json'))
+const { JSDOM } = requireFromUi('jsdom')
+const React = requireFromUi('react')
+const ReactDOM = requireFromUi('react-dom')
+const ReactDOMClient = requireFromUi('react-dom/client')
+const { Simulate } = requireFromUi('react-dom/test-utils')
+
+/** Fail the run with the observed value. */
+function expect(condition, message, actual) {
+  if (condition) return
+  throw new Error(`${message}${actual === undefined ? '' : ` (got ${JSON.stringify(actual)})`}`)
+}
+
+// -- build the module ------------------------------------------------------
+
+const work = join(plugin, 'build', 'drive')
+mkdirSync(work, { recursive: true })
+const config = join(work, 'tsdown.config.mjs')
+writeFileSync(config, `export default {
+  entry: [${JSON.stringify(join(plugin, 'src/browser/index.ts'))}],
+  outDir: ${JSON.stringify(join(work, 'out'))},
+  format: 'cjs',
+  platform: 'browser',
+  target: 'es2022',
+  dts: false,
+  clean: true,
+  minify: false,
+  deps: {
+    neverBundle: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime'],
+    alwaysBundle: [],
+  },
+  inputOptions: { resolve: { conditionNames: ['production', 'browser', 'import', 'default'] } },
+  logLevel: 'warn',
+}
+`)
+const tsdown = process.env.DSH_TSDWN || join(checkout, 'node_modules', '.bin', 'tsdown')
+execFileSync(tsdown, ['-c', config], { stdio: 'inherit', cwd: checkout })
+
+// -- a page that behaves like Electron's webview ---------------------------
+
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/', pretendToBeVisual: true })
+const { window } = dom
+for (const key of ['document', 'localStorage', 'HTMLElement', 'HTMLInputElement', 'Element', 'Node', 'Event',
+  'MouseEvent', 'File', 'Blob', 'FileReader', 'MutationObserver', 'getComputedStyle',
+  'requestAnimationFrame', 'cancelAnimationFrame']) {
+  try { globalThis[key] = window[key] } catch { Object.defineProperty(globalThis, key, { value: window[key], configurable: true }) }
+}
+globalThis.window = window
+Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true })
+globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+// React's legacy input path probes these on the focused element.
+window.Element.prototype.attachEvent = function () {}
+window.Element.prototype.detachEvent = function () {}
+
+const realCreate = document.createElement.bind(document)
+document.createElement = (name, ...rest) => {
+  const element = realCreate(name, ...rest)
+  if (String(name).toLowerCase() !== 'webview') return element
+  let url = 'about:blank'
+  Object.assign(element, {
+    loadURL: async (next) => { url = next },
+    getURL: () => url,
+    getTitle: () => 'Fake page',
+    canGoBack: () => false,
+    canGoForward: () => false,
+    goBack() {}, goForward() {},
+    reload() { stats.reloads += 1 },
+    stop() {},
+    isLoading: () => false,
+    executeJavaScript: async () => null,
+    setZoomFactor(factor) { stats.zooms.push(factor) },
+    findInPage: () => 1,
+    stopFindInPage() {},
+    capturePage: async () => ({ toDataURL: () => 'data:image/png;base64,AAA' }),
+    clearHistory() {},
+  })
+  return element
+}
+
+const stats = { reloads: 0, zooms: [], acquired: [], released: [] }
+window.dshDesktop = {
+  browser: {
+    acquire: async () => {
+      const lease = `lease-${stats.acquired.length + 1}`
+      stats.acquired.push(lease)
+      return { lease, partition: `part-${lease}` }
+    },
+    release: async (lease) => { stats.released.push(lease) },
+    onOpenRequested: () => () => {},
+  },
+}
+window.localStorage.setItem('db-browser.history.v1', JSON.stringify([
+  { url: 'https://example.com/docs', title: 'Example docs', at: Date.now() },
+  { url: 'https://example.org/start', title: 'Org start', at: Date.now() - 1000 },
+]))
+
+const modules = {
+  react: React,
+  'react-dom': ReactDOM,
+  'react-dom/client': ReactDOMClient,
+  'react/jsx-runtime': requireFromUi('react/jsx-runtime'),
+}
+const bundle = { exports: {} }
+new Function('require', 'module', 'exports', readFileSync(join(work, 'out', 'index.cjs'), 'utf8'))(
+  (id) => {
+    if (!(id in modules)) throw new Error(`unexpected module: ${id}`)
+    return modules[id]
+  },
+  bundle,
+  bundle.exports,
+)
+const { createBrowser } = bundle.exports
+
+// -- helpers ---------------------------------------------------------------
+
+const tick = async (ms = 40) => { await new Promise(resolve => setTimeout(resolve, ms)) }
+const button = (title) => [...document.querySelectorAll('.dbb-chrome button')].find(node => node.getAttribute('title') === title)
+const click = async (node) => {
+  expect(node !== undefined && node !== null, 'a control to click')
+  node.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+  await tick()
+}
+const pointer = (node, type, x, y) => node.dispatchEvent(new window.MouseEvent(type, { bubbles: true, clientX: x, clientY: y }))
+/** Type into a controlled input the way a user does, through React's change event. */
+const type = async (node, value) => {
+  node.focus()
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(node, value)
+  Simulate.change(node)
+  await tick(60)
+}
+
+const results = []
+const check = (name, fn) => { fn(); results.push(name) }
+
+const browser = createBrowser({ t: (key) => key, selectPanel: () => { stats.selected = true } })
+
+// -- availability and mount ------------------------------------------------
+
+check('a fake desktop bridge makes the browser available', () => {
+  expect(browser.available() === true, 'available() with a bridge')
+  expect(browser.get().open === false, 'a fresh browser is hidden')
+})
+
+browser.open('float')
+browser.place({ left: 20, top: 20, width: 460, height: 320 })
+await tick(60)
+check('opening mounts the carrier and one tab', () => {
+  expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === true, 'visible carrier')
+  expect(document.querySelectorAll('.dbb-tab').length === 1, 'one tab', document.querySelectorAll('.dbb-tab').length)
+  expect(document.querySelectorAll('.dbb-chrome button').length > 10, 'toolbar rendered')
+})
+
+// -- the regression that shipped broken: detached action methods ------------
+
+await click(button('browserNewTab'))
+check('new tab works from a bound action', () => {
+  expect(document.querySelectorAll('.dbb-tab').length === 2, 'two tabs', document.querySelectorAll('.dbb-tab').length)
+})
+
+// -- address bar -----------------------------------------------------------
+
+await type(document.querySelector('.dbb-address'), 'exa')
+check('typing offers history matches and the typed address', () => {
+  const rows = document.querySelectorAll('.dbb-suggest-row')
+  expect(rows.length === 3, 'three suggestions', rows.length)
+  expect(document.querySelector('.dbb-suggest-title')?.textContent === 'browserGoTo', 'the typed address comes first')
+})
+
+const second = [...document.querySelectorAll('.dbb-suggest-row')][1]
+second.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }))
+await tick(80)
+check('picking a suggestion attaches a guest', () => {
+  const page = document.querySelector('webview')
+  expect(page !== null, 'a guest element')
+  expect(String(page.getAttribute('src')).startsWith('about:blank#') === true, 'the bootstrap document', page.getAttribute('src'))
+  expect(browser.get().tabSet.tabs.some(tab => tab.url === 'https://example.com/docs'), 'the tab took the suggestion')
+})
+
+await type(document.querySelector('.dbb-address'), 'news.ycombinator.com')
+document.querySelector('.dbb-address').form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+await tick(60)
+check('a bare host resolves to https in the bar', () => {
+  expect(document.querySelector('.dbb-address').value === 'https://news.ycombinator.com/', 'the resolved address', document.querySelector('.dbb-address').value)
+})
+
+// -- toolbar controls ------------------------------------------------------
+
+await click(button('browserZoomIn'))
+check('zoom reaches the page and the label', () => {
+  expect(stats.zooms.includes(1.1) === true, 'the guest was zoomed', stats.zooms)
+  expect(document.querySelector('.dbb-zoom')?.textContent === '110%', 'the label', document.querySelector('.dbb-zoom')?.textContent)
+})
+
+await click(button('browserBookmark'))
+check('bookmark toggles on', () => {
+  expect(String(button('browserBookmark')?.className).includes('is-on') === true, 'the star is on')
+})
+
+await click(button('browserLibrary'))
+check('the library opens as a popover with rows', () => {
+  expect(document.querySelector('.dbb-pop') !== null, 'a popover')
+  expect(document.querySelectorAll('.dbb-pop-row').length === 2, 'two history rows', document.querySelectorAll('.dbb-pop-row').length)
+})
+await click(button('browserLibrary'))
+
+// -- resize: both forms ----------------------------------------------------
+
+const beforeEdge = { ...browser.get().float }
+pointer(document.querySelector('.dbb-edge.is-e'), 'pointerdown', 400, 200)
+pointer(window, 'pointermove', 470, 200)
+pointer(window, 'pointerup', 470, 200)
+await tick()
+check('the floating window resizes from its east edge', () => {
+  expect(browser.get().float.width === beforeEdge.width + 70, 'width grew by the pointer delta', browser.get().float.width)
+})
+
+const beforeMove = { ...browser.get().float }
+pointer(document.querySelector('.dbb-drag'), 'pointerdown', 300, 100)
+pointer(window, 'pointermove', 260, 90)
+pointer(window, 'pointerup', 260, 90)
+await tick()
+check('the floating window moves from its drag band', () => {
+  expect(browser.get().float.left === beforeMove.left - 40, 'left followed the pointer', browser.get().float.left)
+})
+
+await click(button('browserSplit'))
+await tick(900)
+check('the docked form offers a west edge', () => {
+  expect(browser.get().mode === 'split', 'the docked form', browser.get().mode)
+  expect(document.querySelector('.dbb-edge.is-split') !== null, 'a dock handle')
+})
+const splitBefore = browser.get().splitWidth
+pointer(document.querySelector('.dbb-edge.is-split'), 'pointerdown', 800, 300)
+pointer(window, 'pointermove', 700, 300)
+pointer(window, 'pointerup', 700, 300)
+await tick()
+check('the docked column resizes from its west edge', () => {
+  expect(browser.get().splitWidth !== splitBefore, 'the width changed', browser.get().splitWidth)
+  expect(browser.get().splitWidth !== null, 'a width is recorded')
+})
+
+// -- close, and leases -----------------------------------------------------
+
+await click(button('browserHide'))
+check('closing hides the carrier and keeps the page alive', () => {
+  expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === false, 'hidden carrier')
+  expect(browser.get().open === false, 'the store says closed')
+  expect(document.querySelectorAll('webview').length >= 1, 'the guest is still attached')
+})
+
+// The tab with a page is the one holding a lease; the blank tab never had one.
+const loaded = browser.get().tabSet.tabs.find(tab => tab.url.length > 0)
+expect(loaded !== undefined, 'a tab with a page')
+browser.closeTab(loaded.id)
+await tick(60)
+check('closing a loaded tab releases its lease', () => {
+  expect(stats.released.length >= 1, 'a lease was released', stats.released)
+  expect(stats.released.includes(stats.acquired[0]) === true, 'the right lease', stats.released)
+})
+
+browser.dispose()
+check('dispose removes the carrier', () => {
+  expect(document.querySelector('.dbb-frame') === null, 'no carrier left')
+})
+
+console.log(JSON.stringify({ ok: true, checks: results, leases: stats.acquired.length, released: stats.released.length }, null, 2))

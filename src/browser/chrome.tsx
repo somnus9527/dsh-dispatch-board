@@ -4,27 +4,42 @@
  * It is not a panel slot: the board panel unmounts when the user opens a
  * Session, and the toolbar must keep working from the floating window there.
  * Every control reads the plugin store and calls one action, so the chrome
- * itself holds no browser state beyond which popover is open.
+ * itself holds no browser state beyond the address text, the open popover, and
+ * the highlighted suggestion.
  */
 import * as React from 'react'
 import * as ReactDOM from 'react-dom'
-import type { BrowserActions, ChromeProps, ResizeCorner } from './actions.ts'
+import type { BrowserActions, ChromeProps, DragMode, ResizeCorner } from './actions.ts'
 import { activeTabOf, clampZoom, MAX_ZOOM, MIN_ZOOM, tabTitle } from './tabs.ts'
-import { displayAddress } from './url.ts'
+import { displayAddress, normalizeAddress } from './url.ts'
 
-const { useEffect, useRef, useState, useSyncExternalStore } = React
+const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
+
+export type { BrowserActions, ChromeProps, DragMode, ResizeCorner }
 
 /**
  * Portal into the page host.
  *
- * The error, start, and loading surfaces belong over the page, not over the
- * toolbar they would otherwise block. A shell without `createPortal` keeps the
- * toolbar and drops those surfaces rather than covering its own controls.
+ * Error, start, and loading surfaces belong over the page, not over the toolbar
+ * they would otherwise block. A shell without `createPortal` keeps the toolbar
+ * and drops those surfaces rather than covering its own controls.
  */
 const createPortal: typeof ReactDOM.createPortal | null =
   typeof ReactDOM.createPortal === 'function' ? ReactDOM.createPortal : null
 
-export type { BrowserActions, ChromeProps, ResizeCorner }
+/**
+ * Render into a container when both the portal and the container exist.
+ * @param container - target element, or `null` when the carrier has none.
+ * @param node - children to render there.
+ * @returns the portalled node, or `null`.
+ */
+function portalInto(container: Element | null, node: React.ReactNode): React.ReactNode {
+  if (container === null || createPortal === null) return null
+  return createPortal(node, container)
+}
+
+/** Suggestions the address bar offers at once. */
+const SUGGEST_LIMIT = 6
 
 /** One icon path set, drawn at 14px. */
 function Glyph({ name }: { name: string }): React.ReactElement {
@@ -75,6 +90,52 @@ function IconButton(props: {
   )
 }
 
+/** One address-bar suggestion. */
+interface Suggestion {
+  readonly url: string
+  readonly title: string
+  /** `direct` is the address the user typed, `entry` comes from history or bookmarks. */
+  readonly kind: 'direct' | 'entry'
+}
+
+/**
+ * Build suggestions for the text in the address bar.
+ *
+ * A typed address that resolves to http(s) is always the first row, so pressing
+ * Enter twice is the same thing as pressing it once. Rows below come from
+ * history and bookmarks, newest first, matched on host, path, or title.
+ * @param typed - current address-bar text.
+ * @param history - visited pages, newest first.
+ * @param bookmarks - saved pages, newest first.
+ * @returns up to {@link SUGGEST_LIMIT} rows.
+ */
+function suggestionsFor(
+  typed: string,
+  history: ReadonlyArray<{ url: string; title: string }>,
+  bookmarks: ReadonlyArray<{ url: string; title: string }>,
+): Suggestion[] {
+  const rows: Suggestion[] = []
+  const seen = new Set<string>()
+  const direct = normalizeAddress(typed)
+  if (direct !== null) {
+    rows.push({ url: direct, title: '', kind: 'direct' })
+    seen.add(direct)
+  }
+  const needle = typed.trim().toLowerCase()
+  if (needle.length > 0) {
+    for (const entry of [...bookmarks, ...history]) {
+      if (rows.length >= SUGGEST_LIMIT) break
+      if (seen.has(entry.url)) continue
+      const url = entry.url.toLowerCase()
+      const title = entry.title.toLowerCase()
+      if (!url.includes(needle) && !title.includes(needle)) continue
+      rows.push({ url: entry.url, title: entry.title, kind: 'entry' })
+      seen.add(entry.url)
+    }
+  }
+  return rows
+}
+
 /**
  * The toolbar tree.
  * @param props - store access, dictionary, and every action the controls invoke.
@@ -85,30 +146,43 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
   const state = useSyncExternalStore(props.subscribe, props.get)
   const tab = activeTabOf(state.tabSet)
   const [menu, setMenu] = useState<'history' | 'bookmarks' | null>(null)
+  const [typed, setTyped] = useState('')
+  const [focused, setFocused] = useState(false)
+  const [cursor, setCursor] = useState(0)
   const input = useRef<HTMLInputElement | null>(null)
 
   const address = tab?.url ?? ''
+  const committed = address.length > 0 ? address : ''
 
-  // The bar shows the committed address. It yields while the user is typing in
-  // it, and resets when the active tab changes.
+  // The bar shows the committed address in full, scheme included: a typed host
+  // is rewritten to `https://…` as soon as the page starts loading.
   useEffect(() => {
-    const node = input.current
-    if (node === null) return
-    if (document.activeElement === node) return
-    const next = address.length > 0 ? displayAddress(address) : ''
-    if (node.value !== next) node.value = next
-  }, [address, tab?.id])
+    if (focused) return
+    setTyped(committed)
+    setCursor(0)
+  }, [committed, focused, tab?.id])
 
-  // A tab that changes closes the popover: it lists pages, not this one.
-  useEffect(() => { setMenu(null) }, [tab?.id])
+  const rows = useMemo(
+    () => (focused ? suggestionsFor(typed, state.history, state.bookmarks) : []),
+    [focused, typed, state.history, state.bookmarks],
+  )
+  const openRow = focused && rows.length > 0 && typed.trim() !== committed
+
+  const commitAddress = useCallback((value: string) => {
+    actions.navigate(value)
+    setFocused(false)
+    setMenu(null)
+    input.current?.blur()
+  }, [actions])
 
   const annotation = state.annotation
   const zoom = tab?.zoom ?? 1
   const busy = tab?.loading === true
   const failed = (tab?.error ?? '').length > 0
   const startPage = tab !== undefined && address.length === 0 && !failed
-  // Page-area surfaces: they sit in the page host so the toolbar stays clickable.
-  const overlay = createPortal === null || props.portal === null ? null : createPortal(
+  const bookmarkedNow = address.length > 0 && state.bookmarks.some(item => item.url === address)
+
+  const overlay = portalInto(props.portal,
     <>
       {startPage ? (
         <div className="dbb-error">
@@ -121,22 +195,37 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
           <div className="dbb-error-title">{t('browserFailTitle')}</div>
           <div className="dbb-error-detail">{tab?.error}</div>
           <div className="dbb-error-actions">
-            <button type="button" className="dbb-btn is-primary" onClick={actions.reload}>{t('browserRetry')}</button>
-            <button type="button" className="dbb-btn" onClick={actions.rebuild}>{t('browserRebuild')}</button>
+            <button type="button" className="dbb-btn is-primary" onClick={() => actions.reload()}>{t('browserRetry')}</button>
+            <button type="button" className="dbb-btn" onClick={() => actions.rebuild()}>{t('browserRebuild')}</button>
           </div>
         </div>
       ) : null}
       {busy && !failed ? <div className="dbb-loading" aria-hidden /> : null}
+    </>,
+  )
+
+  // Resize handles live in the frame overlay, above the guest surface.
+  const handles = portalInto(props.overlay,
+    <>
+      {state.mode === 'split' ? (
+        <div
+          className="dbb-edge is-split"
+          onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'west') }}
+        />
+      ) : null}
       {state.mode === 'float' ? (
         <>
-          <div className="dbb-grip is-nw" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'nw') }} />
-          <div className="dbb-grip is-ne" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'ne') }} />
-          <div className="dbb-grip is-sw" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'sw') }} />
-          <div className="dbb-grip is-se" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'se') }} />
+          <div className="dbb-edge is-n" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'north') }} />
+          <div className="dbb-edge is-s" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'south') }} />
+          <div className="dbb-edge is-w" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'west') }} />
+          <div className="dbb-edge is-e" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'east') }} />
+          <div className="dbb-corner is-nw" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'nw') }} />
+          <div className="dbb-corner is-ne" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'ne') }} />
+          <div className="dbb-corner is-sw" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'sw') }} />
+          <div className="dbb-corner is-se" onPointerDown={(event) => { event.preventDefault(); actions.beginDrag(event, 'se') }} />
         </>
       ) : null}
     </>,
-    props.portal,
   )
 
   const tabNodes = state.tabSet.tabs.map((item) => {
@@ -165,11 +254,14 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
     )
   })
 
+  const library = menu === 'history' ? state.history : state.bookmarks
+
   return (
     <>
+      {handles}
       <div className="dbb-tabs">
         {tabNodes}
-        <button type="button" className="dbb-tab-add" title={t('browserNewTab')} aria-label={t('browserNewTab')} onClick={actions.newTab}>
+        <button type="button" className="dbb-tab-add" title={t('browserNewTab')} aria-label={t('browserNewTab')} onClick={() => actions.newTab()}>
           <Glyph name="plus" />
         </button>
         <div
@@ -184,50 +276,91 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
         <div className="dbb-top">
           <IconButton name="split" title={t('browserSplit')} on={state.mode === 'split'} onClick={() => actions.setMode('split')} />
           <IconButton name="float" title={t('browserFloat')} on={state.mode === 'float'} onClick={() => actions.setMode('float')} />
-          <IconButton name="close" title={t('browserHide')} onClick={actions.hide} />
+          <IconButton name="close" title={t('browserHide')} onClick={() => actions.hide()} />
         </div>
       </div>
 
       <div className="dbb-nav">
-        <IconButton name="back" title={t('browserBack')} disabled={tab?.canGoBack !== true} onClick={actions.back} />
-        <IconButton name="forward" title={t('browserForward')} disabled={tab?.canGoForward !== true} onClick={actions.forward} />
+        <IconButton name="back" title={t('browserBack')} disabled={tab?.canGoBack !== true} onClick={() => actions.back()} />
+        <IconButton name="forward" title={t('browserForward')} disabled={tab?.canGoForward !== true} onClick={() => actions.forward()} />
         <IconButton
           name={busy ? 'stop' : 'reload'}
           title={busy ? t('browserStop') : t('browserReload')}
-          onClick={busy ? actions.stop : actions.reload}
+          onClick={() => (busy ? actions.stop() : actions.reload())}
         />
-        <form
-          className="dbb-address-form"
-          onSubmit={(event) => {
-            event.preventDefault()
-            const node = input.current
-            if (node === null) return
-            actions.navigate(node.value)
-            node.blur()
-          }}
-        >
-          <input
-            ref={input}
-            key={tab?.id ?? 'none'}
-            className="dbb-address"
-            type="text"
-            spellCheck={false}
-            autoComplete="off"
-            placeholder={t('browserAddressPlaceholder')}
-            defaultValue={displayAddress(address)}
-            aria-label={t('browserAddress')}
-            onKeyDown={(event) => {
-              if (event.key !== 'Escape') return
+        <div className="dbb-address-wrap">
+          <form
+            className="dbb-address-form"
+            onSubmit={(event) => {
               event.preventDefault()
-              const node = input.current
-              if (node !== null) {
-                node.value = displayAddress(address)
-                node.blur()
-              }
+              const pick = openRow ? rows[Math.min(cursor, rows.length - 1)] : undefined
+              commitAddress(pick === undefined ? typed : pick.url)
             }}
-          />
-        </form>
-        <IconButton name="find" title={t('browserFind')} on={state.find.open} onClick={actions.toggleFind} />
+          >
+            <input
+              ref={input}
+              className="dbb-address"
+              type="text"
+              spellCheck={false}
+              autoComplete="off"
+              placeholder={t('browserAddressPlaceholder')}
+              aria-label={t('browserAddress')}
+              value={typed}
+              onChange={(event) => { setTyped(event.target.value); setCursor(0) }}
+              onFocus={() => {
+                setFocused(true)
+                setMenu(null)
+                // Selecting the whole address is what makes typing replace it;
+                // the frame delay lets the browser place the caret first.
+                window.requestAnimationFrame(() => input.current?.select())
+              }}
+              onBlur={() => { setFocused(false); setCursor(0) }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setFocused(false)
+                  setTyped(committed)
+                  input.current?.blur()
+                  return
+                }
+                if (!openRow) return
+                if (event.key === 'ArrowDown') {
+                  event.preventDefault()
+                  setCursor(value => (value + 1) % rows.length)
+                  return
+                }
+                if (event.key === 'ArrowUp') {
+                  event.preventDefault()
+                  setCursor(value => (value - 1 + rows.length) % rows.length)
+                }
+              }}
+            />
+          </form>
+          {openRow ? (
+            <div className="dbb-suggest" role="listbox">
+              {rows.map((row, index) => (
+                <div
+                  key={`${row.kind}:${row.url}`}
+                  role="option"
+                  aria-selected={index === cursor}
+                  className={`dbb-suggest-row${index === cursor ? ' is-active' : ''}`}
+                  onMouseDown={(event) => {
+                    // Keep the input focused so the blur handler does not clear the list first.
+                    event.preventDefault()
+                    commitAddress(row.url)
+                  }}
+                  onMouseEnter={() => setCursor(index)}
+                >
+                  <span className="dbb-suggest-title">
+                    {row.kind === 'direct' ? t('browserGoTo') : (row.title.length > 0 ? row.title : displayAddress(row.url))}
+                  </span>
+                  <span className="dbb-suggest-url">{displayAddress(row.url)}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+        <IconButton name="find" title={t('browserFind')} on={state.find.open} onClick={() => actions.toggleFind()} />
         <IconButton name="zoomOut" title={t('browserZoomOut')} disabled={zoom <= MIN_ZOOM} onClick={() => actions.setZoom(clampZoom(zoom - 0.1))} />
         <button type="button" className="dbb-zoom" title={t('browserZoomReset')} onClick={() => actions.setZoom(1)}>
           {Math.round(zoom * 100)}%
@@ -238,15 +371,54 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
           name="mark"
           title={annotation.running ? t('browserAnnotateExit') : t('browserAnnotate')}
           on={annotation.running}
-          onClick={annotation.running ? actions.stopAnnotation : actions.startAnnotation}
+          onClick={() => (annotation.running ? actions.stopAnnotation() : actions.startAnnotation())}
         />
-        <IconButton
-          name="star"
-          title={t('browserBookmark')}
-          on={address.length > 0 && state.bookmarks.some(item => item.url === address)}
-          onClick={actions.toggleBookmark}
-        />
-        <IconButton name="clock" title={t('browserLibrary')} on={menu !== null} onClick={() => setMenu(menu === null ? 'history' : null)} />
+        <IconButton name="star" title={t('browserBookmark')} on={bookmarkedNow} onClick={() => actions.toggleBookmark()} />
+        <div className="dbb-anchor">
+          <IconButton name="clock" title={t('browserLibrary')} on={menu !== null} onClick={() => setMenu(menu === null ? 'history' : null)} />
+          {menu !== null ? (
+            <div className="dbb-pop" role="dialog" aria-label={t('browserLibrary')}>
+              <div className="dbb-pop-head">
+                <div className="dbb-pop-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={menu === 'history'}
+                    className={`dbb-pop-tab${menu === 'history' ? ' is-active' : ''}`}
+                    onClick={() => setMenu('history')}
+                  >{t('browserHistory')}</button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={menu === 'bookmarks'}
+                    className={`dbb-pop-tab${menu === 'bookmarks' ? ' is-active' : ''}`}
+                    onClick={() => setMenu('bookmarks')}
+                  >{t('browserBookmarks')}</button>
+                </div>
+                {menu === 'history' && state.history.length > 0 ? (
+                  <button type="button" className="dbb-pop-clear" onClick={() => actions.clearHistory()}>
+                    {t('browserClearHistory')}
+                  </button>
+                ) : null}
+              </div>
+              <div className="dbb-pop-list">
+                {library.length === 0 ? (
+                  <div className="dbb-pop-empty">{menu === 'history' ? t('browserEmptyHistory') : t('browserEmptyBookmarks')}</div>
+                ) : library.slice(0, 80).map(item => (
+                  <button
+                    key={`${menu}:${item.url}`}
+                    type="button"
+                    className="dbb-pop-row"
+                    onClick={() => { actions.pull(item.url); setMenu(null) }}
+                  >
+                    <span className="dbb-pop-title">{item.title.length > 0 ? item.title : displayAddress(item.url)}</span>
+                    <span className="dbb-pop-url">{displayAddress(item.url)}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
       </div>
 
       {state.find.open ? (
@@ -270,7 +442,7 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
           </span>
           <IconButton name="back" title={t('browserFindPrev')} disabled={state.find.matches === 0} onClick={() => actions.findNext(false)} />
           <IconButton name="forward" title={t('browserFindNext')} disabled={state.find.matches === 0} onClick={() => actions.findNext(true)} />
-          <IconButton name="close" title={t('browserFindClose')} onClick={actions.closeFind} />
+          <IconButton name="close" title={t('browserFindClose')} onClick={() => actions.closeFind()} />
         </div>
       ) : null}
 
@@ -284,8 +456,8 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
               {item.label}
             </button>
           ))}
-          <button type="button" className="dbb-notice-action" onClick={actions.dropPending}>{t('browserPendingDrop')}</button>
-          {annotation.pending.file !== null ? <span className="dbb-menu-url">{t('browserPendingShot')}</span> : null}
+          <button type="button" className="dbb-notice-action" onClick={() => actions.dropPending()}>{t('browserPendingDrop')}</button>
+          {annotation.pending.file !== null ? <span className="dbb-pop-url">{t('browserPendingShot')}</span> : null}
         </div>
       ) : null}
 
@@ -295,38 +467,6 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
           <button type="button" className="dbb-notice-action" onClick={() => actions.dismissNotice(state.notice === null ? 0 : state.notice.id)}>
             {t('browserNoticeOk')}
           </button>
-        </div>
-      ) : null}
-
-      {menu !== null ? (
-        <div className="dbb-menu" role="menu">
-          <div className="dbb-menu-head">
-            <span>
-              <button type="button" className={`dbb-menu-clear${menu === 'history' ? ' is-on' : ''}`} onClick={() => setMenu('history')}>
-                {t('browserHistory')}
-              </button>
-              {' · '}
-              <button type="button" className={`dbb-menu-clear${menu === 'bookmarks' ? ' is-on' : ''}`} onClick={() => setMenu('bookmarks')}>
-                {t('browserBookmarks')}
-              </button>
-            </span>
-            {menu === 'history' && state.history.length > 0 ? (
-              <button type="button" className="dbb-menu-clear" onClick={actions.clearHistory}>{t('browserClearHistory')}</button>
-            ) : null}
-          </div>
-          {(menu === 'history' ? state.history : state.bookmarks).length === 0 ? (
-            <div className="dbb-menu-empty">{menu === 'history' ? t('browserEmptyHistory') : t('browserEmptyBookmarks')}</div>
-          ) : (menu === 'history' ? state.history : state.bookmarks).slice(0, 60).map(item => (
-            <button
-              key={`${menu}:${item.url}`}
-              type="button"
-              className="dbb-menu-row"
-              onClick={() => { actions.pull(item.url); setMenu(null) }}
-            >
-              <span className="dbb-menu-title">{item.title.length > 0 ? item.title : displayAddress(item.url)}</span>
-              <span className="dbb-menu-url">{displayAddress(item.url)}</span>
-            </button>
-          ))}
         </div>
       ) : null}
 

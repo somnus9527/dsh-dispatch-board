@@ -21,6 +21,14 @@ export interface Carrier {
   readonly chrome: HTMLElement
   /** Page host, one child per tab. */
   readonly pages: HTMLElement
+  /**
+   * Frame-level overlay above both hosts.
+   *
+   * Resize handles live here rather than in the page host: a native guest can
+   * paint above its DOM siblings, and a handle that cannot be hit is worse than
+   * no handle.
+   */
+  readonly overlay: HTMLElement
   /** Align and show the container; `null` hides it without touching a guest. */
   place(rect: Rect | null): void
   /** Whether the container is on screen. */
@@ -44,7 +52,9 @@ export function createCarrier(): Carrier {
   chrome.className = 'dbb-chrome'
   const pages = document.createElement('div')
   pages.className = 'dbb-pages'
-  frame.append(chrome, pages)
+  const overlay = document.createElement('div')
+  overlay.className = 'dbb-overlay'
+  frame.append(chrome, pages, overlay)
   document.body.append(frame)
   let visible = false
   const place = (rect: Rect | null): void => {
@@ -64,11 +74,13 @@ export function createCarrier(): Carrier {
     frame,
     chrome,
     pages,
+    overlay,
     place,
     get visible(): boolean {
       return visible
     },
     dispose() {
+      overlay.replaceChildren()
       pages.replaceChildren()
       frame.remove()
       visible = false

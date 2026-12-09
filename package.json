@@ -56,7 +56,8 @@
     "smoke": "node smoke.mjs",
     "sync:design-skills": "node scripts/sync-design-skills.mjs",
     "check:design-skills": "node scripts/sync-design-skills.mjs --check",
-    "test": "node --test \"test/*.test.mjs\""
+    "test": "node --test \"test/*.test.mjs\"",
+    "test:drive": "node test/drive.mjs"
   },
   "dependencies": {
     "@lexical/history": "0.49.0",

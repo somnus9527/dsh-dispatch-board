@@ -11,8 +11,17 @@ import type { BrowserMode, BrowserState } from './store.ts'
 /** Locale lookup the controller and the toolbar share. */
 export type Translate = (key: string, params?: Record<string, string | number>) => string
 
-/** Corner a resize gesture pulls. */
-export type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se'
+/**
+ * What a pointer gesture on the window does.
+ *
+ * `move` drags the floating window; every other member names the edge or corner
+ * being pulled. In the docked form only `west` is live: it resizes the column
+ * against the task area.
+ */
+export type DragMode = 'move' | 'north' | 'south' | 'east' | 'west' | 'nw' | 'ne' | 'sw' | 'se'
+
+/** Edges and corners, kept for call sites that only resize. */
+export type ResizeCorner = Exclude<DragMode, 'move'>
 
 /** Everything the chrome can ask the controller to do. */
 export interface BrowserActions {
@@ -45,11 +54,11 @@ export interface BrowserActions {
   dropPending(): void
   dismissNotice(id: number): void
   /**
-   * Start moving or resizing the floating window.
+   * Start moving or resizing the window.
    * @param event - the pointer that started the gesture.
-   * @param mode - `move`, or the corner being pulled.
+   * @param mode - `move`, or the edge or corner being pulled.
    */
-  beginDrag(event: React.PointerEvent, mode: 'move' | ResizeCorner): void
+  beginDrag(event: React.PointerEvent, mode: DragMode): void
 }
 
 /** Props for the toolbar tree. */
@@ -62,4 +71,6 @@ export interface ChromeProps {
   readonly t: Translate
   /** Page host the page-area surfaces are portalled into, when it exists. */
   readonly portal: Element | null
+  /** Frame overlay above both hosts, where resize handles live. */
+  readonly overlay: Element | null
 }

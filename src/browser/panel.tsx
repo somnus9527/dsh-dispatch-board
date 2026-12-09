@@ -34,8 +34,8 @@ export function useBrowserState(source: { subscribe: (listener: () => void) => (
  * @param props - the host that receives the rectangle.
  * @returns the placeholder element.
  */
-export function BrowserSlot(props: { host: SlotHost; label: string }): React.ReactElement {
-  const { host, label } = props
+export function BrowserSlot(props: { host: SlotHost; label: string; width: number | null }): React.ReactElement {
+  const { host, label, width } = props
   const hostRef = React.useRef<SlotHost>(host)
   hostRef.current = host
   const node = useRef<HTMLDivElement | null>(null)
@@ -58,7 +58,23 @@ export function BrowserSlot(props: { host: SlotHost; label: string }): React.Rea
     }
   }, [])
 
-  return <div className="db-slot" ref={node} aria-label={label} />
+  return (
+    <div
+      className="db-slot"
+      ref={node}
+      aria-label={label}
+      style={width === null ? undefined : { flexBasis: `${width}px` }}
+    />
+  )
+}
+
+/**
+ * Whether a browser state wants the docked column.
+ * @param state - current browser state.
+ * @returns whether the panel should reserve the right column.
+ */
+export function wantsSplit(state: BrowserState): boolean {
+  return state.open && state.mode === 'split'
 }
 
 /**

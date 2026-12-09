@@ -22,7 +22,7 @@ import { BoardInput } from './editor.tsx'
 import type { BoardInputHandle, InlineChip } from './editor.tsx'
 import { createBrowser, browserStyles } from './browser/index.ts'
 import type { Browser } from './browser/index.ts'
-import { BrowserSlot, leaseWorkspace, useBrowserState } from './browser/panel.tsx'
+import { BrowserSlot, leaseWorkspace, useBrowserState, wantsSplit } from './browser/panel.tsx'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -803,6 +803,7 @@ const ZH: Dict = {
   browserPendingDrop: '丢弃',
   browserPendingShot: '含截图',
   browserNoticeOk: '知道了',
+  browserGoTo: '打开此地址',
   browserComposer: '派发框',
   browserReplyTarget: '「{title}」的回复框',
   annotatorTitle: '标注',
@@ -1163,6 +1164,7 @@ const EN: Dict = {
   browserPendingDrop: 'Discard',
   browserPendingShot: 'with screenshot',
   browserNoticeOk: 'Got it',
+  browserGoTo: 'Open this address',
   browserComposer: 'composer',
   browserReplyTarget: 'the reply box on “{title}”',
   annotatorTitle: 'Annotation',
@@ -14313,8 +14315,8 @@ function Panel(props: any) {
             />
           ) : null}
         </div>
-        {browserState.open && browserState.mode === 'split' ? (
-          <BrowserSlot host={runtime.browser} label={t('browser')} />
+        {wantsSplit(browserState) ? (
+          <BrowserSlot host={runtime.browser} label={t('browser')} width={browserState.splitWidth} />
         ) : null}
       </div>
     </div>

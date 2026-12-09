@@ -14,19 +14,40 @@ export const MAX_ADDRESS_CHARS = 2048
 const BOOTSTRAP_PREFIX = 'about:blank#'
 
 /**
+ * Whether a bare host is almost certainly a local plain-HTTP service.
+ *
+ * `localhost`, loopback and link-local addresses, and `.local` names rarely
+ * serve TLS, and an `https://` guess there fails with a certificate error the
+ * user cannot act on.
+ * @param text - address-bar text without a scheme.
+ * @returns whether `http://` should be tried instead of `https://`.
+ */
+function looksLocal(text: string): boolean {
+  const authority = text.split(/[/?#]/, 1)[0] ?? ''
+  // A bracketed IPv6 literal carries its own colons, so it is read whole.
+  const bracketed = /^\[([^\]]+)\]/.exec(authority)
+  const host = (bracketed === null ? authority.split(':', 1)[0] ?? '' : bracketed[1] ?? '').toLowerCase()
+  if (host.length === 0) return false
+  return host === 'localhost' || host === '::1' || host === '0.0.0.0'
+    || host.startsWith('127.') || host.endsWith('.local')
+}
+
+/**
  * Resolve address-bar text into a loadable http(s) URL.
  *
- * Input without an explicit `scheme://` is treated as a bare host and given
- * `https://`, so `example.com` and `localhost:3000` both work. An explicit
- * scheme is kept so `file:`, `javascript:`, and `data:` are refused instead of
- * being rescued by the prefix.
+ * Input without an explicit `scheme://` is treated as a bare host: `https://`
+ * for public names, `http://` for local ones. An explicit scheme is kept so
+ * `file:`, `javascript:`, and `data:` are refused instead of being rescued by
+ * the prefix.
  * @param input - raw address-bar text, with or without a scheme.
  * @returns the absolute URL, or `null` when it is not an http(s) address.
  */
 export function normalizeAddress(input: string): string | null {
   const text = input.trim()
   if (text.length === 0 || text.length > MAX_ADDRESS_CHARS) return null
-  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(text)
+    ? text
+    : `${looksLocal(text) ? 'http' : 'https'}://${text}`
   let url: URL
   try {
     url = new URL(candidate)

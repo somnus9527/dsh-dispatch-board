@@ -78,6 +78,8 @@ export interface BrowserState {
   readonly open: boolean
   readonly mode: BrowserMode
   readonly float: Rect
+  /** Docked column width in pixels; `null` uses the stylesheet's share. */
+  readonly splitWidth: number | null
   readonly tabSet: TabSet
   readonly find: FindState
   readonly annotation: AnnotationState
@@ -132,6 +134,20 @@ export function clampRect(rect: Rect): Rect {
   const left = Math.min(Math.max(rect.left, 8), Math.max(8, width - boxWidth - 8))
   const top = Math.min(Math.max(rect.top, 8), Math.max(8, height - boxHeight - 8))
   return { left: Math.round(left), top: Math.round(top), width: Math.round(boxWidth), height: Math.round(boxHeight) }
+}
+
+/** Narrowest the docked column may be dragged. */
+export const MIN_SPLIT_WIDTH = 280
+
+/**
+ * Keep the docked column inside the window.
+ * @param width - requested width in pixels.
+ * @returns the width clamped to the viewport.
+ */
+export function clampSplitWidth(width: number): number {
+  const viewport = typeof window === 'undefined' ? 1280 : window.innerWidth
+  const ceiling = Math.max(MIN_SPLIT_WIDTH, Math.round(viewport * 0.72))
+  return Math.round(Math.min(Math.max(width, MIN_SPLIT_WIDTH), ceiling))
 }
 
 /**
@@ -227,6 +243,7 @@ export class BrowserStore {
       open: false,
       mode: 'split',
       float: defaultFloatRect(),
+      splitWidth: null,
       tabSet: emptyTabSet(),
       find: { open: false, query: '', matches: 0, active: 0 },
       annotation: { running: false, target: null, pending: null },
@@ -403,7 +420,7 @@ export class BrowserStore {
       clearTimeout(this.timer)
       this.timer = null
     }
-    const { tabSet, mode, float, history, bookmarks } = this.state
+    const { tabSet, mode, float, splitWidth, history, bookmarks } = this.state
     if (tabSet.tabs.length === 0 && history.length === 0 && bookmarks.length === 0) {
       for (const key of [TABS_KEY, PLACEMENT_KEY, HISTORY_KEY, BOOKMARKS_KEY]) this.storage?.removeItem(key)
       return
@@ -412,7 +429,7 @@ export class BrowserStore {
       activeIndex: Math.max(0, tabSet.tabs.findIndex(tab => tab.id === tabSet.activeId)),
       tabs: tabSet.tabs.map(tab => ({ url: tab.url, title: tab.title, workspace: tab.workspace, zoom: tab.zoom })),
     })
-    writeJson(this.storage, PLACEMENT_KEY, { mode, float })
+    writeJson(this.storage, PLACEMENT_KEY, { mode, float, splitWidth })
     writeJson(this.storage, HISTORY_KEY, history)
     writeJson(this.storage, BOOKMARKS_KEY, bookmarks)
   }
@@ -435,17 +452,19 @@ export class BrowserStore {
     if (typeof placement === 'object' && placement !== null) {
       const record = placement as Record<string, unknown>
       const mode: BrowserMode = record.mode === 'float' ? 'float' : 'split'
+      const width = record.splitWidth
+      const splitWidth = typeof width === 'number' && Number.isFinite(width) ? clampSplitWidth(width) : null
       const float = record.float
       if (typeof float === 'object' && float !== null) {
         const box = float as Record<string, unknown>
         const { left, top, width, height } = box
         if ([left, top, width, height].every(value => typeof value === 'number' && Number.isFinite(value))) {
-          this.state = { ...this.state, mode, float: clampRect({ left: left as number, top: top as number, width: width as number, height: height as number }) }
+          this.state = { ...this.state, mode, splitWidth, float: clampRect({ left: left as number, top: top as number, width: width as number, height: height as number }) }
         } else {
-          this.state = { ...this.state, mode }
+          this.state = { ...this.state, mode, splitWidth }
         }
       } else {
-        this.state = { ...this.state, mode }
+        this.state = { ...this.state, mode, splitWidth }
       }
     }
     this.state = {

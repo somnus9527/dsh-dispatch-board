@@ -19,8 +19,17 @@ import { bootstrapLease, displayAddress, isBootstrapDocument, normalizeAddress, 
 test('normalizeAddress accepts bare hosts and both web schemes', () => {
   assert.equal(normalizeAddress('example.com'), 'https://example.com/')
   assert.equal(normalizeAddress('  example.com/a?b=1  '), 'https://example.com/a?b=1')
-  assert.equal(normalizeAddress('localhost:3000'), 'https://localhost:3000/')
   assert.equal(normalizeAddress('HTTP://EXAMPLE.com/x'), 'http://example.com/x')
+})
+
+test('normalizeAddress guesses http for local hosts and https elsewhere', () => {
+  assert.equal(normalizeAddress('localhost:3000'), 'http://localhost:3000/')
+  assert.equal(normalizeAddress('127.0.0.1:8080/x'), 'http://127.0.0.1:8080/x')
+  assert.equal(normalizeAddress('printer.local'), 'http://printer.local/')
+  assert.equal(normalizeAddress('[::1]:3000'), 'http://[::1]:3000/')
+  assert.equal(normalizeAddress('intranet.example'), 'https://intranet.example/')
+  // An explicit scheme is never overridden by the local guess.
+  assert.equal(normalizeAddress('https://localhost:3000/'), 'https://localhost:3000/')
 })
 
 test('normalizeAddress refuses everything the guest would not load', () => {
@@ -212,4 +221,18 @@ test('captureRect scales by zoom and stays inside the widget', () => {
   assert.deepEqual(clamped, { x: 790, y: 590, width: 10, height: 10 })
   const negative = captureRect({ x: -20, y: -20, width: 0, height: 0 }, 1, { width: 800, height: 600 })
   assert.deepEqual(negative, { x: 0, y: 0, width: 1, height: 1 })
+})
+
+test('toolbar handlers never pass an unbound action', async () => {
+  // A class method passed as `onClick={actions.x}` loses `this` and the control
+  // silently does nothing. Every handler must be an arrow call, and the actions
+  // the chrome receives are built from arrows in `index.ts`.
+  const { readFile } = await import('node:fs/promises')
+  const { fileURLToPath } = await import('node:url')
+  const here = fileURLToPath(new URL('.', import.meta.url))
+  const chrome = await readFile(`${here}../src/browser/chrome.tsx`, 'utf8')
+  const detached = [...chrome.matchAll(/\bon(?:Click|PointerDown|MouseDown|Change|Focus|Blur)=\{actions\.[a-zA-Z]+\}/g)]
+  assert.deepEqual(detached.map(match => match[0]), [], 'handlers must call the action, not reference it')
+  const controller = await readFile(`${here}../src/browser/index.ts`, 'utf8')
+  assert.match(controller, /private readonly toolbar: BrowserActions = \{/)
 })

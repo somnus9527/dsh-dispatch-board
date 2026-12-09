@@ -12,11 +12,11 @@
  */
 import * as React from 'react'
 import { BrowserChrome } from './chrome.tsx'
-import type { BrowserActions, ChromeProps, ResizeCorner, Translate } from './actions.ts'
+import type { BrowserActions, ChromeProps, DragMode, Translate } from './actions.ts'
 import { createCarrier, type Carrier } from './carrier.ts'
 import { Guest, desktopBridge } from './lease.ts'
 import {
-  clampRect, BrowserStore,
+  clampRect, clampSplitWidth, BrowserStore,
   type AnnotationTarget, type BrowserMode, type BrowserState, type PendingAnnotation, type Rect,
   type TargetOption,
 } from './store.ts'
@@ -377,7 +377,9 @@ class BrowserController implements Browser, BrowserActions {
       this.reconcile()
       return
     }
-    this.store.patchTab(tab.id, { error: '', loading: true })
+    // Show the resolved address at once: the bar must read `https://…` the
+    // moment the user presses Enter, not after the document commits.
+    this.store.patchTab(tab.id, { url, error: '', loading: true })
     void guest.navigate(url)
   }
 
@@ -463,13 +465,26 @@ class BrowserController implements Browser, BrowserActions {
     this.store.clearNotice(id)
   }
 
-  beginDrag(event: React.PointerEvent, mode: 'move' | ResizeCorner): void {
-    if (this.store.get().mode !== 'float') return
-    const start = this.store.get().float
+  beginDrag(event: React.PointerEvent, mode: DragMode): void {
+    const state = this.store.get()
     const originX = event.clientX
     const originY = event.clientY
     const previousSelect = document.body.style.userSelect
     document.body.style.userSelect = 'none'
+
+    // The docked column is resized against the task area; only its west edge
+    // exists, and the width it settles on is what the panel keeps.
+    if (state.mode === 'split') {
+      if (mode !== 'west') return
+      const start = state.splitWidth ?? Math.round(this.carrier?.frame.getBoundingClientRect().width ?? 480)
+      const move = (moveEvent: PointerEvent): void => {
+        this.store.patch({ splitWidth: clampSplitWidth(start - (moveEvent.clientX - originX)) })
+      }
+      this.trackPointer(move, previousSelect)
+      return
+    }
+
+    const start = state.float
     const move = (moveEvent: PointerEvent): void => {
       const dx = moveEvent.clientX - originX
       const dy = moveEvent.clientY - originY
@@ -477,33 +492,62 @@ class BrowserController implements Browser, BrowserActions {
       if (mode === 'move') {
         next = { ...start, left: start.left + dx, top: start.top + dy }
       } else {
-        const west = mode === 'nw' || mode === 'sw'
-        const north = mode === 'nw' || mode === 'ne'
+        const west = mode === 'west' || mode === 'nw' || mode === 'sw'
+        const east = mode === 'east' || mode === 'ne' || mode === 'se'
+        const north = mode === 'north' || mode === 'nw' || mode === 'ne'
+        const south = mode === 'south' || mode === 'sw' || mode === 'se'
         next = {
           left: west ? start.left + dx : start.left,
           top: north ? start.top + dy : start.top,
-          width: west ? start.width - dx : start.width + dx,
-          height: north ? start.height - dy : start.height + dy,
+          width: west ? start.width - dx : east ? start.width + dx : start.width,
+          height: north ? start.height - dy : south ? start.height + dy : start.height,
         }
       }
       this.store.patch({ float: clampRect(next) })
     }
-    const end = (): void => {
-      document.body.style.userSelect = previousSelect
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', end)
-      window.removeEventListener('pointercancel', end)
-      this.store.flush()
-    }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', end)
-    window.addEventListener('pointercancel', end)
+    this.trackPointer(move, previousSelect)
   }
 
   // -- Internals ----------------------------------------------------------
 
   private readonly onStoreChange = (): void => {
     this.reconcile()
+  }
+
+  /**
+   * The toolbar's actions, each bound to this controller.
+   *
+   * A React handler receives this object and may call any member; every entry is
+   * an arrow so a call site that passes one as `onClick={actions.x}` still runs
+   * with the controller as `this`. The `BrowserActions` annotation makes a
+   * missing entry a compile error.
+   */
+  private readonly toolbar: BrowserActions = {
+    setMode: (mode) => this.setMode(mode),
+    hide: () => this.hide(),
+    newTab: () => this.newTab(),
+    activate: (id) => this.activate(id),
+    closeTab: (id) => this.closeTab(id),
+    back: () => this.back(),
+    forward: () => this.forward(),
+    reload: () => this.reload(),
+    stop: () => this.stop(),
+    rebuild: () => this.rebuild(),
+    navigate: (address) => this.navigate(address),
+    setZoom: (zoom) => this.setZoom(zoom),
+    toggleFind: () => this.toggleFind(),
+    setFindQuery: (query) => this.setFindQuery(query),
+    findNext: (forward) => this.findNext(forward),
+    closeFind: () => this.closeFind(),
+    toggleBookmark: () => this.toggleBookmark(),
+    pull: (url) => this.pull(url),
+    clearHistory: () => this.clearHistory(),
+    startAnnotation: () => this.startAnnotation(),
+    stopAnnotation: () => this.stopAnnotation(),
+    chooseTarget: (key) => this.chooseTarget(key),
+    dropPending: () => this.dropPending(),
+    dismissNotice: (id) => this.dismissNotice(id),
+    beginDrag: (event, mode) => this.beginDrag(event, mode),
   }
 
   /**
@@ -526,9 +570,10 @@ class BrowserController implements Browser, BrowserActions {
     const props: ChromeProps = {
       subscribe: this.store.subscribe,
       get: this.store.get,
-      actions: this,
+      actions: this.toolbar,
       t: this.options.t,
       portal: carrier.pages,
+      overlay: carrier.overlay,
     }
     root.render(React.createElement(BrowserChrome, props))
     return true
@@ -548,6 +593,13 @@ class BrowserController implements Browser, BrowserActions {
       const carrier = this.carrier
       if (carrier === undefined) return
       let state = this.store.get()
+      // A closed tab's lease is released whether or not the browser is on
+      // screen: hiding the carrier must never strand a guest.
+      for (const [id, guest] of [...this.guests]) {
+        if (state.tabSet.tabs.some(tab => tab.id === id)) continue
+        this.guests.delete(id)
+        void guest.dispose()
+      }
       if (!state.open) {
         carrier.place(null)
         return
@@ -555,11 +607,6 @@ class BrowserController implements Browser, BrowserActions {
       if (state.tabSet.tabs.length === 0) {
         this.store.addTab(this.workspace, '')
         state = this.store.get()
-      }
-      for (const [id, guest] of [...this.guests]) {
-        if (state.tabSet.tabs.some(tab => tab.id === id)) continue
-        this.guests.delete(id)
-        void guest.dispose()
       }
       this.applyPlacement()
       // A hidden carrier has no box to attach into; the guests arrive on the
@@ -637,6 +684,24 @@ class BrowserController implements Browser, BrowserActions {
     }
     carrier.frame.classList.remove('is-float')
     carrier.place(usableRect(this.panelRect) ? this.panelRect : null)
+  }
+
+  /**
+   * Follow a pointer until it is released.
+   * @param move - called with every pointer move.
+   * @param previousSelect - `body.userSelect` to restore on release.
+   */
+  private trackPointer(move: (event: PointerEvent) => void, previousSelect: string): void {
+    const end = (): void => {
+      document.body.style.userSelect = previousSelect
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+      this.store.flush()
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
   }
 
   private activeGuest(): Guest | undefined {
