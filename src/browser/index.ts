@@ -310,6 +310,15 @@ class BrowserController implements Browser, BrowserActions {
   }
 
   closeTab(id: string): void {
+    const tabs = this.store.get().tabSet.tabs
+    // The last tab is the browser: closing it takes the window with it.
+    if (tabs.length === 1 && tabs[0]?.id === id) {
+      // Close the container first: a reconciler that sees an open browser with
+      // no tabs would otherwise fill the empty set with a blank tab.
+      this.hide()
+      this.store.closeTab(id)
+      return
+    }
     this.store.closeTab(id)
     this.reconcile()
   }

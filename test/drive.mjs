@@ -350,14 +350,30 @@ check('closing hides the carrier and keeps the page alive', () => {
   expect(document.querySelectorAll('webview').length >= 1, 'the guest is still attached')
 })
 
-// The tab with a page is the one holding a lease; the blank tab never had one.
-const loaded = browser.get().tabSet.tabs.find(tab => tab.url.length > 0)
-expect(loaded !== undefined, 'a tab with a page')
-browser.closeTab(loaded.id)
+browser.open('split')
+await tick(80)
+check('reopening brings the same page back', () => {
+  expect(browser.get().open === true, 'the browser is open again', browser.get().open)
+  expect(browser.get().tabSet.tabs.some(tab => tab.url.length > 0) === true, 'the page tab survived')
+})
+
+// The tab with a page holds the lease; the blank tab never had one.
+const blank = browser.get().tabSet.tabs.find(tab => tab.url.length === 0)
+expect(blank !== undefined, 'a spare blank tab')
+browser.closeTab(blank.id)
 await tick(60)
-check('closing a loaded tab releases its lease', () => {
-  expect(stats.released.length >= 1, 'a lease was released', stats.released)
-  expect(stats.released.includes(stats.acquired[0]) === true, 'the right lease', stats.released)
+check('closing a spare tab keeps the browser open', () => {
+  expect(browser.get().open === true, 'still open', browser.get().open)
+  expect(browser.get().tabSet.tabs.length === 1, 'one tab left', browser.get().tabSet.tabs.length)
+})
+
+// The page tab is the last one now, so its close takes the whole browser with it.
+await click(document.querySelector('.dbb-tab-close'))
+check('closing the last tab closes the browser with it', () => {
+  expect(browser.get().open === false, 'the browser closed', browser.get().open)
+  expect(browser.get().tabSet.tabs.length === 0, 'no blank tab was recreated', browser.get().tabSet.tabs.length)
+  expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === false, 'the carrier is hidden')
+  expect(stats.released.includes(stats.acquired[0]) === true, 'the page lease was released', stats.released)
 })
 
 browser.dispose()
