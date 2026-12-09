@@ -100,7 +100,7 @@
   - 目标在**提交时**才定：优先「继续」打开的卡片回复框（多个取最后注册的那个），没有打开的回复框才用派发框；显式传入的目标（如有）优先于两者。
   - 按身份找当前挂载的输入框回填；找不到（面板已关、卡片被删）则保留标注内容，提示「选择落点」。
   - 不保存 DOM 引用、不依赖“最近焦点”。
-- 回填格式：草稿里是一枚行内 chip（`AnnotationChipNode`，与引用 chip 同一套外观、暖色区分，点 × 移除），chip 背后是自包含的 `<page_annotation>` 块（`url` / `title` / `element` / `element_text` / `box` / `screenshot` / `note`），发送时按块进 prompt；不覆盖已有草稿。勾了截图时 `screenshot` 写随附件发出的文件名，一个草稿里多份标注可按名字对上各自的图。草稿恢复只能还原文字（与引用一致）。
+- 回填格式：草稿里是一枚行内 chip（`AnnotationChipNode`，与引用 chip 同一套外观、暖色区分，文案取用户备注、没写备注才回落元素文字，点 × 移除），chip 背后是自包含的 `<page_annotation>` 块（`url` / `title` / `element` / `element_text` / `box` / `screenshot` / `note`），发送时按块进 prompt；不覆盖已有草稿。勾了截图时 `screenshot` 写随附件发出的文件名，一个草稿里多份标注可按名字对上各自的图。草稿恢复只能还原文字（与引用一致）。
 
 ### 3.6 形态
 
@@ -280,7 +280,7 @@ POC 结论：docs/browser-poc.md（含已实测的载体、租约、标注结论
 6. **未借 `data-sidebar-browser-frame`**：DSH 的快捷键路由只认该属性，借用会把 DSH 快捷键导进我们的网页；本期不做快捷键（方案 §7 第 9 条），因此我们的网页里 DSH 快捷键不生效。
 7. **面板结构**：`.db-root` 内新增 `.db-body`（横排）与 `.db-main`（原列内容），分栏时右侧渲染 `.db-slot`；弹层仍在 `.db-root` 同级，`position: fixed` 不受影响。
 8. **新增测试**：`test/browser.test.mjs` 20 项纯函数测试（`node --test` 直接跑 TS，Node 24 剥离类型）；`smoke.mjs` 增加「Web 端入口禁用、不挂载体、不写 `db-browser.*`」断言；`package.json` 增加 `test` 脚本。
-9. **版本号未改**：仍是 `0.9.12`，0.10.0 由发版时升（按既有习惯不擅自改版本、不打 tag）。
+9. **版本号**：`0.10.0`（浏览器与标注这一批完成后统一升版、打 tag 发布）。
 
 ### 13.2 已知未覆盖
 

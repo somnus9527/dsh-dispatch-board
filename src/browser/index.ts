@@ -585,6 +585,7 @@ class BrowserController implements Browser, BrowserActions {
       t: this.options.t,
       portal: carrier.pages,
       overlay: carrier.overlay,
+      toasts: carrier.toasts,
     }
     root.render(React.createElement(BrowserChrome, props))
     return true

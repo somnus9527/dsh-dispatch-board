@@ -219,14 +219,15 @@ test('annotationText states the page, element, position, and note', () => {
   assert.doesNotMatch(text, /screenshot:/)
 })
 
-test('annotationTarget prefers the element text and falls back to the selector', () => {
+test('annotationTarget leads with the note, then the element text, then the selector', () => {
   const base = {
     url: 'https://a.test/', title: 'A', selector: 'button#cta.primary', tagName: 'button', text: '加入购物车  ',
-    note: '', shot: false, rect: { x: 0, y: 0, width: 10, height: 10 }, viewport: { width: 800, height: 600 },
+    note: ' 把按钮改成主色 ', shot: false, rect: { x: 0, y: 0, width: 10, height: 10 }, viewport: { width: 800, height: 600 },
   }
-  assert.equal(annotationTarget(base), '加入购物车')
-  assert.equal(annotationTarget({ ...base, text: '' }), 'button#cta.primary')
-  assert.equal(annotationTarget({ ...base, text: `${'x'.repeat(40)}` }), `${'x'.repeat(32)}…`)
+  assert.equal(annotationTarget(base), '把按钮改成主色')
+  assert.equal(annotationTarget({ ...base, note: '' }), '加入购物车')
+  assert.equal(annotationTarget({ ...base, note: '', text: '' }), 'button#cta.primary')
+  assert.equal(annotationTarget({ ...base, note: `${'x'.repeat(40)}` }), `${'x'.repeat(32)}…`)
 })
 
 test('annotationText names the screenshot a block travels with', () => {

@@ -473,29 +473,32 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
         </div>
       ) : null}
 
-      {annotation.pending !== null ? (
-        <div className="dbb-notice is-warn" role="status">
-          <span className="dbb-notice-text">
-            {state.targets.length === 0 ? t('browserPendingComposer') : t('browserPendingChoose')}
-          </span>
-          {state.targets.slice(0, 3).map(item => (
-            <button key={item.key} type="button" className="dbb-notice-action" onClick={() => actions.chooseTarget(item.key)}>
-              {item.label}
-            </button>
-          ))}
-          <button type="button" className="dbb-notice-action" onClick={() => actions.dropPending()}>{t('browserPendingDrop')}</button>
-          {annotation.pending.file !== null ? <span className="dbb-pop-url">{t('browserPendingShot')}</span> : null}
-        </div>
-      ) : null}
-
-      {state.notice !== null ? (
-        <div className={`dbb-notice${state.notice.tone === 'warn' ? ' is-warn' : ''}`} role="status">
-          <span className="dbb-notice-text">{state.notice.text}</span>
-          <button type="button" className="dbb-notice-action" onClick={() => actions.dismissNotice(state.notice === null ? 0 : state.notice.id)}>
-            {t('browserNoticeOk')}
-          </button>
-        </div>
-      ) : null}
+      {portalInto(props.toasts, (
+        <>
+          {annotation.pending !== null ? (
+            <div className="dbb-toast is-warn" role="status">
+              <span className="dbb-toast-text">
+                {state.targets.length === 0 ? t('browserPendingComposer') : t('browserPendingChoose')}
+              </span>
+              {state.targets.slice(0, 3).map(item => (
+                <button key={item.key} type="button" className="dbb-toast-action" onClick={() => actions.chooseTarget(item.key)}>
+                  {item.label}
+                </button>
+              ))}
+              <button type="button" className="dbb-toast-action" onClick={() => actions.dropPending()}>{t('browserPendingDrop')}</button>
+              {annotation.pending.file !== null ? <span className="dbb-toast-text">{t('browserPendingShot')}</span> : null}
+            </div>
+          ) : null}
+          {state.notice !== null ? (
+            <div className={`dbb-toast${state.notice.tone === 'warn' ? ' is-warn' : ''}`} role="status">
+              <span className="dbb-toast-text">{state.notice.text}</span>
+              <button type="button" className="dbb-toast-action" onClick={() => actions.dismissNotice(state.notice === null ? 0 : state.notice.id)}>
+                {t('browserNoticeOk')}
+              </button>
+            </div>
+          ) : null}
+        </>
+      ))}
 
       {overlay}
     </>

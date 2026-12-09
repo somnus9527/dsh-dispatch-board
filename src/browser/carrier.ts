@@ -22,6 +22,13 @@ export interface Carrier {
   /** Page host, one child per tab. */
   readonly pages: HTMLElement
   /**
+   * Toast host above the pages.
+   *
+   * A notice belongs over the page, not in the toolbar's column: as a flex row
+   * it pushed the page down every time the toolbar said something.
+   */
+  readonly toasts: HTMLElement
+  /**
    * Frame-level overlay above both hosts.
    *
    * Resize handles live here rather than in the page host: a native guest can
@@ -50,11 +57,16 @@ export function createCarrier(): Carrier {
   frame.style.zIndex = String(CARRIER_Z)
   const chrome = document.createElement('div')
   chrome.className = 'dbb-chrome'
+  const stage = document.createElement('div')
+  stage.className = 'dbb-stage'
   const pages = document.createElement('div')
   pages.className = 'dbb-pages'
+  const toasts = document.createElement('div')
+  toasts.className = 'dbb-toast-host'
+  stage.append(pages, toasts)
   const overlay = document.createElement('div')
   overlay.className = 'dbb-overlay'
-  frame.append(chrome, pages, overlay)
+  frame.append(chrome, stage, overlay)
   document.body.append(frame)
   let visible = false
   const place = (rect: Rect | null): void => {
@@ -74,6 +86,7 @@ export function createCarrier(): Carrier {
     frame,
     chrome,
     pages,
+    toasts,
     overlay,
     place,
     get visible(): boolean {

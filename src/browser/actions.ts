@@ -73,4 +73,6 @@ export interface ChromeProps {
   readonly portal: Element | null
   /** Frame overlay above both hosts, where resize handles live. */
   readonly overlay: Element | null
+  /** Host above the page, where notices float without moving the page. */
+  readonly toasts: Element | null
 }

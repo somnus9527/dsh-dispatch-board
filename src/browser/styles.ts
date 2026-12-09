@@ -27,7 +27,8 @@ export const BROWSER_CSS = `
 }
 .dbb-frame.is-visible { display: flex; }
 .dbb-chrome { position: relative; z-index: 2; flex: none; display: flex; flex-direction: column; background: var(--dsw-alias-bg-layer-1); border-bottom: 1px solid var(--dsw-alias-border-l1); }
-.dbb-pages { position: relative; z-index: 1; flex: 1 1 auto; min-height: 0; min-width: 0; background: #fff; }
+.dbb-stage { position: relative; z-index: 1; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.dbb-pages { position: absolute; inset: 0; background: #fff; }
 /* Handles and other frame-level chrome sit above the guest surface. */
 .dbb-overlay { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
 .dbb-overlay > * { pointer-events: auto; }
@@ -89,10 +90,39 @@ export const BROWSER_CSS = `
 .dbb-find-count { flex: none; min-width: 42px; text-align: center; color: var(--dsw-alias-label-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; }
 
 /* Status line */
-.dbb-notice { display: flex; align-items: center; gap: 6px; margin: 0 6px 6px; padding: 4px 8px; border-radius: 6px; font-size: 11.5px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-secondary); }
-.dbb-notice.is-warn { color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-primary)); }
-.dbb-notice-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dbb-notice-action { flex: none; border: 0; background: transparent; color: var(--dsw-alias-state-business-primary); font: inherit; font-size: 11.5px; cursor: pointer; padding: 0 2px; }
+/* Notices float over the page from the top edge instead of taking a row in the
+   toolbar, so saying something never moves the page being worked on. */
+.dbb-toast-host {
+  position: absolute; inset: 0; z-index: 2;
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 8px; pointer-events: none;
+}
+.dbb-toast-host > * { pointer-events: auto; }
+.dbb-toast {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+  max-width: min(560px, calc(100% - 16px));
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-toast-bg, var(--dsw-alias-bg-layer-1));
+  color: var(--dsw-alias-toast-label, var(--dsw-alias-label-primary));
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, .22));
+  font-size: 12px;
+  line-height: 1.45;
+  animation: dbb-toast-in .18s cubic-bezier(.2, .7, .3, 1) both;
+}
+.dbb-toast.is-warn { box-shadow: inset 3px 0 0 var(--dsw-alias-state-warn-primary), var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, .22)); }
+.dbb-toast-text { min-width: 0; }
+.dbb-toast-action {
+  flex: none; border: 0; border-radius: 999px; background: transparent;
+  color: inherit; opacity: .82; font: inherit; font-size: 11.5px;
+  cursor: pointer; padding: 2px 7px;
+}
+.dbb-toast-action:hover { opacity: 1; background: var(--dsw-alias-interactive-bg-hover); }
+@keyframes dbb-toast-in {
+  from { opacity: 0; transform: translateY(-6px) }
+  to { opacity: 1; transform: translateY(0) }
+}
 
 /* Address suggestions: a floating list under the bar, like a browser's own. */
 .dbb-suggest {

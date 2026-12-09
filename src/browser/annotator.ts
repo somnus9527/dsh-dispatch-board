@@ -606,16 +606,18 @@ export function annotationText(payload: AnnotationPayload, screenshot: string | 
 }
 
 /**
- * Short, human-readable name of the annotated element.
+ * Short face for the annotation's chip in a draft.
  *
- * The element's own words are what the user recognises on the page; a box with
- * no text falls back to its selector.
+ * The user's own words are what they will recognise in the draft, so the note
+ * leads; an annotation written without one falls back to the element's text,
+ * then to its selector.
  * @param payload - the committed annotation.
  * @returns at most 32 characters, ellipsized.
  */
 export function annotationTarget(payload: AnnotationPayload): string {
+  const note = payload.note.replace(/\s+/gu, ' ').trim()
   const text = payload.text.replace(/\s+/gu, ' ').trim()
-  const face = text.length > 0 ? text : payload.selector
+  const face = note.length > 0 ? note : text.length > 0 ? text : payload.selector
   return face.length > 32 ? `${face.slice(0, 32)}…` : face
 }
 

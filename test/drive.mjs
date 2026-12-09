@@ -352,7 +352,7 @@ check('加入对话 prefers the open reply box and pairs the screenshot with it'
   expect(composerNotes.length === 0, 'the composer was not used', composerNotes.length)
   const entry = replyNotes[0]
   const block = entry.block
-  expect(entry.label === 'anno:加入购物车:shot', 'the chip face names the element and its screenshot', entry.label)
+  expect(entry.label === 'anno:把按钮改成主色:shot', 'the chip face is the user note plus its screenshot', entry.label)
   expect(entry.shot === true, 'the chip knows a screenshot travels with it')
   expect(block.startsWith('<page_annotation>\n'), 'a delimited block', block.slice(0, 40))
   expect(block.includes('element: button#cta'), 'the selector', block)
@@ -363,6 +363,13 @@ check('加入对话 prefers the open reply box and pairs the screenshot with it'
   expect(shots[0].name === named[1], 'the attached file carries the referenced name', shots[0].name)
   expect(browser.get().notice?.text === 'browserAnnotationAdded', 'the toolbar confirms', browser.get().notice?.text)
   expect(browser.get().annotation.running === false, 'inspection ended')
+})
+
+check('the confirmation is a toast over the page, not a toolbar row', () => {
+  const toast = document.querySelector('.dbb-toast-host .dbb-toast')
+  expect(toast !== null, 'a toast in the page overlay')
+  expect(toast.textContent.includes('browserAnnotationAdded'), 'the toast carries the notice', toast?.textContent)
+  expect(document.querySelector('.dbb-chrome .dbb-toast') === null, 'nothing was added to the toolbar column')
 })
 
 unregisterReply()
@@ -378,7 +385,7 @@ secondNote.querySelector('.db-note-submit').click()
 for (let i = 0; i < 20 && composerNotes.length === 0; i += 1) await tick(100)
 check('with no open reply box the composer takes it, without a screenshot line', () => {
   expect(composerNotes.length === 1, 'the composer took the note', composerNotes.length)
-  expect(composerNotes[0].label === 'anno:加入购物车', 'the chip face has no screenshot mark', composerNotes[0].label)
+  expect(composerNotes[0].label === 'anno:把文案改短', 'the chip face is the second note, without a screenshot mark', composerNotes[0].label)
   expect(composerNotes[0].shot === false, 'no screenshot travels with it')
   expect(composerNotes[0].block.includes('note: 把文案改短'), 'the second note', composerNotes[0].block)
   expect(!composerNotes[0].block.includes('screenshot:'), 'no screenshot was requested', composerNotes[0].block)
