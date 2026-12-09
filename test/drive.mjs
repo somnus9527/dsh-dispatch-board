@@ -73,6 +73,15 @@ globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} 
 window.Element.prototype.attachEvent = function () {}
 window.Element.prototype.detachEvent = function () {}
 
+const guestDom = new JSDOM('<!doctype html><html><head><title>Guest page</title></head><body><main id="app"><button id="cta">加入购物车</button></main></body></html>', {
+  url: 'http://localhost:5173/b2c', pretendToBeVisual: true, runScripts: 'outside-only',
+})
+const guestWindow = guestDom.window
+const guestDocument = guestWindow.document
+const guestTarget = guestDocument.getElementById('cta')
+// jsdom has no hit testing; every click lands on the page's button.
+guestDocument.elementFromPoint = () => guestTarget
+
 const realCreate = document.createElement.bind(document)
 document.createElement = (name, ...rest) => {
   const element = realCreate(name, ...rest)
@@ -81,14 +90,14 @@ document.createElement = (name, ...rest) => {
   Object.assign(element, {
     loadURL: async (next) => { url = next },
     getURL: () => url,
-    getTitle: () => 'Fake page',
+    getTitle: () => 'Guest page',
     canGoBack: () => false,
     canGoForward: () => false,
     goBack() {}, goForward() {},
     reload() { stats.reloads += 1 },
     stop() {},
     isLoading: () => false,
-    executeJavaScript: async () => null,
+    executeJavaScript: async (code) => guestWindow.eval(code),
     setZoomFactor(factor) { stats.zooms.push(factor) },
     findInPage: () => 1,
     stopFindInPage() {},
@@ -187,6 +196,28 @@ check('typing offers history matches and the typed address', () => {
   expect(document.querySelector('.dbb-suggest-title')?.textContent === 'browserGoTo', 'the typed address comes first')
 })
 
+const addressInput = document.querySelector('.dbb-address')
+addressInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+await tick(30)
+check('moving down the list previews the highlighted address', () => {
+  expect(addressInput.value === 'https://example.com/docs', 'the bar follows the highlight', addressInput.value)
+  expect(document.querySelectorAll('.dbb-suggest-row').length === 3, 'the list keeps the typed query', document.querySelectorAll('.dbb-suggest-row').length)
+})
+
+Simulate.mouseEnter([...document.querySelectorAll('.dbb-suggest-row')][2])
+await tick(30)
+check('hovering a row previews its address too', () => {
+  expect(addressInput.value === 'https://example.org/start', 'the bar follows the pointer', addressInput.value)
+})
+
+addressInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))
+await tick(30)
+addressInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))
+await tick(30)
+check('returning to the typed row restores what was typed', () => {
+  expect(addressInput.value === 'exa', 'the query is back', addressInput.value)
+})
+
 const second = [...document.querySelectorAll('.dbb-suggest-row')][1]
 second.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }))
 await tick(80)
@@ -196,6 +227,9 @@ check('picking a suggestion attaches a guest', () => {
   expect(String(page.getAttribute('src')).startsWith('about:blank#') === true, 'the bootstrap document', page.getAttribute('src'))
   expect(browser.get().tabSet.tabs.some(tab => tab.url === 'https://example.com/docs'), 'the tab took the suggestion')
 })
+// Electron fires this when the guest document is ready to evaluate in.
+document.querySelector('webview').dispatchEvent(new window.Event('dom-ready'))
+await tick(40)
 
 await type(document.querySelector('.dbb-address'), 'news.ycombinator.com')
 document.querySelector('.dbb-address').form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
@@ -259,6 +293,53 @@ check('the docked column resizes from its west edge', () => {
   expect(browser.get().splitWidth !== splitBefore, 'the width changed', browser.get().splitWidth)
   expect(browser.get().splitWidth !== null, 'a width is recorded')
 })
+
+// -- annotation: the page's note reaches a draft ---------------------------
+
+const notes = []
+const shots = []
+const unregister = browser.registerTarget({
+  key: 'composer',
+  label: 'composer',
+  input: { current: { focus() {}, append(text) { notes.push(text) } } },
+  addFiles: files => { shots.push(...files) },
+})
+
+await click(button('browserAnnotate'))
+check('annotating installs the script and starts inspecting', () => {
+  expect(browser.get().annotation.running === true, 'inspection running')
+  expect(guestWindow.__dshBoardInspectV1 !== undefined, 'the script reached the page')
+})
+
+guestTarget.dispatchEvent(new guestWindow.MouseEvent('mousemove', { bubbles: true, clientX: 30, clientY: 40 }))
+guestTarget.dispatchEvent(new guestWindow.MouseEvent('click', { bubbles: true, clientX: 30, clientY: 40 }))
+await tick(30)
+const popover = guestDocument.getElementById('__dshBoardNote')
+check('the note popover opens beside the click, as one input and one row', () => {
+  expect(popover !== null, 'a popover')
+  expect(popover.style.left === '38px' && popover.style.top === '48px', 'placed at the click', `${popover.style.left},${popover.style.top}`)
+  expect(popover.querySelectorAll('textarea').length === 1, 'one input')
+  expect(popover.querySelectorAll('input[type=checkbox]').length === 1, 'the screenshot checkbox')
+  expect(guestDocument.getElementById('__dshBoardBox') !== null, 'the element is outlined')
+})
+
+const noteArea = popover.querySelector('textarea')
+noteArea.value = '把按钮改成主色'
+noteArea.dispatchEvent(new guestWindow.Event('input', { bubbles: true }))
+popover.querySelector('input[type=checkbox]').checked = true
+const noteSubmit = [...popover.querySelectorAll('button')].find(node => node.textContent === 'annotatorSubmit')
+noteSubmit.click()
+for (let i = 0; i < 20 && notes.length === 0; i += 1) await tick(100)
+check('加入对话 writes the note into the draft', () => {
+  expect(notes.length === 1, 'one block', notes.length)
+  expect(notes[0].includes('元素：button#cta'), 'the selector', notes[0])
+  expect(notes[0].includes('我的备注：把按钮改成主色'), 'the note', notes[0])
+  expect(shots.length === 1, 'the element screenshot came with it', shots.length)
+  expect(browser.get().notice?.text === 'browserAnnotationAdded', 'the toolbar confirms', browser.get().notice?.text)
+  expect(browser.get().annotation.running === false, 'inspection ended')
+})
+
+unregister()
 
 // -- close, and leases -----------------------------------------------------
 

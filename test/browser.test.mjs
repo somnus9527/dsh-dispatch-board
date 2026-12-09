@@ -186,14 +186,18 @@ test('tabTitle falls back to the address, then to a placeholder', () => {
 test('readPayload accepts a complete payload and refuses partial ones', () => {
   const good = {
     url: 'https://a.test/', title: 'A', selector: 'p.intro', tagName: 'p', text: 'hi', note: 'fix',
-    shot: true, rect: { x: 1, y: 2, width: 3, height: 4 }, viewport: { x: 0, y: 0, width: 800, height: 600 },
+    shot: true, rect: { x: 1, y: 2, width: 3, height: 4 }, viewport: { width: 800, height: 600 },
   }
   const parsed = readPayload(good)
   assert.notEqual(parsed, null)
   assert.equal(parsed?.shot, true)
   assert.equal(parsed?.rect.width, 3)
+  assert.equal(parsed?.viewport.height, 600)
   assert.equal(readPayload({ ...good, selector: '' }), null)
   assert.equal(readPayload({ ...good, rect: { x: 1, y: 2 } }), null)
+  // The page reports only a frame size; an origin on it is not required.
+  assert.notEqual(readPayload({ ...good, viewport: { width: 1024, height: 768 } }), null)
+  assert.equal(readPayload({ ...good, viewport: { width: 1024 } }), null)
   assert.equal(readPayload(null), null)
 })
 
@@ -201,7 +205,7 @@ test('annotationText states the page, element, position, and note', () => {
   const payload = {
     url: 'https://a.test/', title: 'A', selector: 'p.intro', tagName: 'p', text: 'hi', note: 'make it bigger',
     shot: false, rect: { x: 400, y: 30, width: 100, height: 40 },
-    viewport: { x: 0, y: 0, width: 800, height: 600 },
+    viewport: { width: 800, height: 600 },
   }
   const text = annotationText(payload)
   assert.match(text, /^【标注】\n/)

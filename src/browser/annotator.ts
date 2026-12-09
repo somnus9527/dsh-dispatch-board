@@ -27,14 +27,18 @@ export interface AnnotationPayload {
   readonly viewport: { readonly width: number; readonly height: number }
 }
 
-/** Copy the in-page panel shows, owned by the board's dictionaries. */
+/** What one poll found on the page. */
+export type AnnotationPick =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'payload'; readonly payload: AnnotationPayload }
+
+/** Copy the in-page popover shows, owned by the board's dictionaries. */
 export interface AnnotatorLabels {
-  readonly titlePrefix: string
   readonly placeholder: string
   readonly shot: string
   readonly submit: string
   readonly cancel: string
-  readonly hint: string
 }
 
 /** Page global the injected script registers itself as. */
@@ -160,64 +164,96 @@ export function annotationScript(labels: AnnotatorLabels): string {
     return payload
   }
 
-  function showNote(el) {
+  function showNote(el, at) {
     closeNote()
     selected = el
     var panel = document.createElement('div')
     panel.id = '__dshBoardNote'
     panel.style.cssText = [
-      'position:fixed', 'right:16px', 'top:16px', 'width:300px',
+      'position:fixed', 'left:0', 'top:0', 'width:min(284px,calc(100vw - 16px))', 'box-sizing:border-box',
       'z-index:2147483001', 'background:#fff', 'color:#111',
-      'font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-      'padding:10px', 'border-radius:8px', 'box-shadow:0 12px 32px rgba(0,0,0,.35)',
-      'box-sizing:border-box'
+      'font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+      'border:1px solid #d7dbe4', 'border-radius:10px', 'padding:8px 10px 7px',
+      'box-shadow:0 16px 40px rgba(15,23,42,.28)', 'display:flex', 'flex-direction:column', 'gap:6px'
     ].join(';')
-    var head = document.createElement('div')
-    head.textContent = LABELS.titlePrefix + ' ' + el.tagName.toLowerCase() + (el.id ? '#' + el.id : '')
-    head.style.cssText = 'font-weight:500;margin-bottom:6px'
     var area = document.createElement('textarea')
+    area.rows = 1
     area.placeholder = LABELS.placeholder
     area.style.cssText = [
-      'width:100%', 'height:72px', 'box-sizing:border-box', 'resize:vertical',
-      'font:inherit', 'padding:6px', 'border:1px solid #d0d4dc', 'border-radius:6px'
+      'width:100%', 'box-sizing:border-box', 'resize:none', 'border:0', 'outline:0',
+      'padding:2px 0', 'min-height:24px', 'max-height:88px', 'overflow-y:auto',
+      'font:inherit', 'color:inherit', 'background:transparent', 'display:block'
     ].join(';')
+    var foot = document.createElement('div')
+    foot.style.cssText = 'display:flex;align-items:center;gap:7px'
     var shotRow = document.createElement('label')
-    shotRow.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:#444'
+    shotRow.style.cssText = 'display:flex;align-items:center;gap:5px;font-size:12px;color:#5b6472;cursor:pointer;user-select:none'
     var shotBox = document.createElement('input')
     shotBox.type = 'checkbox'
+    shotBox.style.cssText = 'margin:0;cursor:pointer'
     var shotText = document.createElement('span')
     shotText.textContent = LABELS.shot
     shotRow.appendChild(shotBox)
     shotRow.appendChild(shotText)
-    var hint = document.createElement('div')
-    hint.textContent = LABELS.hint
-    hint.style.cssText = 'margin-top:4px;font-size:11px;color:#7a8090'
-    var row = document.createElement('div')
-    row.style.cssText = 'display:flex;gap:6px;justify-content:flex-end;margin-top:8px'
+    var spacer = document.createElement('span')
+    spacer.style.cssText = 'flex:1'
     var cancel = document.createElement('button')
+    cancel.type = 'button'
     cancel.textContent = LABELS.cancel
-    cancel.style.cssText = 'font:inherit;padding:4px 10px;border:1px solid #d0d4dc;background:#fff;border-radius:6px;cursor:pointer'
+    cancel.style.cssText = [
+      'font:inherit', 'font-size:12px', 'padding:4px 8px', 'border:0', 'border-radius:7px',
+      'background:transparent', 'color:#5b6472', 'cursor:pointer'
+    ].join(';')
     var submit = document.createElement('button')
+    submit.type = 'button'
     submit.textContent = LABELS.submit
-    submit.style.cssText = 'font:inherit;padding:4px 10px;border:0;background:#2f6fed;color:#fff;border-radius:6px;cursor:pointer'
+    submit.style.cssText = [
+      'font:inherit', 'font-size:12px', 'padding:4px 10px', 'border:0', 'border-radius:7px',
+      'background:#2f6fed', 'color:#fff', 'cursor:pointer'
+    ].join(';')
     cancel.addEventListener('click', function (event) { event.stopPropagation(); stop() })
     submit.addEventListener('click', function (event) {
       event.stopPropagation()
       commit(area, shotBox.checked, el)
     })
     area.addEventListener('keydown', function (event) {
-      if (event.key === 'Escape') { event.stopPropagation(); stop() }
+      event.stopPropagation()
+      if (event.key === 'Escape') { event.preventDefault(); stop(); return }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault()
+        submit.click()
+      }
     })
-    row.appendChild(cancel)
-    row.appendChild(submit)
-    panel.appendChild(head)
+    area.addEventListener('input', function () {
+      // Grow with the note instead of scrolling a one-line box.
+      area.style.height = 'auto'
+      area.style.height = Math.min(88, Math.max(24, area.scrollHeight)) + 'px'
+      place(panel, at)
+    })
+    foot.appendChild(shotRow)
+    foot.appendChild(spacer)
+    foot.appendChild(cancel)
+    foot.appendChild(submit)
     panel.appendChild(area)
-    panel.appendChild(shotRow)
-    panel.appendChild(hint)
-    panel.appendChild(row)
+    panel.appendChild(foot)
     document.documentElement.appendChild(panel)
     note = panel
+    place(panel, at)
     area.focus()
+  }
+
+  // Beside the click, not beside the element: a box that fills the page would
+  // otherwise push its own note off screen. Flipped to stay inside the viewport.
+  function place(panel, at) {
+    var gap = 8
+    var width = panel.offsetWidth
+    var height = panel.offsetHeight
+    var x = at.x + gap
+    var y = at.y + gap
+    if (x + width > window.innerWidth - gap) x = Math.max(gap, at.x - width - gap)
+    if (y + height > window.innerHeight - gap) y = Math.max(gap, at.y - height - gap)
+    panel.style.left = Math.round(x) + 'px'
+    panel.style.top = Math.round(y) + 'px'
   }
 
   function onMove(event) {
@@ -231,13 +267,19 @@ export function annotationScript(labels: AnnotatorLabels): string {
   }
 
   function onClick(event) {
-    if (!active || selected !== null) return
+    if (!active) return
+    // Clicks inside the popover belong to it, not to the page.
+    if (mine(event.target)) return
     var target = document.elementFromPoint(event.clientX, event.clientY)
-    if (target === null || mine(target) || target === document.documentElement || target === document.body) return
+    if (target === null || target === document.documentElement || target === document.body) return
+    // The popover sits above the pointer, so the page element under it is not
+    // the one being pointed at.
+    if (mine(target)) return
     event.preventDefault()
     event.stopPropagation()
+    // A click while the popover is open retargets it to what is under the pointer.
     paint(target)
-    showNote(target)
+    showNote(target, { x: event.clientX, y: event.clientY })
   }
 
   function onKey(event) {
@@ -335,17 +377,23 @@ export async function inspectionActive(guest: Guest): Promise<boolean> {
 
 /**
  * Take the committed annotation, if one is waiting.
+ *
+ * The payload sits on a page global and is cleared by this call, so the three
+ * outcomes have to stay apart: nothing waiting, a payload that failed
+ * validation, and a payload the host can use.
  * @param guest - an attached, ready guest.
- * @returns the validated payload, or `null`.
+ * @returns what the page handed over.
  */
-export async function takePayload(guest: Guest): Promise<AnnotationPayload | null> {
+export async function takePayload(guest: Guest): Promise<AnnotationPick> {
   let value: unknown
   try {
     value = await guest.evaluate(`window.${SCRIPT_KEY} ? window.${SCRIPT_KEY}.consume() : null`)
   } catch {
-    return null
+    return { kind: 'none' }
   }
-  return readPayload(value)
+  if (value === null || value === undefined) return { kind: 'none' }
+  const payload = readPayload(value)
+  return payload === null ? { kind: 'invalid' } : { kind: 'payload', payload }
 }
 
 /**
@@ -385,7 +433,7 @@ export function readPayload(value: unknown): AnnotationPayload | null {
   if (typeof selector !== 'string' || selector.length === 0) return null
   if (typeof tagName !== 'string' || typeof text !== 'string' || typeof note !== 'string') return null
   const box = readBox(rect)
-  const frame = readBox(viewport)
+  const frame = readViewport(viewport)
   if (box === null || frame === null) return null
   return { url, title, selector, tagName, text, note, shot: shot === true, rect: box, viewport: frame }
 }
@@ -396,6 +444,23 @@ function readBox(value: unknown): { x: number; y: number; width: number; height:
   const { x, y, width, height } = row
   if (![x, y, width, height].every(item => typeof item === 'number' && Number.isFinite(item))) return null
   return { x: x as number, y: y as number, width: width as number, height: height as number }
+}
+
+/**
+ * Read the page's viewport size.
+ *
+ * The page reports only `width` and `height`: a frame carries no origin, so a
+ * box validation would reject it.
+ * @param value - whatever the page reported as `viewport`.
+ * @returns the size, or `null` when either side is missing or not a number.
+ */
+function readViewport(value: unknown): { width: number; height: number } | null {
+  if (typeof value !== 'object' || value === null) return null
+  const row = value as Record<string, unknown>
+  const { width, height } = row
+  if (typeof width !== 'number' || !Number.isFinite(width)) return null
+  if (typeof height !== 'number' || !Number.isFinite(height)) return null
+  return { width, height }
 }
 
 /**

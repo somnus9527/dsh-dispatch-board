@@ -146,7 +146,10 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
   const state = useSyncExternalStore(props.subscribe, props.get)
   const tab = activeTabOf(state.tabSet)
   const [menu, setMenu] = useState<'history' | 'bookmarks' | null>(null)
-  const [typed, setTyped] = useState('')
+  /** What the user typed; it filters the list and survives a highlighted row. */
+  const [query, setQuery] = useState('')
+  /** Address of the highlighted suggestion, shown in the bar while it is highlighted. */
+  const [preview, setPreview] = useState<string | null>(null)
   const [focused, setFocused] = useState(false)
   const [cursor, setCursor] = useState(0)
   const input = useRef<HTMLInputElement | null>(null)
@@ -158,15 +161,29 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
   // is rewritten to `https://…` as soon as the page starts loading.
   useEffect(() => {
     if (focused) return
-    setTyped(committed)
+    setQuery(committed)
+    setPreview(null)
     setCursor(0)
   }, [committed, focused, tab?.id])
 
   const rows = useMemo(
-    () => (focused ? suggestionsFor(typed, state.history, state.bookmarks) : []),
-    [focused, typed, state.history, state.bookmarks],
+    () => (focused ? suggestionsFor(query, state.history, state.bookmarks) : []),
+    [focused, query, state.history, state.bookmarks],
   )
-  const openRow = focused && rows.length > 0 && typed.trim() !== committed
+  const openRow = focused && rows.length > 0 && query.trim() !== committed
+
+  /**
+   * Highlight one suggestion, and let the address bar show where it leads.
+   *
+   * `cursor` is the row the user is on; `preview` is what the bar displays for
+   * it. The typed query stays untouched, so the list does not re-filter while
+   * the pointer moves through it.
+   */
+  const highlight = useCallback((index: number) => {
+    setCursor(index)
+    const row = rows[index]
+    setPreview(row === undefined || row.kind === 'direct' ? null : row.url)
+  }, [rows])
 
   const commitAddress = useCallback((value: string) => {
     actions.navigate(value)
@@ -294,7 +311,7 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
             onSubmit={(event) => {
               event.preventDefault()
               const pick = openRow ? rows[Math.min(cursor, rows.length - 1)] : undefined
-              commitAddress(pick === undefined ? typed : pick.url)
+              commitAddress(pick === undefined ? preview ?? query : pick.url)
             }}
           >
             <input
@@ -305,33 +322,43 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
               autoComplete="off"
               placeholder={t('browserAddressPlaceholder')}
               aria-label={t('browserAddress')}
-              value={typed}
-              onChange={(event) => { setTyped(event.target.value); setCursor(0) }}
+              value={preview ?? query}
+              onChange={(event) => {
+                // Typing takes the bar back from the highlighted row.
+                setQuery(event.target.value)
+                setPreview(null)
+                setCursor(0)
+              }}
               onFocus={() => {
                 setFocused(true)
                 setMenu(null)
+                setQuery(committed)
+                setPreview(null)
+                setCursor(0)
                 // Selecting the whole address is what makes typing replace it;
                 // the frame delay lets the browser place the caret first.
                 window.requestAnimationFrame(() => input.current?.select())
               }}
-              onBlur={() => { setFocused(false); setCursor(0) }}
+              onBlur={() => { setFocused(false); setPreview(null); setCursor(0) }}
               onKeyDown={(event) => {
                 if (event.key === 'Escape') {
                   event.preventDefault()
                   setFocused(false)
-                  setTyped(committed)
+                  setQuery(committed)
+                  setPreview(null)
+                  setCursor(0)
                   input.current?.blur()
                   return
                 }
                 if (!openRow) return
                 if (event.key === 'ArrowDown') {
                   event.preventDefault()
-                  setCursor(value => (value + 1) % rows.length)
+                  highlight((cursor + 1) % rows.length)
                   return
                 }
                 if (event.key === 'ArrowUp') {
                   event.preventDefault()
-                  setCursor(value => (value - 1 + rows.length) % rows.length)
+                  highlight((cursor - 1 + rows.length) % rows.length)
                 }
               }}
             />
@@ -349,7 +376,7 @@ export function BrowserChrome(props: ChromeProps): React.ReactElement {
                     event.preventDefault()
                     commitAddress(row.url)
                   }}
-                  onMouseEnter={() => setCursor(index)}
+                  onMouseEnter={() => highlight(index)}
                 >
                   <span className="dbb-suggest-title">
                     {row.kind === 'direct' ? t('browserGoTo') : (row.title.length > 0 ? row.title : displayAddress(row.url))}

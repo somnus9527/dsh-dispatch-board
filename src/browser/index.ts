@@ -714,6 +714,7 @@ class BrowserController implements Browser, BrowserActions {
     this.stopPolling()
     const tabId = this.annotateTab
     this.annotateTimer = setInterval(() => {
+      if (tabId !== this.annotateTab) return
       const guest = this.guests.get(tabId)
       if (guest === undefined) {
         this.stopPolling()
@@ -726,17 +727,36 @@ class BrowserController implements Browser, BrowserActions {
   }
 
   private async pollOnce(guest: Guest, tabId: string): Promise<void> {
-    const payload = await takePayload(guest)
-    if (payload !== null) {
+    const pick = await takePayload(guest)
+    if (pick.kind === 'payload') {
       this.stopPolling()
       this.annotateTab = ''
-      await this.commitAnnotation(guest, payload)
+      await this.commitAnnotation(guest, pick.payload)
       return
     }
-    if (tabId === this.annotateTab && !(await inspectionActive(guest))) {
+    if (pick.kind === 'invalid') {
+      // A payload the host cannot read would otherwise vanish with no feedback.
       this.stopPolling()
       this.annotateTab = ''
       this.resetAnnotation()
+      this.tell(this.options.t('browserAnnotationBroken'), 'warn')
+      return
+    }
+    if (tabId !== this.annotateTab) return
+    if (await inspectionActive(guest)) return
+    // A commit stores its payload and then ends the session, so a poll that
+    // lands between those two steps sees "nothing yet" followed by "no longer
+    // inspecting". Read once more before treating that as a cancel.
+    const late = await takePayload(guest)
+    this.stopPolling()
+    this.annotateTab = ''
+    if (late.kind === 'payload') {
+      await this.commitAnnotation(guest, late.payload)
+      return
+    }
+    this.resetAnnotation()
+    if (late.kind === 'invalid') {
+      this.tell(this.options.t('browserAnnotationBroken'), 'warn')
     }
   }
 
@@ -835,12 +855,10 @@ class BrowserController implements Browser, BrowserActions {
   private annotatorLabels(): AnnotatorLabels {
     const t = this.options.t
     return {
-      titlePrefix: t('annotatorTitle'),
       placeholder: t('annotatorNotePlaceholder'),
       shot: t('annotatorShot'),
       submit: t('annotatorSubmit'),
       cancel: t('annotatorCancel'),
-      hint: t('annotatorHint'),
     }
   }
 
