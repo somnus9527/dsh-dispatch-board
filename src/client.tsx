@@ -881,6 +881,7 @@ const ZH: Dict = {
   agentDefault: '默认',
   agentDefaultMeta: '部署默认',
   agentDefaultHint: '新会话使用部署默认的 Agent 模式',
+  agentTagHint: 'Agent 预设：{name}',
   agentFollowSession: '沿用会话',
   agentFollowHint: '续接/分叉沿用会话已有的 Agent 模式',
   agentEmpty: '没有可用的 Agent 预设',
@@ -1177,6 +1178,7 @@ const EN: Dict = {
   agentDefault: 'Default',
   agentDefaultMeta: 'Deployment default',
   agentDefaultHint: 'New sessions use the deployment default Agent mode',
+  agentTagHint: 'Agent preset: {name}',
   agentFollowSession: 'From session',
   agentFollowHint: 'Continue/fork keeps the session’s existing Agent mode',
   agentEmpty: 'No Agent presets are available',
@@ -5528,6 +5530,27 @@ const CSS = `
    starts truncating. */
 .db-card-titles { display: flex; flex-direction: column; gap: 1px; flex: 0 1000 auto; min-width: 0; }
 .db-card-title { color: var(--dsw-alias-state-business-primary); font-weight: 600; font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The preset tag rides beside the title rather than in the head row: the title
+   keeps its truncation and the tag keeps its own width. */
+.db-card-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.db-card-title-row .db-card-title { flex: 0 1 auto; }
+/* The Agent preset is fixed once the Session runs, so it is a label, not a
+   control. A filled amber pill separates it from the soft workspace capsule at
+   a glance and stays legible in both themes. */
+.db-agent-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-static-amber-500);
+  color: var(--dsw-static-neutral-900);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* The title is the way into its Session: a plain-looking heading that clicks
    through to the same place the 打开会话 action does. */
 .db-card-title.is-link {
@@ -10515,6 +10538,8 @@ function ThreadCard(props: {
   modelDefault: ModelSelectionValue | null
   permissions: PermissionChoice[] | null
   permissionDefault: string
+  /** Agent preset roster, used to name the preset the card's Session runs. */
+  agents: AgentChoice[] | null
   /** Context percentage above which the fork bubble recommends a handoff instead. */
   suggestNewAbove: number
   /** Drag wiring when the feed lets the user reorder cards. */
@@ -10533,8 +10558,15 @@ function ThreadCard(props: {
   /** Send one quoted excerpt to the panel composer, when this card's box is closed. */
   onQuote: (text: string) => void
 }) {
-  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, suggestNewAbove, focus, replyFold, repliesFolded, drag, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props
+  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, agents, suggestNewAbove, focus, replyFold, repliesFolded, drag, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props
   const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined
+  // The Agent preset is fixed when the Session starts, so the card states it
+  // rather than offering a control. The Session's own record wins; the thread's
+  // copies it for a card whose Session list entry has not arrived yet.
+  const agentPresetId = (thread.sessionId ? agentPresetOf(sessions, thread.sessionId) : null) ?? thread.agentPreset
+  const agentPresetName = agentPresetId === undefined
+    ? ''
+    : presetName(t, 'agent', agentPresetId, agents?.find(item => item.id === agentPresetId)?.name)
   const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault)
   const replyPermissionCurrent = permissionOf(sessions, thread.sessionId)
   // Only the thread that owns its Session's request renders answer controls; a
@@ -10830,18 +10862,23 @@ function ThreadCard(props: {
           {thread.workspaceTitle}
         </button>
         <span className="db-card-titles">
-          {thread.sessionId ? (
-            <button
-              type="button"
-              className="db-card-title is-link"
-              title={t('openSession')}
-              onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}
-            >
-              {title}
-            </button>
-          ) : (
-            <span className="db-card-title" title={title}>{title}</span>
-          )}
+          <span className="db-card-title-row">
+            {thread.sessionId ? (
+              <button
+                type="button"
+                className="db-card-title is-link"
+                title={t('openSession')}
+                onClick={() => { if (thread.sessionId) board.openSessionFromBoard(thread.sessionId) }}
+              >
+                {title}
+              </button>
+            ) : (
+              <span className="db-card-title" title={title}>{title}</span>
+            )}
+            {agentPresetName === '' ? null : (
+              <span className="db-agent-tag" title={t('agentTagHint', { name: agentPresetName })}>{agentPresetName}</span>
+            )}
+          </span>
           {ask === undefined ? null : <span className="db-card-ask" title={ask}>{ask}</span>}
         </span>
         <span className="db-spacer" />
@@ -13871,6 +13908,7 @@ function Panel(props: any) {
         modelDefault={snapshot.modelDefault ?? null}
         permissions={snapshot.permissions ?? null}
         permissionDefault={snapshot.permissionDefault ?? ''}
+        agents={snapshot.agents ?? null}
         suggestNewAbove={settings.suggestNewAbove}
         focus={focus}
         replyFold={replyFold}
