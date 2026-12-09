@@ -27,6 +27,7 @@ export default {
     neverBundle: [
       'react',
       'react-dom',
+      'react-dom/client',
       'react/jsx-runtime',
       '@deepseek-ai/dsh-client-ui-primitives',
     ],

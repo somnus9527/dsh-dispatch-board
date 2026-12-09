@@ -1,0 +1,852 @@
+/**
+ * The board's browser: carrier, guests, toolbar, and annotation wiring.
+ *
+ * One controller exists per plugin instance, outside React. The panel hands it
+ * a rectangle and a workspace identity; everything else — lease acquisition,
+ * tab state, persistence, the floating window — lives here so the browser keeps
+ * working while the panel is unmounted.
+ *
+ * The controller is also the chrome's {@link BrowserActions}: the toolbar calls
+ * one method per control, and each method ends in a store change that the
+ * reconciler turns into guest work.
+ */
+import * as React from 'react'
+import { BrowserChrome } from './chrome.tsx'
+import type { BrowserActions, ChromeProps, ResizeCorner, Translate } from './actions.ts'
+import { createCarrier, type Carrier } from './carrier.ts'
+import { Guest, desktopBridge } from './lease.ts'
+import {
+  clampRect, BrowserStore,
+  type AnnotationTarget, type BrowserMode, type BrowserState, type PendingAnnotation, type Rect,
+  type TargetOption,
+} from './store.ts'
+import { activeTabOf, clampZoom, TAB_LIMIT, type TabRecord, type TabPhase } from './tabs.ts'
+import { normalizeAddress } from './url.ts'
+import {
+  annotationText, captureRect, concealOverlay, inspectionActive, revealOverlay,
+  startInspection, stopInspection, takePayload, type AnnotatorLabels, type AnnotationPayload,
+} from './annotator.ts'
+import { BROWSER_CSS } from './styles.ts'
+import type { BoardInputHandle } from '../editor.tsx'
+
+/**
+ * The module-table `require` the shell's client-module factory binds around
+ * this bundle; `react-dom/client` is resolved through it.
+ */
+declare const require: (specifier: string) => unknown
+
+/** A draft the browser may write an annotation into. */
+export interface TargetEntry {
+  /** Registry key: `composer`, or `reply:<threadId>`. */
+  readonly key: string
+  /** Name shown when the user has to choose a landing spot. */
+  readonly label: string
+  /** Live handle of the mounted editor. */
+  readonly input: { readonly current: BoardInputHandle | null }
+  /** Adds an attachment to the same draft the text went into. */
+  readonly addFiles?: (files: readonly File[]) => void
+}
+
+/** React root handle, shaped so the module table's `createRoot` fits it. */
+interface RootHandle {
+  render(node: React.ReactNode): void
+  unmount(): void
+}
+
+/**
+ * `react-dom/client` from the shell's module table.
+ *
+ * The toolbar needs its own root on a body-level host, which is not reachable
+ * through a slot. A shell that does not seed the entry disables the browser
+ * instead of crashing the panel.
+ */
+const createRootOf: ((container: Element) => RootHandle) | null = (() => {
+  try {
+    const entry = require('react-dom/client') as { createRoot?: (container: Element) => RootHandle } | undefined
+    return typeof entry?.createRoot === 'function' ? entry.createRoot : null
+  } catch {
+    return null
+  }
+})()
+
+/** Poll spacing for a committed annotation. */
+const ANNOTATE_POLL_MS = 350
+
+/** How long a chrome notice stays before it clears itself. */
+const NOTICE_TTL_MS = 6000
+
+/**
+ * How long a dock request waits for the panel's slot before falling back.
+ *
+ * Returning to the board mounts the panel asynchronously, so the split cannot
+ * be placed in the same tick; a shell that has no panel at all never reports a
+ * rectangle, and the page has to stay reachable.
+ */
+const DOCK_GRACE_MS = 800
+
+/** Public surface `client.tsx` uses. */
+export interface Browser {
+  /** Stable listener for `useSyncExternalStore`. */
+  readonly subscribe: (listener: () => void) => () => void
+  /** Stable snapshot reader for `useSyncExternalStore`. */
+  readonly get: () => BrowserState
+  /** Whether this shell can host a guest at all. */
+  available(): boolean
+  /** Open the browser, optionally forcing a form. */
+  open(mode?: BrowserMode): void
+  /** Open when closed, hide when open. */
+  toggle(): void
+  /** Hide the container; guests stay alive. */
+  hide(): void
+  /** Align the container to the panel's slot, or hide it when the slot is gone. */
+  place(rect: Rect | null): void
+  /** The storage identity new tabs are created against. */
+  setWorkspace(key: string): void
+  /**
+   * Register a mounted draft as an annotation target.
+   * @param entry - the target, with a live handle.
+   * @returns an unregister function.
+   */
+  registerTarget(entry: TargetEntry): () => void
+  /**
+   * Start inspecting the active page, locked to one target.
+   * @param target - where the result should land; defaults to the last used target.
+   */
+  startAnnotation(target?: AnnotationTarget): void
+  /** Release every guest, remove the container, and stop polling. */
+  dispose(): void
+}
+
+/** Construction options. */
+export interface BrowserOptions {
+  /** Dictionary lookup bound to this plugin's namespace. */
+  readonly t: Translate
+  /** Brings the board's main panel back; a no-op when this shell has no layout. */
+  readonly selectPanel: () => void
+}
+
+/** The stylesheet the plugin installs alongside its own. */
+export const browserStyles = BROWSER_CSS
+
+/**
+ * Own the browser for one plugin instance.
+ * @param options - dictionary and panel selection.
+ * @returns the controller.
+ */
+export function createBrowser(options: BrowserOptions): Browser {
+  return new BrowserController(options)
+}
+
+class BrowserController implements Browser, BrowserActions {
+  private readonly options: BrowserOptions
+  private readonly store: BrowserStore
+  private readonly guests = new Map<string, Guest>()
+  private readonly targets = new Map<string, TargetEntry>()
+  private carrier: Carrier | undefined
+  private root: RootHandle | undefined
+  private mounted = false
+  /** Last rectangle the panel reported, in viewport pixels. */
+  private panelRect: Rect | null = null
+  /** Storage identity for tabs created from now on. */
+  private workspace = 'dispatch-board'
+  private reconciling = false
+  private noticeTimer: ReturnType<typeof setTimeout> | null = null
+  /** Pending fallback for a dock request that never received a slot. */
+  private dockTimer: ReturnType<typeof setTimeout> | null = null
+  private annotateTimer: ReturnType<typeof setInterval> | null = null
+  /** Tab the annotation poll belongs to. */
+  private annotateTab = ''
+  private disposed = false
+
+  constructor(options: BrowserOptions) {
+    this.options = options
+    this.store = new BrowserStore(readStorage())
+    this.store.subscribe(this.onStoreChange)
+  }
+
+  // -- Browser ------------------------------------------------------------
+
+  readonly subscribe = (listener: () => void): (() => void) => this.store.subscribe(listener)
+
+  readonly get = (): BrowserState => this.store.get()
+
+  available(): boolean {
+    return desktopBridge() !== undefined && createRootOf !== null
+  }
+
+  open(mode?: BrowserMode): void {
+    if (this.disposed) return
+    if (!this.available()) {
+      this.tell(this.options.t('browserUnsupported'), 'warn')
+      return
+    }
+    if (!this.ensureMounted()) return
+    this.store.patch({ open: true, ...(mode === undefined ? {} : { mode }) })
+    this.reconcile()
+  }
+
+  toggle(): void {
+    if (this.store.get().open) this.hide()
+    else this.open()
+  }
+
+  hide(): void {
+    this.closeFind()
+    if (this.store.get().annotation.running) this.stopAnnotation()
+    this.store.patch({ open: false })
+    this.reconcile()
+  }
+
+  place(rect: Rect | null): void {
+    this.panelRect = rect
+    if (rect !== null && this.dockTimer !== null) {
+      clearTimeout(this.dockTimer)
+      this.dockTimer = null
+    }
+    // A guest attached while its host has no box can come up blank, so the
+    // reconciler attaches guests only after this rect has been applied.
+    this.reconcile()
+  }
+
+  setWorkspace(key: string): void {
+    if (key.length === 0) return
+    this.workspace = key
+  }
+
+  registerTarget(entry: TargetEntry): () => void {
+    this.targets.set(entry.key, entry)
+    this.publishTargets()
+    return () => {
+      if (this.targets.get(entry.key) !== entry) return
+      this.targets.delete(entry.key)
+      this.publishTargets()
+    }
+  }
+
+  startAnnotation(target?: AnnotationTarget): void {
+    const state = this.store.get()
+    const tab = activeTabOf(state.tabSet)
+    if (tab === undefined) {
+      this.tell(this.options.t('browserNoTab'), 'warn')
+      return
+    }
+    const guest = this.guests.get(tab.id)
+    if (guest === undefined) {
+      this.tell(this.options.t('browserNoPage'), 'warn')
+      return
+    }
+    const chosen = target ?? state.annotation.target ?? this.defaultTarget()
+    this.store.patch({ annotation: { running: true, target: chosen, pending: state.annotation.pending } })
+    void startInspection(guest, this.annotatorLabels()).then((started) => {
+      if (!started) {
+        this.store.patch({ annotation: { running: false, target: null, pending: this.store.get().annotation.pending } })
+        this.tell(this.options.t('browserNoGuest'), 'warn')
+        return
+      }
+      this.annotateTab = tab.id
+      this.startPolling()
+    })
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.stopPolling()
+    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer)
+    this.noticeTimer = null
+    if (this.dockTimer !== null) clearTimeout(this.dockTimer)
+    this.dockTimer = null
+    this.store.flush()
+    this.root?.unmount()
+    this.root = undefined
+    this.mounted = false
+    for (const guest of this.guests.values()) void guest.dispose()
+    this.guests.clear()
+    this.carrier?.dispose()
+    this.carrier = undefined
+  }
+
+  // -- BrowserActions -----------------------------------------------------
+
+  setMode(mode: BrowserMode): void {
+    const state = this.store.get()
+    if (mode === state.mode) return
+    if (mode === 'split') {
+      // Splitting needs a slot: bring the panel back first, then let its
+      // rectangle arrive through `place`. Until it does, the container stays
+      // hidden rather than covering a page it cannot align to.
+      const docked = this.panelRect !== null
+      this.store.patch({ mode: 'split' })
+      this.reconcile()
+      if (docked) return
+      this.options.selectPanel()
+      if (this.dockTimer !== null) clearTimeout(this.dockTimer)
+      this.dockTimer = setTimeout(() => {
+        this.dockTimer = null
+        if (this.panelRect !== null || this.store.get().mode !== 'split') return
+        this.store.patch({ mode: 'float' })
+        this.tell(this.options.t('browserPanelMissing'), 'warn')
+      }, DOCK_GRACE_MS)
+      return
+    }
+    const start = this.panelRect ?? state.float
+    this.store.patch({ mode: 'float', float: clampRect(start) })
+    this.reconcile()
+  }
+
+  newTab(): void {
+    const before = this.store.get().tabSet.tabs.length
+    if (before >= TAB_LIMIT) {
+      this.tell(this.options.t('browserTabLimit', { n: TAB_LIMIT }), 'warn')
+      return
+    }
+    this.store.addTab(this.workspace, '')
+    this.reconcile()
+  }
+
+  activate(id: string): void {
+    this.store.activateTab(id)
+    this.reconcile()
+  }
+
+  closeTab(id: string): void {
+    this.store.closeTab(id)
+    this.reconcile()
+  }
+
+  reopenTab(): void {
+    if (!this.store.reopenTab()) {
+      this.tell(this.options.t('browserNothingClosed'), 'warn')
+      return
+    }
+    this.reconcile()
+  }
+
+  back(): void {
+    this.activeGuest()?.back()
+  }
+
+  forward(): void {
+    this.activeGuest()?.forward()
+  }
+
+  reload(): void {
+    const tab = activeTabOf(this.store.get().tabSet)
+    if (tab === undefined) return
+    const guest = this.guests.get(tab.id)
+    if (guest === undefined) {
+      this.reconcile()
+      return
+    }
+    // A failed load leaves an error document; reload would repeat it.
+    if (tab.error.length > 0 && tab.url.length > 0) {
+      this.store.patchTab(tab.id, { error: '', phase: 'pending' })
+      void guest.navigate(tab.url)
+      return
+    }
+    guest.reload()
+  }
+
+  stop(): void {
+    this.activeGuest()?.stop()
+  }
+
+  rebuild(): void {
+    const tab = activeTabOf(this.store.get().tabSet)
+    if (tab === undefined) return
+    const guest = this.guests.get(tab.id)
+    if (guest === undefined) {
+      this.reconcile()
+      return
+    }
+    this.store.patchTab(tab.id, { phase: 'pending', error: '' })
+    void guest.rebuild()
+  }
+
+  navigate(address: string): void {
+    const url = normalizeAddress(address)
+    if (url === null) {
+      this.tell(this.options.t('browserBadAddress'), 'warn')
+      return
+    }
+    const tab = activeTabOf(this.store.get().tabSet)
+    if (tab === undefined) return
+    const guest = this.guests.get(tab.id)
+    if (guest === undefined) {
+      this.store.patchTab(tab.id, { url, error: '', phase: 'pending' })
+      this.reconcile()
+      return
+    }
+    this.store.patchTab(tab.id, { error: '', loading: true })
+    void guest.navigate(url)
+  }
+
+  pull(url: string): void {
+    this.navigate(url)
+  }
+
+  setZoom(zoom: number): void {
+    const tab = activeTabOf(this.store.get().tabSet)
+    if (tab === undefined) return
+    const next = clampZoom(zoom)
+    if (next === tab.zoom) return
+    this.store.patchTab(tab.id, { zoom: next })
+    this.guests.get(tab.id)?.applyZoom(next)
+  }
+
+  toggleFind(): void {
+    const state = this.store.get()
+    if (state.find.open) {
+      this.closeFind()
+      return
+    }
+    this.store.patch({ find: { open: true, query: state.find.query, matches: 0, active: 0 } })
+  }
+
+  setFindQuery(query: string): void {
+    const state = this.store.get()
+    if (state.find.query === query) return
+    this.store.patch({ find: { ...state.find, query, matches: 0, active: 0 } })
+    this.activeGuest()?.find(query, true)
+  }
+
+  findNext(forward: boolean): void {
+    const state = this.store.get()
+    if (state.find.query.length === 0) return
+    this.activeGuest()?.find(state.find.query, forward, true)
+  }
+
+  closeFind(): void {
+    const state = this.store.get()
+    if (!state.find.open) return
+    this.activeGuest()?.stopFind()
+    this.store.patch({ find: { open: false, query: '', matches: 0, active: 0 } })
+  }
+
+  toggleBookmark(): void {
+    const tab = activeTabOf(this.store.get().tabSet)
+    if (tab === undefined || tab.url.length === 0) {
+      this.tell(this.options.t('browserNoPage'), 'warn')
+      return
+    }
+    this.store.toggleBookmark(tab.url, tab.title)
+  }
+
+  clearHistory(): void {
+    this.store.clearHistory()
+  }
+
+  stopAnnotation(): void {
+    this.stopPolling()
+    const guest = this.guests.get(this.annotateTab) ?? this.activeGuest()
+    if (guest !== undefined) void stopInspection(guest)
+    this.annotateTab = ''
+    this.resetAnnotation()
+  }
+
+  chooseTarget(key: string): void {
+    const state = this.store.get()
+    const pending = state.annotation.pending
+    if (pending === null) return
+    if (!this.writeInto(key, pending)) {
+      this.tell(this.options.t('browserAnnotationMissed'), 'warn')
+      return
+    }
+    this.clearPending()
+  }
+
+  dropPending(): void {
+    this.clearPending()
+  }
+
+  dismissNotice(id: number): void {
+    this.store.clearNotice(id)
+  }
+
+  beginDrag(event: React.PointerEvent, mode: 'move' | ResizeCorner): void {
+    if (this.store.get().mode !== 'float') return
+    const start = this.store.get().float
+    const originX = event.clientX
+    const originY = event.clientY
+    const previousSelect = document.body.style.userSelect
+    document.body.style.userSelect = 'none'
+    const move = (moveEvent: PointerEvent): void => {
+      const dx = moveEvent.clientX - originX
+      const dy = moveEvent.clientY - originY
+      let next: Rect
+      if (mode === 'move') {
+        next = { ...start, left: start.left + dx, top: start.top + dy }
+      } else {
+        const west = mode === 'nw' || mode === 'sw'
+        const north = mode === 'nw' || mode === 'ne'
+        next = {
+          left: west ? start.left + dx : start.left,
+          top: north ? start.top + dy : start.top,
+          width: west ? start.width - dx : start.width + dx,
+          height: north ? start.height - dy : start.height + dy,
+        }
+      }
+      this.store.patch({ float: clampRect(next) })
+    }
+    const end = (): void => {
+      document.body.style.userSelect = previousSelect
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+      this.store.flush()
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+  }
+
+  // -- Internals ----------------------------------------------------------
+
+  private readonly onStoreChange = (): void => {
+    this.reconcile()
+  }
+
+  /**
+   * Mount the carrier and toolbar once.
+   * @returns whether the browser can render here.
+   */
+  private ensureMounted(): boolean {
+    if (this.mounted) return true
+    if (!this.available()) return false
+    const carrier = createCarrier()
+    this.carrier = carrier
+    const root = createRootOf?.(carrier.chrome)
+    if (root === undefined || root === null) {
+      carrier.dispose()
+      this.carrier = undefined
+      return false
+    }
+    this.root = root
+    this.mounted = true
+    const props: ChromeProps = {
+      subscribe: this.store.subscribe,
+      get: this.store.get,
+      actions: this,
+      t: this.options.t,
+      portal: carrier.pages,
+    }
+    root.render(React.createElement(BrowserChrome, props))
+    return true
+  }
+
+  /**
+   * Bring guests in line with the store.
+   *
+   * Runs on every store change and on every placement, so it must be
+   * idempotent: an existing guest is reused, visibility is assigned, and a
+   * change it makes itself does not re-enter it.
+   */
+  private reconcile(): void {
+    if (this.reconciling || this.disposed) return
+    this.reconciling = true
+    try {
+      const carrier = this.carrier
+      if (carrier === undefined) return
+      let state = this.store.get()
+      if (!state.open) {
+        carrier.place(null)
+        return
+      }
+      if (state.tabSet.tabs.length === 0) {
+        this.store.addTab(this.workspace, '')
+        state = this.store.get()
+      }
+      for (const [id, guest] of [...this.guests]) {
+        if (state.tabSet.tabs.some(tab => tab.id === id)) continue
+        this.guests.delete(id)
+        void guest.dispose()
+      }
+      this.applyPlacement()
+      // A hidden carrier has no box to attach into; the guests arrive on the
+      // next placement, which is also what brings the container back.
+      if (!carrier.visible) return
+      for (const tab of state.tabSet.tabs) this.ensureGuest(tab)
+      for (const tab of state.tabSet.tabs) this.guests.get(tab.id)?.setVisible(tab.id === state.tabSet.activeId)
+    } finally {
+      this.reconciling = false
+    }
+  }
+
+  /**
+   * Attach a guest for one tab when it has an address.
+   * @param tab - the tab record.
+   * @returns the guest, or `undefined` for a tab that has not navigated yet.
+   */
+  private ensureGuest(tab: TabRecord): Guest | undefined {
+    const existing = this.guests.get(tab.id)
+    if (existing !== undefined) return existing
+    const carrier = this.carrier
+    if (carrier === undefined || tab.url.length === 0) return undefined
+    const guest = new Guest({
+      workspace: tab.workspace,
+      host: carrier.pages,
+      zoom: tab.zoom,
+      onState: (state) => {
+        this.store.patchTab(tab.id, {
+          url: state.url.length > 0 ? state.url : tab.url,
+          title: state.title,
+          phase: tabPhaseOf(state.phase),
+          loading: state.loading,
+          error: state.error,
+          canGoBack: state.canGoBack,
+          canGoForward: state.canGoForward,
+        })
+      },
+      onCommit: (url, title) => {
+        this.store.patchTab(tab.id, { url, title })
+        this.store.rememberVisit(url, title)
+      },
+      onOpenRequested: (url) => {
+        const next = normalizeAddress(url)
+        if (next === null) return
+        if (this.store.get().tabSet.tabs.length >= TAB_LIMIT) {
+          this.tell(this.options.t('browserTabLimit', { n: TAB_LIMIT }), 'warn')
+          return
+        }
+        this.store.addTab(this.workspace, next)
+        this.reconcile()
+      },
+      onFind: (matches, active) => {
+        const find = this.store.get().find
+        this.store.patch({ find: { ...find, matches, active } })
+      },
+    })
+    this.guests.set(tab.id, guest)
+    void guest.attach(tab.url)
+    return guest
+  }
+
+  /** Put the container where the current form wants it. */
+  private applyPlacement(): void {
+    const carrier = this.carrier
+    if (carrier === undefined) return
+    const state = this.store.get()
+    if (!state.open) {
+      carrier.place(null)
+      return
+    }
+    if (state.mode === 'float') {
+      carrier.frame.classList.add('is-float')
+      carrier.place(clampRect(state.float))
+      return
+    }
+    carrier.frame.classList.remove('is-float')
+    carrier.place(usableRect(this.panelRect) ? this.panelRect : null)
+  }
+
+  private activeGuest(): Guest | undefined {
+    const tab = activeTabOf(this.store.get().tabSet)
+    return tab === undefined ? undefined : this.guests.get(tab.id)
+  }
+
+  /** Start watching the page for a committed annotation. */
+  private startPolling(): void {
+    this.stopPolling()
+    const tabId = this.annotateTab
+    this.annotateTimer = setInterval(() => {
+      const guest = this.guests.get(tabId)
+      if (guest === undefined) {
+        this.stopPolling()
+        this.annotateTab = ''
+        this.resetAnnotation()
+        return
+      }
+      void this.pollOnce(guest, tabId)
+    }, ANNOTATE_POLL_MS)
+  }
+
+  private async pollOnce(guest: Guest, tabId: string): Promise<void> {
+    const payload = await takePayload(guest)
+    if (payload !== null) {
+      this.stopPolling()
+      this.annotateTab = ''
+      await this.commitAnnotation(guest, payload)
+      return
+    }
+    if (tabId === this.annotateTab && !(await inspectionActive(guest))) {
+      this.stopPolling()
+      this.annotateTab = ''
+      this.resetAnnotation()
+    }
+  }
+
+  /** Drop inspection mode while keeping a payload that is already pending. */
+  private resetAnnotation(): void {
+    const state = this.store.get()
+    if (!state.annotation.running) return
+    this.store.patch({ annotation: { running: false, target: null, pending: state.annotation.pending } })
+  }
+
+  /**
+   * Turn a page payload into draft text and, when asked, a screenshot.
+   * @param guest - the guest the payload came from.
+   * @param payload - validated page result.
+   */
+  private async commitAnnotation(guest: Guest, payload: AnnotationPayload): Promise<void> {
+    const state = this.store.get()
+    const target = state.annotation.target ?? this.defaultTarget()
+    let file: File | null = null
+    if (payload.shot) {
+      file = await this.shoot(guest, payload)
+      if (file === null) this.tell(this.options.t('browserShotFailed'), 'warn')
+    }
+    const text = annotationText(payload)
+    if (this.writeInto(keyOf(target), { text, file })) {
+      this.store.patch({ annotation: { running: false, target: null, pending: null } })
+      return
+    }
+    this.store.patch({
+      annotation: { running: false, target: null, pending: { text, file } },
+    })
+    this.tell(this.options.t('browserTargetGone'), 'warn')
+  }
+
+  /**
+   * Capture the annotated element.
+   * @param guest - the guest the payload came from.
+   * @param payload - validated page result.
+   * @returns the image as a file, or `null` when the capture failed.
+   */
+  private async shoot(guest: Guest, payload: AnnotationPayload): Promise<File | null> {
+    try {
+      await concealOverlay(guest)
+      await new Promise<void>((resolve) => { window.requestAnimationFrame(() => resolve()) })
+      const dataUrl = await guest.capture(captureRect(payload.rect, guest.zoomFactor(), guest.viewportSize()))
+      const response = await fetch(dataUrl)
+      const blob = await response.blob()
+      return new File([blob], `annotation-${Date.now()}.png`, { type: 'image/png' })
+    } catch {
+      return null
+    } finally {
+      void revealOverlay(guest)
+    }
+  }
+
+  /**
+   * Write an annotation into a registered draft.
+   * @param key - registry key of the target.
+   * @param content - text and optional screenshot.
+   * @returns whether the draft accepted it.
+   */
+  private writeInto(key: string, content: PendingAnnotation): boolean {
+    const entry = this.targets.get(key)
+    if (entry === undefined) return false
+    const handle = entry.input.current
+    if (handle === null || handle === undefined) return false
+    handle.append(content.text)
+    if (content.file !== null) entry.addFiles?.([content.file])
+    handle.focus()
+    this.tell(this.options.t('browserAnnotationAdded', { target: entry.label }))
+    return true
+  }
+
+  private clearPending(): void {
+    const state = this.store.get()
+    if (state.annotation.pending === null) return
+    this.store.patch({ annotation: { running: false, target: null, pending: null } })
+  }
+
+  /** Where an annotation lands when the user did not pick. */
+  private defaultTarget(): AnnotationTarget {
+    const composer = this.targets.get('composer')
+    if (composer !== undefined) return { kind: 'composer' }
+    const reply = [...this.targets.values()].find(entry => entry.key.startsWith('reply:'))
+    if (reply !== undefined) return { kind: 'reply', threadId: reply.key.slice('reply:'.length) }
+    return { kind: 'composer' }
+  }
+
+  private publishTargets(): void {
+    const rows: TargetOption[] = [...this.targets.values()]
+      .sort((left, right) => rank(left.key) - rank(right.key))
+      .map(entry => ({ key: entry.key, label: entry.label }))
+    this.store.setTargets(rows)
+  }
+
+  private annotatorLabels(): AnnotatorLabels {
+    const t = this.options.t
+    return {
+      titlePrefix: t('annotatorTitle'),
+      placeholder: t('annotatorNotePlaceholder'),
+      shot: t('annotatorShot'),
+      submit: t('annotatorSubmit'),
+      cancel: t('annotatorCancel'),
+      hint: t('annotatorHint'),
+    }
+  }
+
+  private stopPolling(): void {
+    if (this.annotateTimer !== null) clearInterval(this.annotateTimer)
+    this.annotateTimer = null
+  }
+
+  private tell(text: string, tone: 'info' | 'warn' = 'info'): void {
+    this.store.notice(text, tone)
+    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer)
+    const id = this.store.get().notice?.id ?? 0
+    this.noticeTimer = setTimeout(() => {
+      this.noticeTimer = null
+      this.store.clearNotice(id)
+    }, NOTICE_TTL_MS)
+  }
+}
+
+/**
+ * Whether a slot rectangle is big enough to attach a guest into.
+ *
+ * The panel reports its box from a layout effect; a box that is still collapsed
+ * (or reported mid-transition) would leave the guest attached at zero size.
+ * @param rect - the reported rectangle, or `null`.
+ * @returns whether the carrier can be shown there.
+ */
+function usableRect(rect: Rect | null): rect is Rect {
+  return rect !== null && rect.width >= 80 && rect.height >= 80
+}
+
+/** Sort key placing the composer before every reply box. */
+function rank(key: string): number {
+  return key === 'composer' ? 0 : 1
+}
+
+/**
+ * Registry key for a target.
+ * @param target - the annotation target.
+ * @returns its registry key.
+ */
+export function keyOf(target: AnnotationTarget): string {
+  return target.kind === 'composer' ? 'composer' : `reply:${target.threadId}`
+}
+
+/**
+ * Map a guest phase onto a tab phase.
+ * @param phase - the guest's own phase.
+ * @returns the tab phase shown in the strip.
+ */
+function tabPhaseOf(phase: string): TabPhase {
+  switch (phase) {
+    case 'acquiring': return 'acquiring'
+    case 'attached': return 'attached'
+    case 'failed': return 'failed'
+    default: return 'pending'
+  }
+}
+
+/**
+ * The storage this browser persists into.
+ * @returns localStorage, or `null` when the shell refuses it.
+ */
+function readStorage(): Storage | null {
+  try {
+    const storage = window.localStorage
+    const probe = 'db-browser.probe'
+    storage.setItem(probe, '1')
+    storage.removeItem(probe)
+    return storage
+  } catch {
+    return null
+  }
+}

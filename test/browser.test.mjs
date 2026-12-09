@@ -1,0 +1,215 @@
+/**
+ * Pure-function tests for the browser's helpers.
+ *
+ * Run with `node --test test/`. Node strips the TypeScript types directly, so
+ * the tested modules are the ones the bundle imports — no separate build.
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { annotationText, captureRect, readPayload } from '../src/browser/annotator.ts'
+import {
+  bookmarked, emptyHistory, readEntries, rememberEntry, toggleBookmark, HISTORY_LIMIT,
+} from '../src/browser/history.ts'
+import {
+  activateTab, activeTabOf, addTab, clampZoom, closeTab, emptyTabSet, newTabId, patchTab,
+  pendingTab, reopenTab, tabTitle, TAB_LIMIT,
+} from '../src/browser/tabs.ts'
+import { bootstrapLease, displayAddress, isBootstrapDocument, normalizeAddress, sameAddress } from '../src/browser/url.ts'
+
+test('normalizeAddress accepts bare hosts and both web schemes', () => {
+  assert.equal(normalizeAddress('example.com'), 'https://example.com/')
+  assert.equal(normalizeAddress('  example.com/a?b=1  '), 'https://example.com/a?b=1')
+  assert.equal(normalizeAddress('localhost:3000'), 'https://localhost:3000/')
+  assert.equal(normalizeAddress('HTTP://EXAMPLE.com/x'), 'http://example.com/x')
+})
+
+test('normalizeAddress refuses everything the guest would not load', () => {
+  for (const input of [
+    '', '   ', 'javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,hi',
+    'about:blank', 'chrome://settings', 'http://', `https://${'x'.repeat(3000)}`,
+  ]) {
+    assert.equal(normalizeAddress(input), null, `expected refusal for ${input.slice(0, 24)}`)
+  }
+})
+
+test('bootstrap documents are recognised per lease', () => {
+  assert.equal(bootstrapLease('about:blank#lease-1'), 'lease-1')
+  assert.equal(bootstrapLease('https://example.com/'), '')
+  assert.equal(isBootstrapDocument('about:blank#lease-1', 'lease-1'), true)
+  assert.equal(isBootstrapDocument('about:blank#lease-2', 'lease-1'), false)
+  assert.equal(isBootstrapDocument('https://example.com/', ''), false)
+  assert.equal(isBootstrapDocument('about:blank', 'ab'), false)
+})
+
+test('displayAddress drops the trailing slash of a bare origin', () => {
+  assert.equal(displayAddress('https://example.com/'), 'example.com')
+  assert.equal(displayAddress('https://example.com/a?b=1#c'), 'example.com/a?b=1#c')
+  assert.equal(displayAddress(''), '')
+  assert.equal(displayAddress('not a url'), 'not a url')
+})
+
+test('sameAddress tolerates the canonical slash', () => {
+  assert.equal(sameAddress('https://example.com', 'https://example.com/'), true)
+  assert.equal(sameAddress('https://example.com/a', 'https://example.com/b'), false)
+})
+
+test('rememberEntry keeps one row per address, newest first', () => {
+  const first = rememberEntry([], { url: 'https://a.test/', title: 'a', at: 1 })
+  const second = rememberEntry(first, { url: 'https://b.test/', title: 'b', at: 2 })
+  const again = rememberEntry(second, { url: 'https://a.test/', title: 'a2', at: 3 })
+  assert.deepEqual(again.map(row => row.url), ['https://a.test/', 'https://b.test/'])
+  assert.equal(again[0]?.title, 'a2')
+})
+
+test('rememberEntry caps the list and ignores an empty address', () => {
+  let rows = emptyHistory()
+  for (let index = 0; index < HISTORY_LIMIT + 20; index += 1) {
+    rows = rememberEntry(rows, { url: `https://a.test/${index}`, title: '', at: index })
+  }
+  assert.equal(rows.length, HISTORY_LIMIT)
+  assert.equal(rows[0]?.url, `https://a.test/${HISTORY_LIMIT + 19}`)
+  assert.deepEqual(rememberEntry(rows, { url: '', title: '', at: 0 }), rows)
+})
+
+test('toggleBookmark adds, recognises, then removes', () => {
+  const saved = toggleBookmark([], { url: 'https://a.test/', title: 'a', at: 1 })
+  assert.equal(saved.length, 1)
+  assert.equal(bookmarked(saved, 'https://a.test/'), true)
+  assert.equal(bookmarked(saved, 'https://b.test/'), false)
+  assert.deepEqual(toggleBookmark(saved, { url: 'https://a.test/', title: 'a', at: 2 }), [])
+})
+
+test('readEntries drops rows a stored value cannot render', () => {
+  const rows = readEntries([
+    { url: 'https://a.test/', title: 'a', at: 1 },
+    { url: '', title: 'b', at: 2 },
+    { url: 'https://c.test/', title: 3, at: 3 },
+    { url: 'https://d.test/', title: 'd', at: 'x' },
+    null,
+    'nope',
+  ], 10)
+  assert.deepEqual(rows, [{ url: 'https://a.test/', title: 'a', at: 1 }])
+  assert.deepEqual(readEntries('nope', 10), [])
+})
+
+test('addTab refuses past the limit and activates what it adds', () => {
+  let set = emptyTabSet()
+  for (let index = 0; index < TAB_LIMIT; index += 1) {
+    const next = addTab(set, pendingTab(`tab-${index + 1}`, 'cwd:/tmp'))
+    assert.notEqual(next, null)
+    set = next
+  }
+  assert.equal(set.tabs.length, TAB_LIMIT)
+  assert.equal(set.activeId, `tab-${TAB_LIMIT}`)
+  assert.equal(addTab(set, pendingTab('tab-extra', 'cwd:/tmp')), null)
+})
+
+test('closeTab moves to the right neighbour, then to the left', () => {
+  let set = emptyTabSet()
+  set = addTab(set, pendingTab('a', 'w'))
+  set = addTab(set, pendingTab('b', 'w'))
+  set = addTab(set, pendingTab('c', 'w'))
+  set = activateTab(set, 'b')
+  const afterMiddle = closeTab(set, 'b')
+  assert.deepEqual(afterMiddle.tabs.map(tab => tab.id), ['a', 'c'])
+  assert.equal(afterMiddle.activeId, 'c')
+  const afterLast = closeTab(afterMiddle, 'c')
+  assert.equal(afterLast.activeId, 'a')
+  const afterOnly = closeTab(afterLast, 'a')
+  assert.equal(afterOnly.activeId, '')
+  assert.equal(afterOnly.closed.length, 3)
+})
+
+test('closing an inactive tab keeps the active one and keeps the closed stack capped', () => {
+  let set = emptyTabSet()
+  set = addTab(set, pendingTab('a', 'w'))
+  set = addTab(set, pendingTab('b', 'w'))
+  const closed = closeTab(set, 'a')
+  assert.equal(closed.activeId, 'b')
+  assert.deepEqual(closed.closed.map(tab => tab.id), ['a'])
+})
+
+test('patchTab returns the same set when nothing changes', () => {
+  const set = addTab(emptyTabSet(), pendingTab('a', 'w'))
+  assert.notEqual(set, null)
+  const typed = set
+  assert.equal(patchTab(typed, 'a', { title: '' }), typed)
+  assert.equal(patchTab(typed, 'a', { title: 'x' }).tabs[0]?.title, 'x')
+  assert.equal(patchTab(typed, 'missing', { title: 'x' }), typed)
+})
+
+test('reopenTab restores the last closed tab under a fresh id', () => {
+  let set = emptyTabSet()
+  set = addTab(set, pendingTab('a', 'cwd:/w'))
+  set = addTab(set, pendingTab('b', 'cwd:/w'))
+  const withUrl = patchTab(set, 'b', { url: 'https://example.com/', title: 'Example' })
+  const closed = closeTab(withUrl, 'b')
+  const reopened = reopenTab(closed)
+  assert.notEqual(reopened, null)
+  const restored = activeTabOf(reopened)
+  assert.equal(restored?.url, 'https://example.com/')
+  assert.equal(restored?.title, 'Example')
+  assert.equal(restored?.phase, 'pending')
+  assert.notEqual(restored?.id, 'b')
+  assert.equal(reopenTab(emptyTabSet()), null)
+})
+
+test('newTabId skips ids already in use', () => {
+  assert.equal(newTabId([]), 'tab-1')
+  assert.equal(newTabId(['tab-1']), 'tab-2')
+  assert.equal(newTabId(['tab-1', 'tab-2', 'tab-3']), 'tab-4')
+})
+
+test('clampZoom bounds and rounds', () => {
+  assert.equal(clampZoom(0.1), 0.5)
+  assert.equal(clampZoom(3), 2)
+  assert.equal(clampZoom(1.04), 1)
+  assert.equal(clampZoom(Number.NaN), 1)
+})
+
+test('tabTitle falls back to the address, then to a placeholder', () => {
+  const tab = pendingTab('a', 'w', 'https://example.com/')
+  assert.equal(tabTitle(tab, 'example.com'), 'example.com')
+  assert.equal(tabTitle({ ...tab, title: '  Real  ' }, 'example.com'), 'Real')
+  assert.equal(tabTitle(tab, ''), '新标签页')
+})
+
+test('readPayload accepts a complete payload and refuses partial ones', () => {
+  const good = {
+    url: 'https://a.test/', title: 'A', selector: 'p.intro', tagName: 'p', text: 'hi', note: 'fix',
+    shot: true, rect: { x: 1, y: 2, width: 3, height: 4 }, viewport: { x: 0, y: 0, width: 800, height: 600 },
+  }
+  const parsed = readPayload(good)
+  assert.notEqual(parsed, null)
+  assert.equal(parsed?.shot, true)
+  assert.equal(parsed?.rect.width, 3)
+  assert.equal(readPayload({ ...good, selector: '' }), null)
+  assert.equal(readPayload({ ...good, rect: { x: 1, y: 2 } }), null)
+  assert.equal(readPayload(null), null)
+})
+
+test('annotationText states the page, element, position, and note', () => {
+  const payload = {
+    url: 'https://a.test/', title: 'A', selector: 'p.intro', tagName: 'p', text: 'hi', note: 'make it bigger',
+    shot: false, rect: { x: 400, y: 30, width: 100, height: 40 },
+    viewport: { x: 0, y: 0, width: 800, height: 600 },
+  }
+  const text = annotationText(payload)
+  assert.match(text, /^【标注】\n/)
+  assert.match(text, /页面：https:\/\/a\.test\//)
+  assert.match(text, /元素：p\.intro/)
+  assert.match(text, /文字：hi/)
+  assert.match(text, /右|中/)
+  assert.match(text, /我的备注：make it bigger\n$/)
+})
+
+test('captureRect scales by zoom and stays inside the widget', () => {
+  const rect = captureRect({ x: 10, y: 20, width: 100, height: 50 }, 1, { width: 800, height: 600 })
+  assert.deepEqual(rect, { x: 10, y: 20, width: 100, height: 50 })
+  const zoomed = captureRect({ x: 10, y: 20, width: 100, height: 50 }, 2, { width: 800, height: 600 })
+  assert.deepEqual(zoomed, { x: 20, y: 40, width: 200, height: 100 })
+  const clamped = captureRect({ x: 790, y: 590, width: 100, height: 100 }, 1, { width: 800, height: 600 })
+  assert.deepEqual(clamped, { x: 790, y: 590, width: 10, height: 10 })
+  const negative = captureRect({ x: -20, y: -20, width: 0, height: 0 }, 1, { width: 800, height: 600 })
+  assert.deepEqual(negative, { x: 0, y: 0, width: 1, height: 1 })
+})

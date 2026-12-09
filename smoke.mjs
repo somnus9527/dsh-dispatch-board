@@ -3130,6 +3130,19 @@ await foldRemount()
 expect(foldCards().every(card => !isFolded(card)),
   'returning to the board must keep the answers the user opened')
 
+// The built-in browser is desktop-only: the entry must be visible, disabled,
+// and it must not mount a carrier or create a guest on the Web shell.
+const browserButton = document.querySelector('[data-db="browser-trigger"]')
+expect(browserButton !== null, 'the board should offer the browser entry')
+expect(browserButton.disabled === true, 'the browser entry should be disabled without the desktop host')
+await click(browserButton)
+expect(document.querySelector('.dbb-frame') === null, 'a disabled browser entry must not mount the carrier')
+expect(document.querySelector('webview') === null, 'no guest should be created on the Web shell')
+expect(
+  Object.keys(window.localStorage).every(key => !key.startsWith('db-browser.')),
+  'a disabled browser entry must not persist browser state',
+)
+
 console.log(JSON.stringify({
   ok: true,
   calls: calls.map(([name]) => name),
@@ -3141,6 +3154,10 @@ console.log(JSON.stringify({
   composer: {
     workspace: document.querySelector('.db-target')?.textContent,
     mode: document.querySelector('.db-mode.is-active')?.textContent,
+  },
+  browser: {
+    entryDisabled: document.querySelector('[data-db="browser-trigger"]')?.disabled === true,
+    carrier: document.querySelector('.dbb-frame') !== null,
   },
 }, null, 2))
 process.exit(0)

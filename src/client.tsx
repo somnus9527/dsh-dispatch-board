@@ -20,8 +20,9 @@ import * as React from 'react'
 import * as ReactDOM from 'react-dom'
 import { BoardInput } from './editor.tsx'
 import type { BoardInputHandle, InlineChip } from './editor.tsx'
-import { createBrowserPoc } from './poc/index.ts'
-import type { BrowserPoc } from './poc/index.ts'
+import { createBrowser, browserStyles } from './browser/index.ts'
+import type { Browser } from './browser/index.ts'
+import { BrowserSlot, leaseWorkspace, useBrowserState } from './browser/panel.tsx'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -568,8 +569,8 @@ interface SessionList {
 interface Runtime {
   ctx: any
   board: Board
-  /** Browser POC controller; null outside the desktop shell. */
-  poc: BrowserPoc | null
+  /** Built-in browser; inert outside the desktop shell. */
+  browser: Browser
 }
 
 interface Locale {
@@ -748,6 +749,69 @@ const ZH: Dict = {
   removeThread: '删除记录',
   replySent: '已继续该会话',
   refreshTitle: '刷新会话列表',
+  browser: '浏览器',
+  browserOpenHint: '在调度台里开网页，切去会话也不会关掉',
+  browserUnsupported: '仅桌面版可用：内置浏览器需要桌面端的网页容器',
+  browserPanelMissing: '切不回调度台面板，浏览器先留在浮窗',
+  browserNoTab: '先打开一个标签页',
+  browserNoPage: '这一页还没有地址，先输入网址',
+  browserNoGuest: '这一页还没准备好，稍后再试',
+  browserBadAddress: '只支持 http / https 地址',
+  browserTabLimit: '最多同时打开 {n} 个网页，先关一个再开',
+  browserNothingClosed: '没有可恢复的标签',
+  browserTargetGone: '标注目标已关闭，标注先留着',
+  browserAnnotationAdded: '已加入{target}',
+  browserAnnotationMissed: '没找到能写入的输入框，标注先留着',
+  browserShotFailed: '截图没取到，文字标注已保留',
+  browserStartTitle: '输入网址开始',
+  browserStartBody: '切去会话、再回调度台，网页和滚动位置都还在。',
+  browserNewTab: '新建标签',
+  browserCloseTab: '关闭标签',
+  browserBack: '后退',
+  browserForward: '前进',
+  browserReload: '刷新',
+  browserStop: '停止加载',
+  browserAddress: '地址',
+  browserAddressPlaceholder: '输入网址，回车打开',
+  browserFind: '页内查找',
+  browserFindPlaceholder: '页内查找',
+  browserFindNone: '无结果',
+  browserFindPrev: '上一处',
+  browserFindNext: '下一处',
+  browserFindClose: '关闭查找',
+  browserZoomOut: '缩小',
+  browserZoomIn: '放大',
+  browserZoomReset: '恢复 100%',
+  browserAnnotate: '标注网页元素',
+  browserAnnotateExit: '退出标注',
+  browserBookmark: '收藏当前页',
+  browserLibrary: '历史与书签',
+  browserHistory: '历史',
+  browserBookmarks: '书签',
+  browserClearHistory: '清空历史',
+  browserEmptyHistory: '还没有访问记录',
+  browserEmptyBookmarks: '还没有收藏',
+  browserSplit: '固定右侧分栏',
+  browserFloat: '独立浮窗',
+  browserHide: '收起浏览器',
+  browserDrag: '拖动窗口',
+  browserFailTitle: '这一页打不开',
+  browserRetry: '重试',
+  browserRebuild: '重建网页',
+  browserPendingChoose: '标注已保留，选择落点：',
+  browserPendingComposer: '标注已保留：回到调度台后可插入派发框',
+  browserPendingDrop: '丢弃',
+  browserPendingShot: '含截图',
+  browserNoticeOk: '知道了',
+  browserComposer: '派发框',
+  browserReplyTarget: '「{title}」的回复框',
+  annotatorTitle: '标注',
+  annotatorNotePlaceholder: '写下要改什么…',
+  annotatorShot: '附上元素截图',
+  annotatorSubmit: '加入对话',
+  annotatorCancel: '取消',
+  annotatorHint: 'Esc 退出标注',
+
   loadFailed: '读取数据失败：{message}',
   mentionSessions: '会话',
   mentionWorkspaces: '工作区',
@@ -1045,6 +1109,69 @@ const EN: Dict = {
   removeThread: 'Delete record',
   replySent: 'Continued the session',
   refreshTitle: 'Refresh session list',
+  browser: 'Browser',
+  browserOpenHint: 'Open a page in the board; it survives switching to a Session',
+  browserUnsupported: 'Desktop only: the built-in browser needs the desktop page host',
+  browserPanelMissing: 'Could not switch back to the board panel; the browser stays floating',
+  browserNoTab: 'Open a tab first',
+  browserNoPage: 'This tab has no address yet — type one',
+  browserNoGuest: 'This page is not ready yet — try again in a moment',
+  browserBadAddress: 'Only http / https addresses are supported',
+  browserTabLimit: 'Up to {n} pages at once — close one first',
+  browserNothingClosed: 'No closed tab to reopen',
+  browserTargetGone: 'The annotation target closed; the annotation is kept',
+  browserAnnotationAdded: 'Added to {target}',
+  browserAnnotationMissed: 'No writable editor found; the annotation is kept',
+  browserShotFailed: 'The screenshot failed; the text was kept',
+  browserStartTitle: 'Type an address to begin',
+  browserStartBody: 'Switching to a Session and back keeps the page and its scroll position.',
+  browserNewTab: 'New tab',
+  browserCloseTab: 'Close tab',
+  browserBack: 'Back',
+  browserForward: 'Forward',
+  browserReload: 'Reload',
+  browserStop: 'Stop loading',
+  browserAddress: 'Address',
+  browserAddressPlaceholder: 'Type an address and press Enter',
+  browserFind: 'Find in page',
+  browserFindPlaceholder: 'Find in page',
+  browserFindNone: 'No results',
+  browserFindPrev: 'Previous match',
+  browserFindNext: 'Next match',
+  browserFindClose: 'Close find',
+  browserZoomOut: 'Zoom out',
+  browserZoomIn: 'Zoom in',
+  browserZoomReset: 'Reset to 100%',
+  browserAnnotate: 'Annotate a page element',
+  browserAnnotateExit: 'Stop annotating',
+  browserBookmark: 'Bookmark this page',
+  browserLibrary: 'History and bookmarks',
+  browserHistory: 'History',
+  browserBookmarks: 'Bookmarks',
+  browserClearHistory: 'Clear history',
+  browserEmptyHistory: 'Nothing visited yet',
+  browserEmptyBookmarks: 'Nothing saved yet',
+  browserSplit: 'Docked column',
+  browserFloat: 'Floating window',
+  browserHide: 'Hide the browser',
+  browserDrag: 'Move the window',
+  browserFailTitle: 'This page did not load',
+  browserRetry: 'Retry',
+  browserRebuild: 'Rebuild the page',
+  browserPendingChoose: 'Annotation kept — choose where it goes:',
+  browserPendingComposer: 'Annotation kept: it can go into the composer back on the board',
+  browserPendingDrop: 'Discard',
+  browserPendingShot: 'with screenshot',
+  browserNoticeOk: 'Got it',
+  browserComposer: 'composer',
+  browserReplyTarget: 'the reply box on “{title}”',
+  annotatorTitle: 'Annotation',
+  annotatorNotePlaceholder: 'Describe the change…',
+  annotatorShot: 'Attach an element screenshot',
+  annotatorSubmit: 'Add to conversation',
+  annotatorCancel: 'Cancel',
+  annotatorHint: 'Esc leaves annotation',
+
   loadFailed: 'Failed to read data: {message}',
   mentionSessions: 'Sessions',
   mentionWorkspaces: 'Workspaces',
@@ -5090,6 +5217,14 @@ const CSS = `
   font-size: 13.5px;
   line-height: 1.55;
 }
+/* The board is a row once the browser takes the right column: the task column
+   keeps its own vertical flow, and the slot only reserves the space the
+   body-level container aligns to. */
+.db-body { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+.db-main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
+/* Narrow windows get the floating form from the toolbar instead; the column
+   keeps a floor so cards stay readable when the split is on. */
+.db-slot { flex: 0 0 clamp(340px, 42%, 760px); min-width: 280px; min-height: 0; margin: 10px 12px 10px 0; border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
 .db-head {
   display: flex;
   align-items: flex-start;
@@ -7487,16 +7622,22 @@ const CSS = `
  * the new markup, which is exactly how new elements end up unstyled until a
  * full page refresh.
  */
+/** Every rule this plugin installs: the board's own sheet plus the browser's. */
+function styleText(): string {
+  return `${CSS}\n${browserStyles}`
+}
+
 function installStyles(): void {
   if (typeof document === 'undefined') return
+  const text = styleText()
   const existing = document.querySelector<HTMLStyleElement>('style[data-dsh-plugin="dsh-dispatch-board"]')
   if (existing) {
-    if (existing.textContent !== CSS) existing.textContent = CSS
+    if (existing.textContent !== text) existing.textContent = text
     return
   }
   const style = document.createElement('style')
   style.dataset.dshPlugin = 'dsh-dispatch-board'
-  style.textContent = CSS
+  style.textContent = text
   document.head.appendChild(style)
 }
 
@@ -10694,6 +10835,20 @@ function ThreadCard(props: {
   // leads the card and the ask that opened it stays visible underneath.
   const title = sessionTitle ?? thread.title
   const ask = sessionTitle !== undefined && sessionTitle !== thread.title ? thread.title : undefined
+  // An open reply box is where an annotation aimed at this card goes; closing
+  // the box unregisters it, which is what makes a stale target selectable again.
+  const replyFiles = useRef<(files: ArrayLike<File>) => void>(() => undefined)
+  replyFiles.current = draft.addFiles
+  useEffect(() => {
+    const browser = currentRuntime?.browser
+    if (!browser || !replying) return
+    return browser.registerTarget({
+      key: `reply:${thread.id}`,
+      label: t('browserReplyTarget', { title }),
+      input: replyInput,
+      addFiles: files => replyFiles.current(files),
+    })
+  }, [replying, t, thread.id, title])
   const earlier = Math.max(0, turns.length - 1)
   // The latest turn is what the card shows, and a live one always comes first:
   // a reply queued behind a running turn must never push that turn down. When
@@ -12632,6 +12787,20 @@ function Composer(props: {
   const composerSeed = useRef(composeQuoted(savedComposer?.quotes ?? [], savedComposer?.text ?? '')).current
   const composerInput = useRef<BoardInputHandle | null>(null)
   const lastWorkspace = useRef(workspaceId)
+  // A page annotation lands in the dispatch editor unless the user aimed it at
+  // a card's reply box. The attachment sink follows the newest draft object.
+  const composerFiles = useRef<(files: ArrayLike<File>) => void>(() => undefined)
+  composerFiles.current = draft.addFiles
+  useEffect(() => {
+    const browser = currentRuntime?.browser
+    if (!browser) return
+    return browser.registerTarget({
+      key: 'composer',
+      label: t('browserComposer'),
+      input: composerInput,
+      addFiles: files => composerFiles.current(files),
+    })
+  }, [t])
 
   const workspace = workspaces.find(item => item.workspaceId === workspaceId)
 
@@ -13522,6 +13691,9 @@ function Panel(props: any) {
   /** Last folder group seen, kept so the dialog can animate out after it empties. */
   const folderSnapshot = useRef<FolderGroup | undefined>(undefined)
   const closeSettings = useCallback(() => setSettingsOpen(false), [])
+  // The browser lives outside this tree, so the panel subscribes to it to know
+  // whether to reserve the split column.
+  const browserState = useBrowserState(runtime.browser)
 
   useEffect(() => {
     board.enterBoard()
@@ -13556,6 +13728,12 @@ function Panel(props: any) {
   }, [])
 
   const ui = board.getUi()
+  // A new tab borrows the selected workspace's storage partition, so its
+  // session matches what the sidebar browser would open in that folder.
+  useEffect(() => {
+    const selected = (workspacesSnapshot?.items ?? []).find((item: WorkspaceRow) => item.workspaceId === ui.selectedWorkspaceId)
+    runtime.browser.setWorkspace(leaseWorkspace(selected?.path))
+  }, [runtime.browser, workspacesSnapshot, ui.selectedWorkspaceId])
   // The card the user just dispatched into, or restored: it is scrolled into
   // view and every other card folds its answers.
   const focus = snapshot.focus ?? null
@@ -13938,196 +14116,207 @@ function Panel(props: any) {
 
   return (
     <div className="db-root">
-      <header className="db-head">
-        <div>
-          <h1 className="db-title">{t('panel')}</h1>
-          <div className="db-sub">
-            {t('subtitle', { workspaces: workspaces.length, running: tally.running })}
-            {tally.waiting > 0 ? ` · ${t('headerPending', { n: tally.waiting })}` : ''}
-          </div>
-        </div>
-        <div className="db-head-actions">
-          {runtime.poc?.available() === true ? (
-            <button className="db-btn" title="浏览器 POC（桌面端）" onClick={() => runtime.poc?.toggle()}>POC</button>
-          ) : null}
-          <button className="db-btn" title={t('refreshTitle')} onClick={() => { void ctx.sessions.refresh().catch(() => undefined) }}>
-            {t('refreshTitle')}
-          </button>
-          <button className="db-btn" data-db="settings-trigger" onClick={() => setSettingsOpen(value => !value)}>{t('settings')}</button>
-        </div>
-      </header>
-
-      {settingsOpen ? <SettingsPopover t={t} board={board} onClose={closeSettings} /> : null}
-
-      <WorkspaceZone
-        t={t}
-        workspaces={workspaces}
-        sessions={sessions}
-        statuses={statusSnapshot}
-        collapsed={ui.workspaceCollapsed}
-        selectedId={ui.selectedWorkspaceId}
-        query={workspaceQuery}
-        onQuery={setWorkspaceQuery}
-        onToggle={() => board.setWorkspaceCollapsed(!ui.workspaceCollapsed)}
-        onSelect={workspaceId => board.selectWorkspace(workspaceId)}
-      />
-
-      {folders.length > 0 ? (
-        <FolderStrip
-          t={t}
-          folders={folders}
-          collapsed={ui.filedCollapsed}
-          query={filedQuery}
-          onQuery={setFiledQuery}
-          onToggle={() => board.setFiledCollapsed(!ui.filedCollapsed)}
-          onOpen={openFolder}
-        />
-      ) : null}
-
-      <section className="db-feedzone">
-        <ZoneHead
-          title={t('tasksZone')}
-          count={visibleThreads.length}
-          glyph={<TasksGlyph />}
-          lead={(
-            <span className="db-zone-actions">
-              <button
-                type="button"
-                className="db-fold-all"
-                title={repliesFolded ? t('expandAllHint') : t('collapseAllHint')}
-                aria-label={repliesFolded ? t('expandAll') : t('collapseAll')}
-                disabled={visibleThreads.length === 0}
-                onClick={() => board.foldReplies(!repliesFolded)}
-              >
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                  {repliesFolded
-                    ? <path d="m7 9 5 5 5-5 M 7 4 l 5 5 5-5" />
-                    : <path d="m7 15 5-5 5 5 M 7 20 l 5-5 5 5" />}
-                </svg>
-                <span className="db-fold-all-label">{repliesFolded ? t('expandAll') : t('collapseAll')}</span>
-              </button>
-              <div className="db-layout-tabs" role="tablist" aria-label={t('layoutToggleHint')}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={layout === 'list'}
-                  className={`db-layout-tab${layout === 'list' ? ' is-active' : ''}`}
-                  title={t('layoutList')}
-                  aria-label={t('layoutList')}
-                  onClick={() => board.setFeedLayout('list')}
-                >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                    <rect x="3" y="4" width="18" height="5" rx="1.5" />
-                    <rect x="3" y="15" width="18" height="5" rx="1.5" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={layout === 'grid'}
-                  className={`db-layout-tab${layout === 'grid' ? ' is-active' : ''}`}
-                  title={t('layoutGrid')}
-                  aria-label={t('layoutGrid')}
-                  onClick={() => board.setFeedLayout('grid')}
-                >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                    <rect x="3" y="4" width="8" height="7" rx="1.5" />
-                    <rect x="13" y="4" width="8" height="7" rx="1.5" />
-                    <rect x="3" y="13" width="8" height="7" rx="1.5" />
-                    <rect x="13" y="13" width="8" height="7" rx="1.5" />
-                  </svg>
-                </button>
+      <div className="db-body">
+        <div className="db-main">
+          <header className="db-head">
+            <div>
+              <h1 className="db-title">{t('panel')}</h1>
+              <div className="db-sub">
+                {t('subtitle', { workspaces: workspaces.length, running: tally.running })}
+                {tally.waiting > 0 ? ` · ${t('headerPending', { n: tally.waiting })}` : ''}
               </div>
-            </span>
-          )}
-        >
-          <StatusTally t={t} running={tally.running} waiting={tally.waiting} done={tally.done} failed={tally.failed} stopped={tally.stopped} />
-          <SearchBox value={taskQuery} placeholder={t('taskSearch')} clearLabel={t('searchClear')} onChange={setTaskQuery} />
-          <StatusFilterPicker t={t} value={statusFilter} onChange={setStatusFilter} />
-        </ZoneHead>
-
-        <main
-          className="db-feed"
-          ref={feedRef}
-          onDragOver={(event) => {
-            if (drag === null) return
-            // Keeps the drag alive over the gaps between cards, and feeds the
-            // pointer to the edge-scroll loop.
-            event.preventDefault()
-            event.dataTransfer.dropEffect = 'move'
-            pointer.current = { x: event.clientX, y: event.clientY }
-          }}
-        >
-          {dropIndicator === null ? null : (
-            <div className={dropIndicator.className} style={dropIndicator.style} aria-hidden />
-          )}
-          {snapshot.error ? <div className="db-error">{snapshot.error}</div> : null}
-
-          {feedThreads.length === 0 ? (
-            <div className="db-empty">
-              <strong>{workspaces.length === 0 ? t('emptyWorkspaces') : threads.length === 0 ? t('emptyTitle') : t('emptyFiledTitle')}</strong>
-              {workspaces.length === 0 ? null : <span>{threads.length === 0 ? t('emptyBody') : t('emptyFiledBody')}</span>}
             </div>
-          ) : visibleThreads.length === 0 ? (
-            <div className="db-empty is-inline">
-              <strong>{t('searchEmptyTasks')}</strong>
-              <span>{`「${taskQuery.trim()}」`}</span>
+            <div className="db-head-actions">
+              <button
+                className={`db-btn${browserState.open ? ' is-primary' : ''}`}
+                data-db="browser-trigger"
+                disabled={!runtime.browser.available()}
+                title={runtime.browser.available() ? t('browserOpenHint') : t('browserUnsupported')}
+                onClick={() => runtime.browser.toggle()}
+              >{t('browser')}</button>
+              <button className="db-btn" title={t('refreshTitle')} onClick={() => { void ctx.sessions.refresh().catch(() => undefined) }}>
+                {t('refreshTitle')}
+              </button>
+              <button className="db-btn" data-db="settings-trigger" onClick={() => setSettingsOpen(value => !value)}>{t('settings')}</button>
             </div>
-          ) : layout === 'grid' ? (
-            <div className="db-feed-grid">{visibleThreads.map(feedItem)}</div>
-          ) : (
-            visibleThreads.map(feedItem)
-          )}
-        </main>
-      </section>
+          </header>
 
-      <div className="db-composer-wrap">
-        {snapshot.toast ? (
-          <div className="db-toast" key={snapshot.toast.id} role="status">{snapshot.toast.text}</div>
+          {settingsOpen ? <SettingsPopover t={t} board={board} onClose={closeSettings} /> : null}
+
+          <WorkspaceZone
+            t={t}
+            workspaces={workspaces}
+            sessions={sessions}
+            statuses={statusSnapshot}
+            collapsed={ui.workspaceCollapsed}
+            selectedId={ui.selectedWorkspaceId}
+            query={workspaceQuery}
+            onQuery={setWorkspaceQuery}
+            onToggle={() => board.setWorkspaceCollapsed(!ui.workspaceCollapsed)}
+            onSelect={workspaceId => board.selectWorkspace(workspaceId)}
+          />
+
+          {folders.length > 0 ? (
+            <FolderStrip
+              t={t}
+              folders={folders}
+              collapsed={ui.filedCollapsed}
+              query={filedQuery}
+              onQuery={setFiledQuery}
+              onToggle={() => board.setFiledCollapsed(!ui.filedCollapsed)}
+              onOpen={openFolder}
+            />
+          ) : null}
+
+          <section className="db-feedzone">
+            <ZoneHead
+              title={t('tasksZone')}
+              count={visibleThreads.length}
+              glyph={<TasksGlyph />}
+              lead={(
+                <span className="db-zone-actions">
+                  <button
+                    type="button"
+                    className="db-fold-all"
+                    title={repliesFolded ? t('expandAllHint') : t('collapseAllHint')}
+                    aria-label={repliesFolded ? t('expandAll') : t('collapseAll')}
+                    disabled={visibleThreads.length === 0}
+                    onClick={() => board.foldReplies(!repliesFolded)}
+                  >
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      {repliesFolded
+                        ? <path d="m7 9 5 5 5-5 M 7 4 l 5 5 5-5" />
+                        : <path d="m7 15 5-5 5 5 M 7 20 l 5-5 5 5" />}
+                    </svg>
+                    <span className="db-fold-all-label">{repliesFolded ? t('expandAll') : t('collapseAll')}</span>
+                  </button>
+                  <div className="db-layout-tabs" role="tablist" aria-label={t('layoutToggleHint')}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={layout === 'list'}
+                      className={`db-layout-tab${layout === 'list' ? ' is-active' : ''}`}
+                      title={t('layoutList')}
+                      aria-label={t('layoutList')}
+                      onClick={() => board.setFeedLayout('list')}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                        <rect x="3" y="4" width="18" height="5" rx="1.5" />
+                        <rect x="3" y="15" width="18" height="5" rx="1.5" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={layout === 'grid'}
+                      className={`db-layout-tab${layout === 'grid' ? ' is-active' : ''}`}
+                      title={t('layoutGrid')}
+                      aria-label={t('layoutGrid')}
+                      onClick={() => board.setFeedLayout('grid')}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                        <rect x="3" y="4" width="8" height="7" rx="1.5" />
+                        <rect x="13" y="4" width="8" height="7" rx="1.5" />
+                        <rect x="3" y="13" width="8" height="7" rx="1.5" />
+                        <rect x="13" y="13" width="8" height="7" rx="1.5" />
+                      </svg>
+                    </button>
+                  </div>
+                </span>
+              )}
+            >
+              <StatusTally t={t} running={tally.running} waiting={tally.waiting} done={tally.done} failed={tally.failed} stopped={tally.stopped} />
+              <SearchBox value={taskQuery} placeholder={t('taskSearch')} clearLabel={t('searchClear')} onChange={setTaskQuery} />
+              <StatusFilterPicker t={t} value={statusFilter} onChange={setStatusFilter} />
+            </ZoneHead>
+
+            <main
+              className="db-feed"
+              ref={feedRef}
+              onDragOver={(event) => {
+                if (drag === null) return
+                // Keeps the drag alive over the gaps between cards, and feeds the
+                // pointer to the edge-scroll loop.
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+                pointer.current = { x: event.clientX, y: event.clientY }
+              }}
+            >
+              {dropIndicator === null ? null : (
+                <div className={dropIndicator.className} style={dropIndicator.style} aria-hidden />
+              )}
+              {snapshot.error ? <div className="db-error">{snapshot.error}</div> : null}
+
+              {feedThreads.length === 0 ? (
+                <div className="db-empty">
+                  <strong>{workspaces.length === 0 ? t('emptyWorkspaces') : threads.length === 0 ? t('emptyTitle') : t('emptyFiledTitle')}</strong>
+                  {workspaces.length === 0 ? null : <span>{threads.length === 0 ? t('emptyBody') : t('emptyFiledBody')}</span>}
+                </div>
+              ) : visibleThreads.length === 0 ? (
+                <div className="db-empty is-inline">
+                  <strong>{t('searchEmptyTasks')}</strong>
+                  <span>{`「${taskQuery.trim()}」`}</span>
+                </div>
+              ) : layout === 'grid' ? (
+                <div className="db-feed-grid">{visibleThreads.map(feedItem)}</div>
+              ) : (
+                visibleThreads.map(feedItem)
+              )}
+            </main>
+          </section>
+
+          <div className="db-composer-wrap">
+            {snapshot.toast ? (
+              <div className="db-toast" key={snapshot.toast.id} role="status">{snapshot.toast.text}</div>
+            ) : null}
+            <Composer
+              t={t}
+              board={board}
+              workspaces={workspaces}
+              sessions={sessions}
+              settings={settings}
+              models={snapshot.models ?? null}
+              modelDefault={snapshot.modelDefault ?? null}
+              permissions={snapshot.permissions ?? null}
+              permissionDefault={snapshot.permissionDefault ?? ''}
+              agents={snapshot.agents ?? null}
+              workspaceId={ui.selectedWorkspaceId}
+              onWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
+              prefill={prefill}
+              quote={composerQuote}
+            />
+          </div>
+
+          {preview !== null ? (
+            <FilePreview
+              key={`${preview.sessionId}:${preview.path}`}
+              sessionId={preview.sessionId}
+              path={preview.path}
+              {...(preview.line === undefined ? {} : { line: preview.line })}
+              {...(preview.agentTurn === undefined ? {} : { agentTurn: preview.agentTurn })}
+              {...(preview.promptSeq === undefined ? {} : { promptSeq: preview.promptSeq })}
+              board={board}
+              t={t}
+              onClose={() => setPreview(null)}
+            />
+          ) : null}
+
+          {shownFolder ? (
+            <FolderDialog
+              key={shownFolder.workspaceId}
+              t={t}
+              folder={shownFolder}
+              closing={folderClosing}
+              onClose={closeFolder}
+              onPick={pickFiled}
+              onRestore={restoreFiled}
+            />
+          ) : null}
+        </div>
+        {browserState.open && browserState.mode === 'split' ? (
+          <BrowserSlot host={runtime.browser} label={t('browser')} />
         ) : null}
-        <Composer
-          t={t}
-          board={board}
-          workspaces={workspaces}
-          sessions={sessions}
-          settings={settings}
-          models={snapshot.models ?? null}
-          modelDefault={snapshot.modelDefault ?? null}
-          permissions={snapshot.permissions ?? null}
-          permissionDefault={snapshot.permissionDefault ?? ''}
-          agents={snapshot.agents ?? null}
-          workspaceId={ui.selectedWorkspaceId}
-          onWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
-          prefill={prefill}
-          quote={composerQuote}
-        />
       </div>
-
-      {preview !== null ? (
-        <FilePreview
-          key={`${preview.sessionId}:${preview.path}`}
-          sessionId={preview.sessionId}
-          path={preview.path}
-          {...(preview.line === undefined ? {} : { line: preview.line })}
-          {...(preview.agentTurn === undefined ? {} : { agentTurn: preview.agentTurn })}
-          {...(preview.promptSeq === undefined ? {} : { promptSeq: preview.promptSeq })}
-          board={board}
-          t={t}
-          onClose={() => setPreview(null)}
-        />
-      ) : null}
-
-      {shownFolder ? (
-        <FolderDialog
-          key={shownFolder.workspaceId}
-          t={t}
-          folder={shownFolder}
-          closing={folderClosing}
-          onClose={closeFolder}
-          onPick={pickFiled}
-          onRestore={restoreFiled}
-        />
-      ) : null}
     </div>
   )
 }
@@ -14230,9 +14419,17 @@ export function apply(ctx: any): void {
     return () => { board.dispose() }
   }, 'dispatch-board: engine')
 
-  const runtime: Runtime = { ctx, board, poc: createBrowserPoc() }
+  const translate: Locale = ctx.locale.bind(NS)
+  const runtime: Runtime = {
+    ctx,
+    board,
+    browser: createBrowser({
+      t: translate,
+      selectPanel: () => { board.backToBoard() },
+    }),
+  }
   currentRuntime = runtime
-  ctx.effect(() => () => { runtime.poc?.dispose() }, 'dispatch-board: browser poc')
+  ctx.effect(() => () => { runtime.browser.dispose() }, 'dispatch-board: browser')
 
   // The permission domain is optional for this plugin: when both remotes are
   // composed the picker appears, otherwise the board keeps working without it.
