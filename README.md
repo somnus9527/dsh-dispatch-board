@@ -109,6 +109,25 @@
 - 改完源码运行 `node build.mjs` 生成 `client.js`（需要 checkout 里有 tsdown，或用 `DSH_TSDWN` 指定）。客户端 bundle 由 Host 按文件 stat 的 revision 提供，
   **刷新页面**通常就能拿到新 bundle；拿不到时重启 DSH 应用，或在 Plugins 页面把调度台关掉再打开。
 
+## 设计师预设
+
+插件自带一个 Agent 预设「设计师」（`preset-designer`，`config.id: designer`）。派单时在「新开」模式下选中它，这条会话就带上 22 个设计技能；不选它的会话一个都看不到。续接和分叉沿用原会话的预设，不会中途换。
+
+技能**不写进 `~/.dsh`，也不进任何代码仓库**：它们跟着插件包走（`design-skills/`），由预设里的一行 `skill-filesystem` 从本包目录读取（`providerName: design`，`includeDefaultRoots: false`）。装插件就等于装技能，卸插件技能一起消失。
+
+按两类项目分开命名，模型按名字和描述就能路由：
+
+| 类别 | 设计系统（6） | 功能技能（5） |
+|---|---|---|
+| 管理端 / B 端后台 | `od-admin-ant`、`od-admin-linear`、`od-admin-clickhouse`、`od-admin-stripe`、`od-admin-notion`、`od-admin-github` | `od-admin-web-guidelines`、`od-admin-login-flow`、`od-admin-data-report`、`od-admin-design-review`、`od-admin-polish` |
+| C 端商城 / 宣传页 | `od-store-shopify`、`od-store-nike`、`od-store-starbucks`、`od-store-apple`、`od-store-editorial`、`od-store-bento` | `od-store-copywriting`、`od-store-marketing-psychology`、`od-store-brand-guidelines`、`od-store-screenshots`、`od-store-ad-creative` |
+
+- **内容来源**：设计系统来自 [OpenDesign](https://github.com/nexu-io/open-design)（Apache-2.0），按固定 revision 生成，`design-skills/_SOURCE.json` 记录每条对应的上游路径。见 `NOTICE`。
+- **刷新**：改 `scripts/sync-design-skills.mjs` 里的 `UPSTREAM.sha`，跑 `node scripts/sync-design-skills.mjs`；`--check` 只比对不写盘，用来判断上游是否已更新。
+- **上下文预算**：一份 DESIGN.md 有 3–37 KB，标准预设的 8 KB 结果裁剪会把正文掐掉中间，所以这个预设把 `tool-result-pruner` 放宽到 64 KB（`cordis.patch.yml` 里有注释标明）。
+- **只有预设不同**：其余组成是官方 `standard` 预设的完整副本（persona、bash、文件、作业、计划模式、压缩、子智能体、todo、web、present、office 等），预设不能继承，所以必须写全。官方升级 preset 结构后要跟着同步这一份。
+- **要重启一次**：预设的插件组合在 Host 启动时组装，改完 `cordis.patch.yml` 重启 DSH 应用才会出现「设计师」。
+
 ## 使用
 
 1. 点左侧栏「调度台」。

@@ -1,0 +1,21 @@
+dsh-dispatch-board
+Copyright (c) 2026 somnuszyy9527
+
+This product bundles design-system documentation and agent skills derived from
+OpenDesign (https://github.com/nexu-io/open-design), which is licensed under the
+Apache License, Version 2.0.
+
+  Bundled paths:  design-skills/
+  Upstream:       nexu-io/open-design
+  Revision:       7a50edc86d8bfc64dd702b3ebf33b438c4c22ac5
+  License:        Apache License, Version 2.0 (see LICENSE-APACHE-2.0)
+  Modifications:  each upstream document is wrapped in a SKILL.md frontmatter
+                  block (name, description, metadata) and renamed to an
+                  `od-admin-*` / `od-store-*` skill; bodies are otherwise
+                  reproduced verbatim. The per-file mapping is recorded in
+                  design-skills/_SOURCE.json and can be regenerated with
+                  scripts/sync-design-skills.mjs.
+
+The brand design systems describe visual language for reference. They are not
+official assets of the brands they are named after, and no trademark licence is
+granted or implied. Product names remain the property of their owners.
