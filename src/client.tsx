@@ -23,6 +23,7 @@ import type { BoardInputHandle, DraftFindLabels, InlineChip } from './editor.tsx
 import { createBrowser, browserStyles } from './browser/index.ts'
 import type { Browser } from './browser/index.ts'
 import { BrowserSlot, leaseWorkspace, useBrowserState, wantsSplit } from './browser/panel.tsx'
+import { CODE_BLOCKS, findRanges, paintMatches, revealRange } from './find.ts'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -182,6 +183,44 @@ interface Settings {
   maxHandoffChars: number
 }
 
+/** One file a turn changed, as the Host summarized it for that turn. */
+interface TurnChangeFile {
+  /** Path relative to the Session working directory, or an absolute Host path. */
+  path: string
+  /** Sort key and label: the relative path, a `../` path, a `~` path, or absolute. */
+  display: string
+  /** Lines added; zero for a binary or oversized file. */
+  added: number
+  /** Lines deleted; zero for a binary or oversized file. */
+  deleted: number
+  /** Present when the file is binary. */
+  binary?: true
+  /** Present when a captured side exceeded the plugin's size cap. */
+  oversized?: true
+}
+
+/**
+ * The changed files of one turn.
+ *
+ * The Host keeps this only while the Session lives, so the light list is
+ * written into the ledger; the comparisons themselves are read on demand and
+ * degrade to the list alone once the Host no longer serves them.
+ */
+interface TurnChanges {
+  /** `workspace/changes` event sequence the list was read at. */
+  seq: number
+  /** Host turn number the list describes. */
+  turn: number
+  /** Changed files in `display` order. */
+  files: TurnChangeFile[]
+  /** Complete changed-file count, including files the Host capped away. */
+  total: number
+  /** Lines added over every changed file. */
+  added: number
+  /** Lines deleted over every changed file. */
+  deleted: number
+}
+
 /** One turn of a card: the user's ask and the assistant's answer for it. */
 interface Turn {
   id: string
@@ -207,6 +246,8 @@ interface Turn {
   agentTurn?: number
   /** Log position of this turn's own `user/message`, when the stream carried it. */
   promptSeq?: number
+  /** Files this turn changed, as the Host recorded them. */
+  changes?: TurnChanges
   /** Why the Host ended the turn: completed, aborted, error, max-tokens. */
   endReason?: string
   /**
@@ -294,6 +335,15 @@ interface BoardUi {
   feedLayout: FeedLayout
   /** Process viewport height the user last dragged to; absent until they drag. */
   liveHeight?: number
+  /** File viewer geometry the user last dragged to; absent until they drag. */
+  viewer?: ViewerPrefs
+}
+
+/** Geometry of the file viewer the user resized. */
+interface ViewerPrefs {
+  width?: number
+  height?: number
+  listWidth?: number
 }
 
 /** How the task feed lays its cards out. */
@@ -1004,6 +1054,17 @@ const ZH: Dict = {
   filePreviewTooLarge: '文件太大，面板里只显示文字内容',
   filePreviewLines: '{n} 行',
   filePreviewClose: '关闭预览',
+  filePreviewListTitle: '本轮改动 {n} 个文件',
+  filePreviewChangeNav: '改动位置',
+  filePreviewChangePrev: '上一处改动',
+  filePreviewChangeNext: '下一处改动',
+  viewFindPlaceholder: '在文件里查找',
+  viewFindNone: '无结果',
+  viewFindPrev: '上一处',
+  viewFindNext: '下一处',
+  viewFindClose: '关闭查找',
+  turnChangesTitle: '本轮改动 {n} 个文件',
+  turnChangesTally: '+{added} −{deleted}',
 }
 
 const EN: Dict = {
@@ -1367,6 +1428,17 @@ const EN: Dict = {
   filePreviewTooLarge: 'The file is too large; only its text is shown',
   filePreviewLines: '{n} lines',
   filePreviewClose: 'Close preview',
+  filePreviewListTitle: 'This turn: {n} files',
+  filePreviewChangeNav: 'Change positions',
+  filePreviewChangePrev: 'Previous change',
+  filePreviewChangeNext: 'Next change',
+  viewFindPlaceholder: 'Find in file',
+  viewFindNone: 'No results',
+  viewFindPrev: 'Previous match',
+  viewFindNext: 'Next match',
+  viewFindClose: 'Close find',
+  turnChangesTitle: 'This turn: {n} files',
+  turnChangesTally: '+{added} −{deleted}',
 }
 
 const DICTS: Record<string, Dict> = {
@@ -2182,6 +2254,50 @@ function normalizeAttachment(raw: any): AttachmentSummary | null {
 }
 
 /** One stored turn, or undefined when the record is not a turn. */
+/**
+ * One stored changed-file list, dropping any record a hand edit broke.
+ * @param raw - stored `changes` value.
+ * @returns the normalized list, or undefined when it carries no file.
+ */
+function normalizeTurnChanges(raw: any): TurnChanges | undefined {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.files)) return undefined
+  if (typeof raw.seq !== 'number' || typeof raw.turn !== 'number') return undefined
+  const files: TurnChangeFile[] = []
+  for (const item of raw.files) {
+    if (!item || typeof item.path !== 'string' || typeof item.display !== 'string') continue
+    files.push({
+      path: item.path,
+      display: item.display,
+      added: typeof item.added === 'number' ? item.added : 0,
+      deleted: typeof item.deleted === 'number' ? item.deleted : 0,
+      ...(item.binary === true ? { binary: true as const } : {}),
+      ...(item.oversized === true ? { oversized: true as const } : {}),
+    })
+  }
+  if (files.length === 0) return undefined
+  return {
+    seq: raw.seq,
+    turn: raw.turn,
+    files,
+    total: typeof raw.total === 'number' ? raw.total : files.length,
+    added: typeof raw.added === 'number' ? raw.added : files.reduce((sum, file) => sum + file.added, 0),
+    deleted: typeof raw.deleted === 'number' ? raw.deleted : files.reduce((sum, file) => sum + file.deleted, 0),
+  }
+}
+
+/**
+ * Stored file-viewer geometry, dropping values a hand edit broke.
+ * @param raw - stored `ui.viewer` object.
+ * @returns the readable fields; unknown ones are dropped.
+ */
+function normalizeViewerPrefs(raw: any): ViewerPrefs {
+  const prefs: ViewerPrefs = {}
+  if (typeof raw.width === 'number' && Number.isFinite(raw.width)) prefs.width = raw.width
+  if (typeof raw.height === 'number' && Number.isFinite(raw.height)) prefs.height = raw.height
+  if (typeof raw.listWidth === 'number' && Number.isFinite(raw.listWidth)) prefs.listWidth = raw.listWidth
+  return prefs
+}
+
 function normalizeTurn(raw: any, index: number): Turn | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   if (typeof raw.task !== 'string' || typeof raw.status !== 'string') return undefined
@@ -2214,6 +2330,7 @@ function normalizeTurn(raw: any, index: number): Turn | undefined {
     ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
     ...(typeof raw.agentTurn === 'number' ? { agentTurn: raw.agentTurn } : {}),
     ...(typeof raw.promptSeq === 'number' ? { promptSeq: raw.promptSeq } : {}),
+    ...(raw.changes === undefined ? {} : { changes: normalizeTurnChanges(raw.changes) }),
     ...(typeof raw.endReason === 'string' ? { endReason: raw.endReason } : {}),
     ...(raw.steering === true ? { steering: true } : {}),
     ...(raw.steerAtTurn === null || typeof raw.steerAtTurn === 'number' ? { steerAtTurn: raw.steerAtTurn } : {}),
@@ -2514,6 +2631,20 @@ class Board {
     return this.threads
   }
 
+  /** Geometry the file viewer last used, so a reopened dialog keeps it. */
+  viewerPrefs(): ViewerPrefs {
+    return this.ui.viewer ?? {}
+  }
+
+  /**
+   * Keep the geometry the user just dragged the file viewer to.
+   * @param patch - fields to merge; omitted ones keep their stored value.
+   */
+  setViewerPrefs(patch: ViewerPrefs): void {
+    this.ui = { ...this.ui, viewer: { ...this.ui.viewer, ...patch } }
+    this.save()
+  }
+
   // -- persistence --------------------------------------------------------
 
   private load(): void {
@@ -2559,6 +2690,7 @@ class Board {
       ...(typeof patch?.liveHeight === 'number'
         ? { liveHeight: clampNumber(patch.liveHeight, MIN_LIVE_HEIGHT, MAX_LIVE_HEIGHT, DEFAULT_LIVE_HEIGHT) }
         : {}),
+      ...(patch?.viewer && typeof patch.viewer === 'object' ? { viewer: normalizeViewerPrefs(patch.viewer) } : {}),
     }
   }
 
@@ -2616,7 +2748,7 @@ class Board {
     // of that state: the settings popover reads them through the same snapshot.
     const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
-      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}`
+      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
     if (signature === this.lastSignature) return
     this.lastSignature = signature
@@ -3159,6 +3291,8 @@ class Board {
   private readonly projectionRequested = new Set<string>()
   /** Recorded diffs per Session and turn; the session log is read once. */
   private readonly diffCache = new Map<string, { files: Map<string, any[]>; complete: boolean }>()
+  /** Host change summaries and comparisons, keyed by Session, event, and file. */
+  private readonly changesCache = new Map<string, any>()
 
   /**
    * The background-job service, when this deployment composes the job domain.
@@ -3300,6 +3434,91 @@ class Board {
     const result = { files, complete }
     this.diffCache.set(key, result)
     return result
+  }
+
+  /**
+   * Read one JSON response from a public Host route.
+   * @param route - document-relative route with its query string.
+   * @returns the decoded value.
+   */
+  private async readJsonRoute(route: string): Promise<any> {
+    const response = await fetch(route, { headers: { accept: 'application/json' }, credentials: 'same-origin' })
+    if (!response.ok) throw new Error(`changes-route-${response.status}`)
+    return response.json()
+  }
+
+  /**
+   * The Host's changed-file summary for one `workspace/changes` event.
+   *
+   * The event carries only the turn number; the list and its line counts live
+   * behind the public change routes while the Session lives. A read that fails
+   * is remembered as `null`, so a card never retries on every render.
+   * @param sessionId - Session the event belongs to.
+   * @param seq - the announcing event's sequence.
+   * @param turn - Host turn number the event summarized.
+   * @returns the light list, or undefined when the Host no longer serves it.
+   */
+  async readTurnChanges(sessionId: string, seq: number, turn: number): Promise<TurnChanges | undefined> {
+    const key = `summary:${sessionId}:${seq}`
+    if (this.changesCache.has(key)) return this.changesCache.get(key) ?? undefined
+    let value: any
+    try {
+      value = await this.readJsonRoute(`api/changes.summary?${new URLSearchParams({ sessionId, seq: String(seq) })}`)
+    } catch {
+      this.changesCache.set(key, null)
+      return undefined
+    }
+    const files: TurnChangeFile[] = []
+    if (Array.isArray(value?.files)) {
+      for (const item of value.files) {
+        if (typeof item?.path !== 'string' || typeof item?.display !== 'string') continue
+        files.push({
+          path: item.path,
+          display: item.display,
+          added: typeof item.added === 'number' ? item.added : 0,
+          deleted: typeof item.deleted === 'number' ? item.deleted : 0,
+          ...(item.binary === true ? { binary: true as const } : {}),
+          ...(item.oversized === true ? { oversized: true as const } : {}),
+        })
+      }
+    }
+    if (files.length === 0) {
+      this.changesCache.set(key, null)
+      return undefined
+    }
+    const changes: TurnChanges = {
+      seq,
+      turn,
+      files,
+      total: typeof value?.total === 'number' ? value.total : files.length,
+      added: typeof value?.added === 'number' ? value.added : files.reduce((sum, file) => sum + file.added, 0),
+      deleted: typeof value?.deleted === 'number' ? value.deleted : files.reduce((sum, file) => sum + file.deleted, 0),
+    }
+    this.changesCache.set(key, changes)
+    return changes
+  }
+
+  /**
+   * One changed file's turn-start and turn-end comparison.
+   * @param sessionId - Session the summary belongs to.
+   * @param seq - the announcing event's sequence.
+   * @param index - original index in the summary's files array.
+   * @returns the comparison, or undefined when the Host no longer serves it.
+   */
+  async readChangesDiff(sessionId: string, seq: number, index: number): Promise<any> {
+    const key = `diff:${sessionId}:${seq}:${index}`
+    if (this.changesCache.has(key)) return this.changesCache.get(key) ?? undefined
+    let value: any
+    try {
+      value = await this.readJsonRoute(`api/changes.diff?${new URLSearchParams({
+        sessionId, seq: String(seq), index: String(index),
+      })}`)
+    } catch {
+      this.changesCache.set(key, null)
+      return undefined
+    }
+    this.changesCache.set(key, value)
+    return value
   }
 
   /**
@@ -4949,11 +5168,45 @@ class Board {
       this.foldAnswerText(thread, event)
       return
     }
+    if (event.type === 'workspace/changes') {
+      // The event names only the turn; the file list is served separately and
+      // only while the Session lives, so it is read once and kept in the ledger.
+      const hostTurn = event.data?.turn
+      const seq = event.seq
+      if (typeof hostTurn !== 'number' || typeof seq !== 'number') return
+      const turn = thread.turns.find(candidate => candidate.agentTurn === hostTurn) ?? thread.turns[thread.turns.length - 1]
+      if (turn === undefined || turn.changes?.seq === seq) return
+      void this.loadTurnChanges(thread, turn, seq, hostTurn)
+      return
+    }
     if (event.type === 'turn/end') {
       const turn = this.turnOfEvent(thread, event)
       if (!turn || !turnActive(turn)) return
       this.finishTurn(thread, turn, event)
     }
+  }
+
+  /**
+   * Read and keep one turn's changed-file list.
+   *
+   * A Host that no longer serves the summary (its Session was disposed) leaves
+   * the turn without the list; the card then shows nothing rather than an
+   * empty claim.
+   * @param thread - card owning the turn.
+   * @param turn - turn to attach the list to.
+   * @param seq - the announcing event's sequence.
+   * @param hostTurn - Host turn number the event summarized.
+   */
+  private async loadTurnChanges(thread: Thread, turn: Turn, seq: number, hostTurn: number): Promise<void> {
+    const sessionId = thread.sessionId
+    if (!sessionId) return
+    const changes = await this.readTurnChanges(sessionId, seq, hostTurn)
+    if (changes === undefined) return
+    turn.changes = changes
+    turn.agentTurn ??= hostTurn
+    thread.updatedAt = Date.now()
+    this.emit()
+    this.save()
   }
 
   /** The card turn an assistant/end event belongs to. */
@@ -5738,9 +5991,12 @@ const CSS = `
 .db-badge.is-workspace:hover { background: var(--dsw-alias-button-ghost-active-hover, var(--dsw-alias-state-business-tertiary)); }
 /* File viewer: the folder dialog's chrome, sized for code, diffs, and media. */
 .db-modal-icon.is-file { background: var(--dsw-alias-state-business-tertiary); color: var(--dsw-alias-state-business-primary); }
-.db-view { width: min(1000px, 100%); height: min(78vh, 780px); }
+/* The dialog's size and position come from its own drag state, so it is placed
+   by style instead of the mask's centring. */
+.db-modal.db-view { position: absolute; max-width: none; max-height: none; }
 .db-view-tabs {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 2px;
   padding: 2px;
@@ -5755,11 +6011,132 @@ const CSS = `
   color: var(--dsw-alias-label-secondary);
   font: inherit;
   font-size: 11.5px;
+  white-space: nowrap;
   cursor: pointer;
 }
 .db-view-tab:hover { color: var(--dsw-alias-label-primary); }
 .db-view-tab.is-active { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); box-shadow: var(--dsw-elevation-soft); }
+/* Changed-file rail: the turn's files beside the one being read. */
+.db-view-main { display: flex; flex: 1; min-height: 0; }
+.db-view-files {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+}
+.db-view-files-head {
+  padding: 7px 10px 3px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.db-view-files-list { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.db-view-file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 1px 8px;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.db-view-file:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.db-view-file.is-active { background: var(--dsw-alias-state-business-tertiary); color: var(--dsw-alias-label-primary); }
+.db-view-file-name { grid-column: 1; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-view-file-path {
+  grid-column: 1;
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.db-view-file-counts {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  display: inline-flex;
+  gap: 5px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.db-view-file-counts .is-add { color: var(--dsw-alias-state-success-primary); }
+.db-view-file-counts .is-del { color: var(--dsw-alias-state-error-primary); }
+.db-view-list-grip { flex: none; width: 5px; margin: 0 -2px; cursor: col-resize; }
+.db-view-list-grip:hover { background: var(--dsw-alias-state-business-tertiary); }
 .db-view-body { flex: 1; min-height: 0; overflow: auto; background: var(--dsw-alias-bg-base); }
+.db-view-find {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 8px 3px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.db-view-find input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 2px 4px;
+}
+.db-view-find-count {
+  flex: none;
+  padding: 0 2px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.db-view-find-btn {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-view-find-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-view-find-btn:disabled { opacity: .4; cursor: default; }
+.db-view-nav { display: inline-flex; align-items: center; gap: 1px; flex: none; }
+.db-view-nav-count { font-size: 10.5px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* The line a link or the change arrows jumped to marks itself once. */
+.db-view-body .line.is-view-line { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 22%, transparent); border-radius: 2px; }
+/* Resize grips sit on the dialog's edges; the body never receives their press. */
+.db-view-resize { position: absolute; z-index: 4; }
+/* The dialog clips its own overflow, so the grips sit inside its edges; a grip
+   outside them would be unclickable and the mask would take the press. */
+.db-view-resize.is-n { top: 0; left: 14px; right: 14px; height: 5px; cursor: ns-resize; }
+.db-view-resize.is-s { bottom: 0; left: 14px; right: 14px; height: 5px; cursor: ns-resize; }
+.db-view-resize.is-e { right: 0; top: 14px; bottom: 14px; width: 5px; cursor: ew-resize; }
+.db-view-resize.is-w { left: 0; top: 14px; bottom: 14px; width: 5px; cursor: ew-resize; }
+.db-view-resize.is-ne { right: 0; top: 0; width: 14px; height: 14px; cursor: nesw-resize; }
+.db-view-resize.is-nw { left: 0; top: 0; width: 14px; height: 14px; cursor: nwse-resize; }
+.db-view-resize.is-se { right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; }
+.db-view-resize.is-sw { left: 0; bottom: 0; width: 14px; height: 14px; cursor: nesw-resize; }
 .db-view-note { padding: 18px 16px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
 .db-view-media { display: block; margin: 0 auto; }
 .db-view-body img.db-view-media { max-width: 100%; max-height: 100%; padding: 16px; box-sizing: border-box; }
@@ -5821,6 +6198,7 @@ const CSS = `
 .db-jobs-stop-all {
   flex: none;
   padding: 1px 8px;
+  white-space: nowrap;
   border: 1px solid var(--dsw-alias-state-error-secondary, var(--dsw-alias-border-l2));
   border-radius: 999px;
   background: transparent;
@@ -5839,6 +6217,7 @@ const CSS = `
 .db-job-stop {
   flex: none;
   padding: 0 6px;
+  white-space: nowrap;
   border: 1px solid var(--dsw-alias-state-error-secondary, var(--dsw-alias-border-l2));
   border-radius: 999px;
   background: transparent;
@@ -5850,7 +6229,17 @@ const CSS = `
 .db-job-stop:hover { background: var(--dsw-alias-state-error-tertiary); }
 .db-job-meta { display: flex; align-items: center; gap: 8px; margin-top: 2px; font-size: 10.5px; color: var(--dsw-alias-label-tertiary); }
 .db-job-progress { font-variant-numeric: tabular-nums; }
-.db-job-toggle { padding: 0; border: 0; background: none; color: var(--dsw-alias-state-business-primary); font: inherit; font-size: 10.5px; cursor: pointer; }
+.db-job-toggle {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
 .db-job-toggle:hover { color: var(--dsw-alias-label-primary); }
 .db-job-out {
   margin: 6px 0 0;
@@ -6037,6 +6426,73 @@ const CSS = `
 .db-queue-cancel:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .db-turn-answer > .db-report { margin-top: 0; padding-top: 0; border-top: 0; }
 .db-turn-note { margin-top: 6px; font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+/* The turn's changed files: one fixed block whatever the count, so the card
+   keeps its height and the list scrolls inside. */
+.db-changes {
+  margin-top: 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  overflow: hidden;
+}
+.db-changes-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 9px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+.db-changes-title { flex: none; font-weight: 600; white-space: nowrap; }
+.db-changes-tally {
+  flex: none;
+  display: inline-flex;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.db-changes-tally .is-add { color: var(--dsw-alias-state-success-primary); }
+.db-changes-tally .is-del { color: var(--dsw-alias-state-error-primary); }
+.db-changes-list { margin: 0; padding: 0; list-style: none; max-height: 168px; overflow: auto; overscroll-behavior: contain; }
+.db-change-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 8px;
+  width: 100%;
+  padding: 4px 9px;
+  border: 0;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.db-change-row:first-child { border-top: 0; }
+.db-change-row:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.db-change-name { grid-column: 1; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-change-path {
+  grid-column: 1;
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.db-change-counts {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  display: inline-flex;
+  gap: 5px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.db-change-counts .is-add { color: var(--dsw-alias-state-success-primary); }
+.db-change-counts .is-del { color: var(--dsw-alias-state-error-primary); }
 .db-turns-toggle {
   align-self: flex-start;
   margin-top: 9px;
@@ -7562,7 +8018,13 @@ const CSS = `
 }
 .db-modal-titles { display: flex; flex-direction: column; min-width: 0; }
 .db-modal-titles strong { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.db-modal-titles span { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-modal-titles span {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .db-modal-close {
   flex: none;
   width: 24px;
@@ -10417,33 +10879,182 @@ function diffRowsOf(oldText: string | null, newText: string): { kind: 'same' | '
   return result
 }
 
-/** What one turn's recorded change says about a path. */
-interface TurnDiffState {
+/** One page of a text file the viewer holds. */
+interface FilePage {
+  lines: string[]
+  eof: boolean
+  /** Line number the next page starts at, 1-based. */
+  next: number
+  /** Pages read so far, bounded by the viewer's page cap. */
+  pages: number
   loading: boolean
-  /** The log window reached the turn, so an empty hunk list is a fact. */
+  error?: string
+}
+
+/** One rendered line of a comparison. */
+interface PreviewRow {
+  kind: 'add' | 'del' | 'same'
+  text: string
+  /** Line number in the turn-end file; absent for a removed line. */
+  newLine?: number
+}
+
+/** What the viewer draws in its change tab. */
+interface PreviewDiff {
+  loading: boolean
+  /** The comparison reached its end, so an empty hunk list is a fact. */
   complete: boolean
   /** The lookup itself failed (no events endpoint, aborted read). */
   failed: boolean
-  hunks: any[]
+  /** The Host cut the comparison at its line budget. */
+  coarse: boolean
+  hunks: { path: string; rows: PreviewRow[] }[]
 }
 
-const EMPTY_TURN_DIFF: TurnDiffState = { loading: true, complete: false, failed: false, hunks: [] }
+const EMPTY_PREVIEW_DIFF: PreviewDiff = { loading: true, failed: false, complete: false, coarse: false, hunks: [] }
+
+/** Bounds and defaults of the file viewer the user drags. */
+const VIEW_MIN_WIDTH = 720
+const VIEW_MIN_HEIGHT = 480
+const VIEW_DEFAULT_WIDTH_RATIO = 0.88
+const VIEW_DEFAULT_HEIGHT_RATIO = 0.92
+const VIEW_LIST_DEFAULT = 220
+const VIEW_LIST_MIN = 160
+const VIEW_LIST_MAX = 420
+
+/** Edges and corners the viewer can be dragged by. */
+const VIEW_EDGES = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] as const
+
+type ViewEdge = typeof VIEW_EDGES[number]
+
+/** The browser viewport the dialog is placed in. */
+function viewportSize(): { width: number; height: number } {
+  return typeof window === 'undefined' ? { width: 1440, height: 900 } : { width: window.innerWidth, height: window.innerHeight }
+}
+
+/** Clamp a number into an inclusive range that may itself be inverted on a tiny screen. */
+function clampTo(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), Math.max(min, max))
+}
+
+/**
+ * Where the viewer opens: the size it was last dragged to, else most of the
+ * window, centred.
+ * @param board - panel owner carrying the stored geometry.
+ * @returns the box in viewport pixels.
+ */
+function initialViewerRect(board: Board): { left: number; top: number; width: number; height: number } {
+  const prefs = board.viewerPrefs()
+  const view = viewportSize()
+  const width = clampTo(prefs.width ?? Math.round(view.width * VIEW_DEFAULT_WIDTH_RATIO), VIEW_MIN_WIDTH, view.width - 16)
+  const height = clampTo(prefs.height ?? Math.round(view.height * VIEW_DEFAULT_HEIGHT_RATIO), VIEW_MIN_HEIGHT, view.height - 16)
+  return {
+    left: Math.round((view.width - width) / 2),
+    top: Math.round((view.height - height) / 2),
+    width,
+    height,
+  }
+}
+
+/**
+ * Rows of one unified hunk, numbered from the hunk's turn-end start.
+ * @param hunk - Host comparison hunk.
+ * @returns rows with a turn-end line number wherever one exists.
+ */
+function unifiedRows(hunk: any): PreviewRow[] {
+  const rows: PreviewRow[] = []
+  let newLine = typeof hunk?.newStart === 'number' ? hunk.newStart : 1
+  const lines: string[] = Array.isArray(hunk?.lines) ? hunk.lines : []
+  for (const value of lines) {
+    const line = String(value ?? '')
+    const mark = line.slice(0, 1)
+    if (mark === '+') {
+      rows.push({ kind: 'add', text: line.slice(1), newLine })
+      newLine += 1
+    } else if (mark === '-') {
+      rows.push({ kind: 'del', text: line.slice(1) })
+    } else {
+      rows.push({ kind: 'same', text: line.slice(1), newLine })
+      newLine += 1
+    }
+  }
+  return rows
+}
+
+/**
+ * The Host's comparison, as the viewer draws it.
+ * @param value - decoded `api/changes.diff` response.
+ * @returns the change tab's state.
+ */
+function previewFromComparison(value: any): PreviewDiff {
+  if (value?.kind !== 'text' || !Array.isArray(value.hunks)) {
+    return { ...EMPTY_PREVIEW_DIFF, loading: false, complete: true }
+  }
+  return {
+    loading: false,
+    failed: false,
+    complete: true,
+    coarse: value.coarse === true,
+    hunks: value.hunks.map((hunk: any) => ({
+      path: typeof value.display === 'string' ? value.display : String(value.path ?? ''),
+      rows: unifiedRows(hunk),
+    })),
+  }
+}
+
+/**
+ * The hunks the Session log recorded for one path, as the viewer draws them.
+ * @param files - recorded diffs of the path, oldest first.
+ * @returns the change tab's state.
+ */
+function previewFromRecorded(files: any[]): PreviewDiff {
+  const hunks = files.map((entry) => {
+    const rows: PreviewRow[] = []
+    let newLine = 1
+    for (const row of diffRowsOf(typeof entry?.oldText === 'string' ? entry.oldText : null, String(entry?.newText ?? ''))) {
+      if (row.kind === 'del') {
+        rows.push({ kind: 'del', text: row.text })
+        continue
+      }
+      rows.push({ kind: row.kind === 'add' ? 'add' : 'same', text: row.text, newLine })
+      newLine += 1
+    }
+    return { path: String(entry?.path ?? ''), rows }
+  })
+  return { loading: false, failed: false, complete: true, coarse: false, hunks }
+}
+
+/**
+ * First line of every change block, in file order.
+ * @param diff - what the change tab drew.
+ * @returns turn-end line numbers the content tab can jump to.
+ */
+function diffChangeLines(diff: PreviewDiff): number[] {
+  const lines: number[] = []
+  for (const hunk of diff.hunks) {
+    const first = hunk.rows.find(row => row.kind !== 'same' && row.newLine !== undefined)
+    if (first?.newLine !== undefined && lines[lines.length - 1] !== first.newLine) lines.push(first.newLine)
+  }
+  return lines
+}
 
 /**
  * The card's own file viewer.
  *
  * Paths in a turn's answer open here instead of the native right sidebar, so the
- * card stays the place the work is read. The change this turn recorded is what a
- * reader usually wants, so the viewer opens on it (positioned at the first
- * changed line) whenever the turn touched the file, and on the content
- * otherwise. Text renders through the shell's own shiki code renderer; Monaco is
- * not part of the shell and cannot be required from a client plugin, so the
- * change view is rendered here instead. Media renders inline.
+ * card stays the place the work is read. The turn's changed files line the left
+ * edge and switch the page in place; the change this turn recorded is what a
+ * reader usually wants, so the viewer opens on it whenever the turn touched the
+ * file and on the content otherwise. Text renders through the shell's own shiki
+ * code renderer; Monaco is not part of the shell and cannot be required from a
+ * client plugin, so search, line jumps, and the change view are drawn here.
+ * Media renders inline.
  * @param props.sessionId - Session whose workspace resolves relative paths.
  * @param props.path - the file to show.
  * @param props.line - line the source Markdown linked to, when it named one.
  * @param props.agentTurn - Host turn whose recorded diffs are offered, when known.
  * @param props.promptSeq - log position of that turn's first message, when known.
+ * @param props.changes - the turn's changed files, listed on the left.
  * @param props.board - panel owner carrying the file reads and diff lookup.
  * @param props.t - locale lookup.
  * @param props.onClose - dismisses the dialog.
@@ -10454,24 +11065,96 @@ function FilePreview(props: {
   line?: number
   agentTurn?: number
   promptSeq?: number
+  changes?: TurnChanges
   board: Board
   t: Locale
   onClose: () => void
 }) {
-  const { sessionId, path, line, agentTurn, promptSeq, board, t, onClose } = props
-  const kind = filePreviewKind(path)
+  const { sessionId, path, line, agentTurn, promptSeq, changes, board, t, onClose } = props
+  const [activePath, setActivePath] = useState(path)
+  const kind = filePreviewKind(activePath)
   const [meta, setMeta] = useState<{ loading: boolean; absolutePath?: string; bytes?: number; error?: string }>({ loading: true })
-  const [page, setPage] = useState<{ lines: string[]; eof: boolean; next: number; pages: number; loading: boolean; error?: string }>({
-    lines: [], eof: false, next: 1, pages: 0, loading: kind === 'text',
-  })
+  const [page, setPage] = useState<FilePage>({ lines: [], eof: false, next: 1, pages: 0, loading: kind === 'text' })
+  const pageRef = useRef(page)
+  pageRef.current = page
   const [tab, setTab] = useState<'content' | 'diff'>('content')
-  const [diff, setDiff] = useState<TurnDiffState>(EMPTY_TURN_DIFF)
+  const [diff, setDiff] = useState<PreviewDiff>(EMPTY_PREVIEW_DIFF)
   const bodyRef = useRef<HTMLDivElement | null>(null)
+  const modalRef = useRef<HTMLDivElement | null>(null)
+  const [rect, setRect] = useState(() => initialViewerRect(board))
+  const rectRef = useRef(rect)
+  rectRef.current = rect
+  const [listWidth, setListWidth] = useState(() => clampTo(board.viewerPrefs().listWidth ?? VIEW_LIST_DEFAULT, VIEW_LIST_MIN, VIEW_LIST_MAX))
+  const listWidthRef = useRef(listWidth)
+  listWidthRef.current = listWidth
 
+  // -- find in the file ----------------------------------------------------
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findTotal, setFindTotal] = useState(0)
+  const [findAt, setFindAt] = useState(0)
+  const findInput = useRef<HTMLInputElement | null>(null)
+  const matches = useRef<Range[]>([])
+  /** The bar's own values, readable from frames and listeners. */
+  const findLive = useRef({ open: false, query: '', at: 0 })
+  findLive.current = { open: findOpen, query: findQuery, at: findAt }
+
+  const applyFind = useCallback((query: string, preferred: number) => {
+    const root = bodyRef.current
+    const ranges = root === null ? [] : findRanges(root, query, CODE_BLOCKS)
+    matches.current = ranges
+    const at = ranges.length === 0 ? 0 : Math.min(Math.max(preferred, 0), ranges.length - 1)
+    setFindTotal(ranges.length)
+    setFindAt(at)
+    paintMatches(ranges, at)
+    const current = ranges[at]
+    if (root !== null && current !== undefined) revealRange(root, current)
+  }, [])
+
+  const openFind = useCallback(() => {
+    const root = bodyRef.current
+    const selection = window.getSelection()
+    const inside = selection !== null && root !== null && selection.anchorNode !== null && root.contains(selection.anchorNode)
+    const picked = inside ? selection.toString().replace(/\s+/gu, ' ').trim().slice(0, 80) : ''
+    setFindOpen(true)
+    setFindQuery(picked)
+    applyFind(picked, 0)
+    window.requestAnimationFrame(() => {
+      findInput.current?.focus()
+      findInput.current?.select()
+    })
+  }, [applyFind])
+
+  const closeFind = useCallback((refocus: boolean) => {
+    setFindOpen(false)
+    setFindTotal(0)
+    setFindAt(0)
+    matches.current = []
+    paintMatches([], 0)
+    if (refocus) modalRef.current?.focus()
+  }, [])
+
+  const stepFind = useCallback((delta: number) => {
+    const ranges = matches.current
+    if (ranges.length === 0) return
+    const at = (findLive.current.at + delta + ranges.length) % ranges.length
+    setFindAt(at)
+    paintMatches(ranges, at)
+    const root = bodyRef.current
+    const current = ranges[at]
+    if (root !== null && current !== undefined) revealRange(root, current)
+  }, [])
+
+  const changeFindQuery = useCallback((value: string) => {
+    setFindQuery(value)
+    applyFind(value, 0)
+  }, [applyFind])
+
+  // -- reading the file ----------------------------------------------------
   useEffect(() => {
     const abort = new AbortController()
     setMeta({ loading: true })
-    void board.workspaceFileStat(sessionId, path, abort.signal).then((value: any) => {
+    void board.workspaceFileStat(sessionId, activePath, abort.signal).then((value: any) => {
       if (abort.signal.aborted) return
       setMeta({
         loading: false,
@@ -10483,55 +11166,162 @@ function FilePreview(props: {
       setMeta({ loading: false, error: errorMessage(error) })
     })
     return () => abort.abort()
-  }, [board, sessionId, path])
+  }, [board, sessionId, activePath])
+
+  /** Resolves once the first page of the active file has settled. */
+  const pageReady = useRef<Promise<void>>(Promise.resolve())
 
   useEffect(() => {
     if (kind !== 'text') return undefined
     const abort = new AbortController()
-    setPage({ lines: [], eof: false, next: 1, pages: 0, loading: true })
-    void board.workspaceFilePage(sessionId, path, 1, abort.signal).then((value: any) => {
+    const start: FilePage = { lines: [], eof: false, next: 1, pages: 0, loading: true }
+    pageRef.current = start
+    setPage(start)
+    const first = board.workspaceFilePage(sessionId, activePath, 1, abort.signal).then((value: any) => {
       if (abort.signal.aborted) return
       const text = typeof value?.text === 'string' ? value.text : ''
       const lines = text.length > 0 ? text.split('\n') : []
-      setPage({
-        lines,
-        eof: value?.eof !== false,
-        next: 1 + lines.length,
-        pages: 1,
-        loading: false,
-      })
+      const next: FilePage = { lines, eof: value?.eof !== false, next: 1 + lines.length, pages: 1, loading: false }
+      pageRef.current = next
+      setPage(next)
     }).catch((error: any) => {
       if (abort.signal.aborted) return
-      setPage({ lines: [], eof: true, next: 1, pages: 0, loading: false, error: errorMessage(error) })
+      const failed: FilePage = { lines: [], eof: true, next: 1, pages: 0, loading: false, error: errorMessage(error) }
+      pageRef.current = failed
+      setPage(failed)
     })
+    pageReady.current = first.then(() => undefined, () => undefined)
     return () => abort.abort()
-  }, [board, sessionId, path, kind])
+  }, [board, sessionId, activePath, kind])
 
-  // The turn's own change is asked for on open, not on a tab click: it decides
-  // which view the reader lands on.
+  /** Append pages until the wanted line is in memory, or the file ends. */
+  const loadThrough = useCallback(async (target: number): Promise<FilePage> => {
+    await pageReady.current
+    let current = pageRef.current
+    while (!current.eof && current.next <= target && current.pages < FILE_MAX_PAGES) {
+      const value = await board.workspaceFilePage(sessionId, activePath, current.next)
+      const text = typeof value?.text === 'string' ? value.text : ''
+      const lines = text.length > 0 ? text.split('\n') : []
+      current = {
+        lines: [...current.lines, ...lines],
+        eof: value?.eof !== false,
+        next: current.next + lines.length,
+        pages: current.pages + 1,
+        loading: false,
+      }
+      pageRef.current = current
+      setPage(current)
+    }
+    return current
+  }, [board, sessionId, activePath])
+
+  const loadMore = useCallback(() => {
+    if (page.loading || page.eof) return
+    setPage(current => ({ ...current, loading: true }))
+    void loadThrough(page.next).catch((error: any) => {
+      setPage(current => ({ ...current, loading: false, error: errorMessage(error) }))
+    })
+  }, [loadThrough, page.eof, page.loading, page.next])
+
+  // -- the turn's own change ----------------------------------------------
   useEffect(() => {
     if (kind !== 'text') return undefined
     let cancelled = false
-    setDiff(EMPTY_TURN_DIFF)
-    void board.turnDiffs(sessionId, agentTurn, promptSeq).then(({ files, complete }) => {
+    setDiff(EMPTY_PREVIEW_DIFF)
+    const index = changes === undefined ? -1 : changes.files.findIndex(file => samePath(file.path, activePath))
+    if (changes !== undefined && index >= 0) {
+      void board.readChangesDiff(sessionId, changes.seq, index).then((value: any) => {
+        if (cancelled) return
+        const next = value === undefined
+          ? { ...EMPTY_PREVIEW_DIFF, loading: false, failed: true }
+          : previewFromComparison(value)
+        setDiff(next)
+        if (line === undefined) setTab(next.hunks.length > 0 ? 'diff' : 'content')
+      }).catch(() => {
+        if (!cancelled) setDiff({ ...EMPTY_PREVIEW_DIFF, loading: false, failed: true })
+      })
+      return () => { cancelled = true }
+    }
+    // A file the turn's summary does not list falls back to the hunks the log
+    // recorded for its file tools; bash edits have no such record.
+    void board.turnDiffs(sessionId, agentTurn, promptSeq).then(({ files }) => {
       if (cancelled) return
-      let hunks: any[] = []
-      for (const candidate of filePathCandidates(path)) {
-        const recorded = [...files.keys()].find(name => samePath(name, candidate))
-        if (recorded !== undefined) {
-          hunks = files.get(recorded) ?? []
+      const recorded: any[] = []
+      for (const candidate of filePathCandidates(activePath)) {
+        const name = [...files.keys()].find(item => samePath(item, candidate))
+        if (name !== undefined) {
+          recorded.push(...(files.get(name) ?? []))
           break
         }
       }
-      setDiff({ loading: false, complete, failed: false, hunks })
-      if (hunks.length > 0) setTab('diff')
+      const next = previewFromRecorded(recorded)
+      setDiff(next)
+      if (line === undefined) setTab(next.hunks.length > 0 ? 'diff' : 'content')
     }).catch(() => {
-      if (!cancelled) setDiff({ loading: false, complete: false, failed: true, hunks: [] })
+      if (!cancelled) setDiff({ ...EMPTY_PREVIEW_DIFF, loading: false, failed: true })
     })
     return () => { cancelled = true }
-  }, [board, sessionId, agentTurn, promptSeq, path, kind])
+  }, [board, sessionId, activePath, agentTurn, promptSeq, kind, changes, line])
 
-  // Land on the first changed line instead of the top of the hunk.
+  // -- jumping to a line ---------------------------------------------------
+  const pendingJump = useRef<number | null>(null)
+  const jumpTarget = activePath === path ? line : undefined
+
+  const tabRef = useRef(tab)
+  tabRef.current = tab
+
+  /** Bring the pending line into view once its text is drawn. */
+  const scrollPending = useCallback(() => {
+    const wanted = pendingJump.current
+    if (wanted === null || tabRef.current !== 'content') return
+    const body = bodyRef.current
+    if (body === null) return
+    const current = pageRef.current
+    const lines = body.querySelectorAll<HTMLElement>('.line')
+    const element = lines[wanted - 1]
+    if (element === undefined) {
+      // A renderer that draws no line elements lands by position once the
+      // loaded text can place the line.
+      if (lines.length === 0 && current.lines.length > 0) {
+        pendingJump.current = null
+        const ratio = (wanted - 1) / current.lines.length
+        body.scrollTo({ top: Math.round(ratio * body.scrollHeight), behavior: 'smooth' })
+        return
+      }
+      if (!current.eof) return
+      pendingJump.current = null
+      return
+    }
+    pendingJump.current = null
+    const top = element.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - body.clientHeight / 3
+    body.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+    element.classList.add('is-view-line')
+    window.setTimeout(() => { element.classList.remove('is-view-line') }, 1400)
+  }, [])
+
+  useEffect(() => {
+    scrollPending()
+  }, [page.lines, page.pages, tab, scrollPending])
+
+  const requestJump = useCallback(async (target: number) => {
+    if (kind !== 'text') return
+    const wanted = Math.max(1, Math.floor(target))
+    setTab('content')
+    pendingJump.current = wanted
+    const loaded = await loadThrough(wanted)
+    if (pendingJump.current === wanted && loaded.eof && loaded.lines.length < wanted) {
+      pendingJump.current = Math.max(1, loaded.lines.length)
+    }
+    // The page may already hold the line: settle it without another render.
+    setPage(current => ({ ...current }))
+    window.requestAnimationFrame(() => { window.requestAnimationFrame(scrollPending) })
+  }, [kind, loadThrough, scrollPending])
+
+  useEffect(() => {
+    if (jumpTarget === undefined) return
+    void requestJump(jumpTarget)
+  }, [jumpTarget, requestJump, activePath])
+
   useEffect(() => {
     if (tab !== 'diff' || diff.hunks.length === 0) return undefined
     let frame = window.requestAnimationFrame(() => {
@@ -10540,36 +11330,105 @@ function FilePreview(props: {
       const row = body?.querySelector<HTMLElement>('[data-diff-row="add"], [data-diff-row="del"]')
       if (body === null || body === undefined || row === null || row === undefined) return
       const top = row.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 24
-      if (typeof body.scrollTo === 'function') body.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
-      else body.scrollTop = Math.max(0, top)
+      body.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
     })
     return () => { if (frame !== 0) window.cancelAnimationFrame(frame) }
   }, [tab, diff])
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') onClose() }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
+  // -- change positions in the content tab --------------------------------
+  const jumps = useMemo(() => diffChangeLines(diff), [diff])
+  const [changeAt, setChangeAt] = useState(0)
 
-  const loadMore = (): void => {
-    if (page.loading || page.eof) return
-    const offset = page.next
-    setPage(current => ({ ...current, loading: true }))
-    void board.workspaceFilePage(sessionId, path, offset).then((value: any) => {
-      const text = typeof value?.text === 'string' ? value.text : ''
-      const lines = text.length > 0 ? text.split('\n') : []
-      setPage(current => ({
-        lines: [...current.lines, ...lines],
-        eof: value?.eof !== false,
-        next: offset + lines.length,
-        pages: current.pages + 1,
-        loading: false,
-      }))
-    }).catch((error: any) => {
-      setPage(current => ({ ...current, loading: false, error: errorMessage(error) }))
+  const stepChange = useCallback((delta: number) => {
+    if (jumps.length === 0) return
+    const at = (changeAt + delta + jumps.length) % jumps.length
+    setChangeAt(at)
+    const target = jumps[at]
+    if (target !== undefined) void requestJump(target)
+  }, [changeAt, jumps, requestJump])
+
+  // -- find bookkeeping over what is on screen ----------------------------
+  useEffect(() => {
+    if (!findOpen) return
+    const root = bodyRef.current
+    if (root === null) return
+    const ranges = findRanges(root, findLive.current.query, CODE_BLOCKS)
+    matches.current = ranges
+    const at = ranges.length === 0 ? 0 : Math.min(findLive.current.at, ranges.length - 1)
+    setFindTotal(ranges.length)
+    setFindAt(at)
+    paintMatches(ranges, at)
+  }, [findOpen, findQuery, tab, page.lines, diff])
+
+  // A file switch starts at its top, with the bar's old results gone.
+  const pickFile = useCallback((nextPath: string) => {
+    if (samePath(nextPath, activePath)) return
+    pendingJump.current = null
+    setChangeAt(0)
+    setActivePath(nextPath)
+    setFindTotal(0)
+    setFindAt(0)
+    matches.current = []
+    paintMatches([], 0)
+    setTab('content')
+    window.requestAnimationFrame(() => {
+      const body = bodyRef.current
+      if (body !== null) body.scrollTop = 0
     })
-  }
+  }, [activePath])
+
+  // -- resizing and the file rail -----------------------------------------
+  const beginResize = useCallback((event: React.PointerEvent<HTMLDivElement>, edge: ViewEdge) => {
+    event.preventDefault()
+    event.stopPropagation()
+    const start = { x: event.clientX, y: event.clientY, rect: rectRef.current }
+    const move = (moveEvent: PointerEvent): void => {
+      const dx = moveEvent.clientX - start.x
+      const dy = moveEvent.clientY - start.y
+      const view = viewportSize()
+      let width = start.rect.width + (edge.includes('e') ? dx : edge.includes('w') ? -dx : 0)
+      let height = start.rect.height + (edge.includes('s') ? dy : edge.includes('n') ? -dy : 0)
+      width = clampTo(width, VIEW_MIN_WIDTH, view.width - 16)
+      height = clampTo(height, VIEW_MIN_HEIGHT, view.height - 16)
+      const left = edge.includes('w') ? start.rect.left + start.rect.width - width : start.rect.left
+      const top = edge.includes('n') ? start.rect.top + start.rect.height - height : start.rect.top
+      setRect({
+        left: clampTo(left, 8, view.width - width - 8),
+        top: clampTo(top, 8, view.height - height - 8),
+        width,
+        height,
+      })
+    }
+    const up = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      const settled = rectRef.current
+      board.setViewerPrefs({ width: settled.width, height: settled.height })
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }, [board])
+
+  const beginListResize = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+    const startX = event.clientX
+    const startWidth = listWidthRef.current
+    const move = (moveEvent: PointerEvent): void => {
+      const next = clampTo(startWidth + (moveEvent.clientX - startX), VIEW_LIST_MIN, VIEW_LIST_MAX)
+      listWidthRef.current = next
+      setListWidth(next)
+    }
+    const up = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      board.setViewerPrefs({ listWidth: listWidthRef.current })
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }, [board])
+
+  useEffect(() => { modalRef.current?.focus() }, [])
 
   const mediaUrl = meta.absolutePath === undefined ? undefined : localImageUrl(meta.absolutePath)
   const code = page.lines.join('\n')
@@ -10580,14 +11439,37 @@ function FilePreview(props: {
       : diff.complete
         ? t('filePreviewNoDiff')
         : t('filePreviewUnknownWindow')
+  const listed = changes === undefined ? [] : changes.files
+  const self = listed.find(file => samePath(file.path, activePath))
+  // A binary or oversized file has no line comparison: say that rather than
+  // reporting that the turn recorded no change.
+  const unrenderable = self?.binary === true || self?.oversized === true
+  const renderTab = kind === 'text'
+
   return (
     <div className="db-modal-mask" onMouseDown={onClose}>
       <div
+        ref={modalRef}
         className="db-modal db-view"
         role="dialog"
         aria-modal="true"
-        aria-label={fileBaseName(path)}
+        aria-label={fileBaseName(activePath)}
+        tabIndex={-1}
+        style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height }}
         onMouseDown={event => event.stopPropagation()}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            if (findOpen) closeFind(true)
+            else onClose()
+            return
+          }
+          if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'f') {
+            event.preventDefault()
+            openFind()
+          }
+        }}
       >
         <header className="db-modal-head">
           <span className="db-modal-icon is-file" aria-hidden>
@@ -10597,11 +11479,11 @@ function FilePreview(props: {
             </svg>
           </span>
           <span className="db-modal-titles">
-            <strong title={path}>{fileBaseName(path)}</strong>
-            <span title={path}>{meta.absolutePath ?? path}</span>
+            <strong title={activePath}>{fileBaseName(activePath)}</strong>
+            <span title={activePath}>{meta.absolutePath ?? activePath}</span>
           </span>
           <span className="db-spacer" />
-          {kind === 'text' ? (
+          {renderTab ? (
             <div className="db-view-tabs" role="tablist">
               <button
                 type="button"
@@ -10626,78 +11508,211 @@ function FilePreview(props: {
           <button type="button" className="db-modal-close" aria-label={t('filePreviewClose')} onClick={onClose}>×</button>
         </header>
 
-        <div className="db-view-body" ref={bodyRef}>
-          {meta.error !== undefined ? (
-            <div className="db-view-note">
-              <strong>{t('filePreviewFailed', { message: meta.error })}</strong>
-              <span className="db-view-hint">{t('filePreviewTried', { paths: filePathCandidates(path, board.sessionCwd(sessionId)).join(' · ') })}</span>
-              {board.sessionCwd(sessionId) === undefined
-                ? null
-                : <span className="db-view-hint">{t('filePreviewWorkspace', { cwd: board.sessionCwd(sessionId) as string })}</span>}
-            </div>
-          ) : kind === 'image' ? (
-            mediaUrl === undefined
-              ? <div className="db-view-note">{t('filePreviewLoading')}</div>
-              : <img className="db-view-media" src={mediaUrl} alt={path} />
-          ) : kind === 'video' ? (
-            mediaUrl === undefined
-              ? <div className="db-view-note">{t('filePreviewLoading')}</div>
-              : <video className="db-view-media" src={mediaUrl} controls preload="metadata" />
-          ) : tab === 'diff' ? (
-            diff.hunks.length === 0 ? (
-              <div className="db-view-note">
-                <strong>{diffNote}</strong>
-                <span className="db-view-hint">{t('filePreviewDiffHint')}</span>
-              </div>
-            ) : (
-              <div className="db-diff" role="region" aria-label={t('filePreviewDiff')}>
-                {diff.hunks.map((hunk: any, hunkIndex: number) => (
-                  <div className="db-diff-hunk" key={`${hunk.path}-${hunkIndex}`}>
-                    <div className="db-diff-head">
-                      <span title={hunk.path}>{hunk.path}</span>
-                      {diff.hunks.length > 1 ? <span>{`${hunkIndex + 1}/${diff.hunks.length}`}</span> : null}
-                    </div>
-                    <div className="db-diff-rows">
-                      {diffRowsOf(hunk.oldText ?? null, hunk.newText).map((row, index) => (
-                        <div className={`db-diff-row is-${row.kind}`} key={index} data-diff-row={row.kind}>
-                          <span className="db-diff-mark" aria-hidden>{row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ' '}</span>
-                          <span className="db-diff-text">{row.text}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+        {findOpen ? (
+          <div className="db-view-find" role="search">
+            <input
+              ref={findInput}
+              type="text"
+              spellCheck={false}
+              autoComplete="off"
+              placeholder={t('viewFindPlaceholder')}
+              aria-label={t('viewFindPlaceholder')}
+              value={findQuery}
+              onChange={event => changeFindQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  closeFind(true)
+                  return
+                }
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  stepFind(event.shiftKey ? -1 : 1)
+                  return
+                }
+                if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+                  event.preventDefault()
+                  findInput.current?.select()
+                }
+              }}
+            />
+            <span className="db-view-find-count" aria-live="polite">
+              {findQuery.length === 0 ? '' : findTotal === 0 ? t('viewFindNone') : `${findAt + 1}/${findTotal}`}
+            </span>
+            <button
+              type="button"
+              className="db-view-find-btn"
+              title={t('viewFindPrev')}
+              aria-label={t('viewFindPrev')}
+              disabled={findTotal === 0}
+              onClick={() => stepFind(-1)}
+            >↑</button>
+            <button
+              type="button"
+              className="db-view-find-btn"
+              title={t('viewFindNext')}
+              aria-label={t('viewFindNext')}
+              disabled={findTotal === 0}
+              onClick={() => stepFind(1)}
+            >↓</button>
+            <button
+              type="button"
+              className="db-view-find-btn"
+              title={t('viewFindClose')}
+              aria-label={t('viewFindClose')}
+              onClick={() => closeFind(true)}
+            >×</button>
+          </div>
+        ) : null}
+
+        <div className="db-view-main">
+          {listed.length > 0 ? (
+            <aside className="db-view-files" style={{ width: listWidth }} aria-label={t('filePreviewListTitle', { n: changes?.total ?? listed.length })}>
+              <div className="db-view-files-head">{t('filePreviewListTitle', { n: changes?.total ?? listed.length })}</div>
+              <div className="db-view-files-list">
+                {listed.map(file => (
+                  <button
+                    key={file.path}
+                    type="button"
+                    className={`db-view-file${samePath(file.path, activePath) ? ' is-active' : ''}`}
+                    title={file.display}
+                    onClick={() => pickFile(file.path)}
+                  >
+                    <span className="db-view-file-name">{fileBaseName(file.path)}</span>
+                    <span className="db-view-file-path">{file.display}</span>
+                    <span className="db-view-file-counts">
+                      <span className="is-add">{`+${file.added}`}</span>
+                      <span className="is-del">{`−${file.deleted}`}</span>
+                    </span>
+                  </button>
                 ))}
               </div>
-            )
-          ) : page.loading ? (
-            <div className="db-view-note">{t('filePreviewLoading')}</div>
-          ) : page.error !== undefined ? (
-            <div className="db-view-note">{t('filePreviewFailed', { message: page.error })}</div>
-          ) : page.lines.length === 0 ? (
-            <div className="db-view-note">{t('filePreviewBinary')}</div>
-          ) : CodeBlock !== null ? (
-            <CodeBlock
-              code={code}
-              lang={languageForPath?.(path)}
-              lineNumbers
-              copyLabel={t('mdCopy')}
-              copiedLabel={t('mdCopied')}
-              showHeader={false}
+            </aside>
+          ) : null}
+          {listed.length > 0 ? (
+            <div
+              className="db-view-list-grip"
+              role="separator"
+              aria-orientation="vertical"
+              onPointerDown={beginListResize}
+              onMouseDown={event => event.stopPropagation()}
             />
-          ) : (
-            <pre className="db-code db-view-code">{code}</pre>
-          )}
+          ) : null}
+
+          <div className="db-view-body" ref={bodyRef}>
+            {meta.error !== undefined ? (
+              <div className="db-view-note">
+                <strong>{t('filePreviewFailed', { message: meta.error })}</strong>
+                <span className="db-view-hint">{t('filePreviewTried', { paths: filePathCandidates(activePath, board.sessionCwd(sessionId)).join(' · ') })}</span>
+                {board.sessionCwd(sessionId) === undefined
+                  ? null
+                  : <span className="db-view-hint">{t('filePreviewWorkspace', { cwd: board.sessionCwd(sessionId) as string })}</span>}
+              </div>
+            ) : kind === 'image' ? (
+              mediaUrl === undefined
+                ? <div className="db-view-note">{t('filePreviewLoading')}</div>
+                : <img className="db-view-media" src={mediaUrl} alt={activePath} />
+            ) : kind === 'video' ? (
+              mediaUrl === undefined
+                ? <div className="db-view-note">{t('filePreviewLoading')}</div>
+                : <video className="db-view-media" src={mediaUrl} controls preload="metadata" />
+            ) : tab === 'diff' ? (
+              diff.hunks.length === 0 ? (
+                <div className="db-view-note">
+                  <strong>{unrenderable ? t('filePreviewBinary') : diffNote}</strong>
+                  {unrenderable ? null : <span className="db-view-hint">{t('filePreviewDiffHint')}</span>}
+                </div>
+              ) : (
+                <div className="db-diff" role="region" aria-label={t('filePreviewDiff')}>
+                  {diff.hunks.map((hunk, hunkIndex) => (
+                    <div className="db-diff-hunk" key={`${hunk.path}-${hunkIndex}`}>
+                      <div className="db-diff-head">
+                        <span title={hunk.path}>{hunk.path}</span>
+                        {diff.hunks.length > 1 ? <span>{`${hunkIndex + 1}/${diff.hunks.length}`}</span> : null}
+                      </div>
+                      <div className="db-diff-rows">
+                        {hunk.rows.map((row, index) => (
+                          <div
+                            className={`db-diff-row is-${row.kind}`}
+                            key={index}
+                            data-diff-row={row.kind === 'same' ? undefined : row.kind}
+                          >
+                            <span className="db-diff-mark" aria-hidden>{row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ' '}</span>
+                            <span className="db-diff-text">{row.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : page.loading ? (
+              <div className="db-view-note">{t('filePreviewLoading')}</div>
+            ) : page.error !== undefined ? (
+              <div className="db-view-note">{t('filePreviewFailed', { message: page.error })}</div>
+            ) : page.lines.length === 0 ? (
+              <div className="db-view-note">{t('filePreviewBinary')}</div>
+            ) : CodeBlock !== null ? (
+              <CodeBlock
+                code={code}
+                lang={languageForPath?.(activePath)}
+                lineNumbers
+                copyLabel={t('mdCopy')}
+                copiedLabel={t('mdCopied')}
+                showHeader={false}
+              />
+            ) : (
+              <pre className="db-code db-view-code">{code}</pre>
+            )}
+          </div>
         </div>
 
         <footer className="db-modal-foot">
           <span>{t('filePreviewLines', { n: page.lines.length })}</span>
-          {line === undefined ? null : <span>:{line}</span>}
+          {jumpTarget === undefined ? null : <span>:{jumpTarget}</span>}
+          {self === undefined ? null : (
+            <span className="db-changes-tally">
+              <span className="is-add">{`+${self.added}`}</span>
+              <span className="is-del">{`−${self.deleted}`}</span>
+            </span>
+          )}
           <span className="db-spacer" />
-          {kind === 'text' && tab === 'content' && !page.eof && page.pages < FILE_MAX_PAGES ? (
+          {renderTab && tab === 'content' && jumps.length > 0 ? (
+            <span className="db-view-nav" role="group" aria-label={t('filePreviewChangeNav')}>
+              <button
+                type="button"
+                className="db-view-find-btn"
+                title={t('filePreviewChangePrev')}
+                aria-label={t('filePreviewChangePrev')}
+                onClick={() => stepChange(-1)}
+              >↑</button>
+              <span className="db-view-nav-count">{`${Math.min(changeAt + 1, jumps.length)}/${jumps.length}`}</span>
+              <button
+                type="button"
+                className="db-view-find-btn"
+                title={t('filePreviewChangeNext')}
+                aria-label={t('filePreviewChangeNext')}
+                onClick={() => stepChange(1)}
+              >↓</button>
+            </span>
+          ) : null}
+          {renderTab && tab === 'content' && !page.eof && page.pages < FILE_MAX_PAGES ? (
             <button type="button" className="db-btn" disabled={page.loading} onClick={loadMore}>{t('filePreviewMore')}</button>
           ) : null}
           <button type="button" className="db-btn" onClick={onClose}>{t('close')}</button>
         </footer>
+
+        {VIEW_EDGES.map(edge => (
+          <div
+            key={edge}
+            className={`db-view-resize is-${edge}`}
+            onPointerDown={event => beginResize(event, edge)}
+            onMouseDown={event => event.stopPropagation()}
+            aria-hidden
+          />
+        ))}
       </div>
     </div>
   )
@@ -10773,7 +11788,7 @@ function ThreadCard(props: {
   /** Whether the zone-wide control last asked every reply to close. */
   repliesFolded: boolean
   /** Open one file the card's answer names, in the panel's own viewer. */
-  onPreviewFile: (thread: Thread, turn: Turn, path: string, line?: number) => void
+  onPreviewFile: (thread: Thread, turn: Turn, path: string, line?: number, changes?: TurnChanges) => void
   onSelectWorkspace: (workspaceId: string) => void
   /** Load this card's setup and Session brief into the composer. */
   onReuse: (thread: Thread) => void
@@ -11158,7 +12173,7 @@ function ThreadCard(props: {
             fold={foldAnswers}
             foldOpen={foldOpen}
             dragged={dragged}
-            onPreviewFile={path => onPreviewFile(thread, candidate, path)}
+            onPreviewFile={(path, line, changes) => onPreviewFile(thread, candidate, path, line, changes)}
             quoteSink={answerQuote}
           />
         ))}
@@ -11694,6 +12709,50 @@ function LiveStatus(props: { rows: ProcessRow[]; activityAt?: number; anchor: nu
  * below it. The latest turn is always shown; earlier ones appear when the card
  * is expanded, newest first.
  */
+/**
+ * The files one turn changed, in a fixed block.
+ *
+ * Every turn shows the same block whatever the count, so a card keeps its
+ * height; the list scrolls inside it. A row opens the card's own viewer on that
+ * turn's comparison.
+ * @param props.turn - turn whose change list is drawn.
+ * @param props.t - locale lookup.
+ * @param props.onOpen - opens one listed file.
+ */
+function TurnChangesBlock(props: {
+  changes: TurnChanges
+  t: Locale
+  onOpen: (path: string) => void
+}) {
+  const { changes, t, onOpen } = props
+  return (
+    <div className="db-changes" data-db-changes>
+      <div className="db-changes-head">
+        <span className="db-changes-title">{t('turnChangesTitle', { n: changes.total })}</span>
+        <span className="db-spacer" />
+        <span className="db-changes-tally">
+          <span className="is-add">{`+${changes.added}`}</span>
+          <span className="is-del">{`−${changes.deleted}`}</span>
+        </span>
+      </div>
+      <ul className="db-changes-list">
+        {changes.files.map(file => (
+          <li key={file.path}>
+            <button type="button" className="db-change-row" title={file.display} onClick={() => onOpen(file.path)}>
+              <span className="db-change-name">{fileBaseName(file.path)}</span>
+              <span className="db-change-path">{file.display}</span>
+              <span className="db-change-counts">
+                <span className="is-add">{`+${file.added}`}</span>
+                <span className="is-del">{`−${file.deleted}`}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 function TurnBlock(props: {
   thread: Thread
   turn: Turn
@@ -11712,7 +12771,7 @@ function TurnBlock(props: {
   /** Whether this card is being dragged right now; a drag folds its answers. */
   dragged?: boolean
   /** Open one file this turn's answer names. */
-  onPreviewFile: (path: string, line?: number) => void
+  onPreviewFile: (path: string, line?: number, changes?: TurnChanges) => void
   /** Card-level quote handoff for the pending question box. */
   quoteSink: React.MutableRefObject<((text: string) => boolean) | null>
 }) {
@@ -11852,7 +12911,7 @@ function TurnBlock(props: {
             </button>
             <div className="db-report-wrap">
               <div className="db-report-inner">
-                <ReportBody text={turn.report} t={t} onOpenFile={onPreviewFile} />
+                <ReportBody text={turn.report} t={t} onOpenFile={(path, line) => onPreviewFile(path, line, turn.changes)} />
               </div>
             </div>
           </div>
@@ -11861,6 +12920,9 @@ function TurnBlock(props: {
         {turn.error ? <div className="db-error-text" data-db-quote-source>{turn.error}</div> : null}
         {turn.status === 'stopped' && !turn.report && !turn.error ? (
           <div className="db-turn-note">{t('turnStopped')}</div>
+        ) : null}
+        {turn.changes !== undefined ? (
+          <TurnChangesBlock changes={turn.changes} t={t} onOpen={path => onPreviewFile(path, undefined, turn.changes)} />
         ) : null}
       </div>
     </section>
@@ -13758,7 +14820,14 @@ function Panel(props: any) {
   const [folderClosing, setFolderClosing] = useState(false)
   const [prefill, setPrefill] = useState<ComposerPrefill | null>(null)
   /** File the panel is previewing, with the turn whose recorded diffs it offers. */
-  const [preview, setPreview] = useState<{ sessionId: string; path: string; line?: number; agentTurn?: number; promptSeq?: number } | null>(null)
+  const [preview, setPreview] = useState<{
+    sessionId: string
+    path: string
+    line?: number
+    agentTurn?: number
+    promptSeq?: number
+    changes?: TurnChanges
+  } | null>(null)
   // A monotonic counter, not the clock: the same card can be picked twice within
   // one millisecond, and an unchanged nonce would leave the composer untouched.
   const prefillNonce = useRef(0)
@@ -14181,7 +15250,7 @@ function Panel(props: any) {
           onDragOver: event => overCard(event, thread.id, false),
           onDrop: event => dropOn(event, thread.id, false),
         }}
-        onPreviewFile={(card, turn, path, line) => {
+        onPreviewFile={(card, turn, path, line, changes) => {
           if (!card.sessionId) return
           setPreview({
             sessionId: card.sessionId,
@@ -14189,6 +15258,7 @@ function Panel(props: any) {
             ...(line === undefined ? {} : { line }),
             ...(turn.agentTurn === undefined ? {} : { agentTurn: turn.agentTurn }),
             ...(turn.promptSeq === undefined ? {} : { promptSeq: turn.promptSeq }),
+            ...(changes === undefined ? {} : { changes }),
           })
         }}
         onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
@@ -14378,6 +15448,7 @@ function Panel(props: any) {
               {...(preview.line === undefined ? {} : { line: preview.line })}
               {...(preview.agentTurn === undefined ? {} : { agentTurn: preview.agentTurn })}
               {...(preview.promptSeq === undefined ? {} : { promptSeq: preview.promptSeq })}
+              {...(preview.changes === undefined ? {} : { changes: preview.changes })}
               board={board}
               t={t}
               onClose={() => setPreview(null)}

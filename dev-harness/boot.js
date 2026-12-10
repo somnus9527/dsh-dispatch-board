@@ -31,9 +31,56 @@
         if (name === 'react') return React
         if (name === 'react-dom') return ReactDOM
         if (name === 'react/jsx-runtime' || name === 'react/jsx-dev-runtime') return jsxRuntime
+        if (name === '@deepseek-ai/dsh-client-ui-primitives') return primitivesStub()
         throw new Error(`unexpected require: ${name}`)
       })
     },
+  }
+
+
+  /**
+   * The platform primitives the panel reads, reduced to what a page needs to
+   * show a report and a file: inline-code paths become openers, and code lines
+   * keep their own elements so line jumps and the find bar have targets.
+   */
+  function primitivesStub() {
+    const Delegate = React.createContext({})
+    const MarkdownDelegateProvider = ({ children, ...rest }) => React.createElement(Delegate.Provider, { value: rest }, children)
+    const MarkdownText = (props) => {
+      const delegate = React.useContext(Delegate)
+      const tokens = [...new Set([...String(props.text ?? '').matchAll(/`([^`]+)`/g)].map((match) => match[1]))]
+      const parts = []
+      let rest = String(props.text ?? '')
+      for (const token of tokens) {
+        const at = rest.indexOf(`\`${token}\``)
+        if (at === -1) continue
+        parts.push(rest.slice(0, at))
+        parts.push(React.createElement('button', {
+          key: `token-${token}`,
+          type: 'button',
+          className: 'stub-file',
+          'data-path': token.replace(/:\d+$/, ''),
+          onClick: () => delegate.openFile?.(token.replace(/:\d+$/, ''), (() => { const line = Number(/:(\d+)$/.exec(token)?.[1] ?? 0); return line > 0 ? { line } : undefined })()),
+        }, token))
+        rest = rest.slice(at + `\`${token}\``.length)
+      }
+      parts.push(rest)
+      return React.createElement('div', { className: 'stub-markdown' }, parts)
+    }
+    const CodeBlock = (props) => React.createElement(
+      'pre',
+      { 'data-code-block': '', className: 'stub-code' },
+      String(props.code ?? '').split('\n').map((line, index) => React.createElement(
+        'span', { key: index, className: 'line', style: { display: 'block' } }, line,
+      )),
+    )
+    return {
+      MarkdownText,
+      MarkdownDelegateProvider,
+      CodeBlock,
+      languageForPath: () => undefined,
+      formatQuoteText: (text) => String(text ?? ''),
+    }
   }
 
   window.__harnessStart = function () {
@@ -357,7 +404,20 @@
           createdAt: now - minutes(60),
           startedAt: now - minutes(60),
           endedAt: now - minutes(48),
-          report,
+          report: '登录页已按新版式重排，校验文案统一为英文。回调改动在 `src/client.tsx:400`，另外看 `src/other.ts`。',
+          // The change block and the file rail read this list the way the card
+          // reads the Host summary; the viewer's comparison comes from the page.
+          changes: {
+            seq: 7,
+            turn: 2,
+            files: [
+              { path: 'src/client.tsx', display: 'src/client.tsx', added: 12, deleted: 3 },
+              { path: 'src/other.ts', display: 'src/other.ts', added: 4, deleted: 1 },
+            ],
+            total: 2,
+            added: 16,
+            deleted: 4,
+          },
         },
       ],
     },
@@ -590,6 +650,18 @@
               { name: 'private-skill', description: '仅用户可调用', modelInvocable: false },
             ] },
           }),
+        },
+        workspaceFiles: {
+          stat: async (sessionId, path) => ({
+            ok: true,
+            value: { absolutePath: `/Users/somnuszyy9527/workspace/test/deepseek-harness/${String(path).replace(/^\//, '')}`, bytes: 4096 },
+          }),
+          read: async (sessionId, path, options) => {
+            const offset = Number(options?.offset ?? 1)
+            const start = Math.max(0, offset - 1)
+            const page = Array.from({ length: 120 }, (_, index) => `const line${start + index + 1} = ${start + index + 1} // ${path}`)
+            return { ok: true, value: { text: page.join('\n'), eof: start + page.length >= 600 } }
+          },
         },
         session: {
           wait: () => new Promise(() => {}),

@@ -799,6 +799,11 @@ function interpolate(key, params) {
     jobsExpandOutput: '查看输出', jobsCollapseOutput: '收起输出', jobsNoOutput: '（还没有输出）', jobsElapsed: '已运行 {time}',
     filePreviewLoading: '正在读取文件…', filePreviewFailed: '打不开这个文件：{message}', filePreviewMore: '加载更多',
     filePreviewContent: '内容', filePreviewDiff: '本轮改动', filePreviewNoDiff: '这一轮没有记录到这个文件的改动',
+    filePreviewListTitle: '本轮改动 {n} 个文件', filePreviewChangeNav: '改动位置',
+    filePreviewChangePrev: '上一处改动', filePreviewChangeNext: '下一处改动',
+    turnChangesTitle: '本轮改动 {n} 个文件', turnChangesTally: '+{added} −{deleted}',
+    viewFindPlaceholder: '在文件里查找', viewFindNone: '无结果', viewFindPrev: '上一处',
+    viewFindNext: '下一处', viewFindClose: '关闭查找',
     filePreviewBinary: '二进制文件，不能预览', filePreviewTooLarge: '文件太大', filePreviewLines: '{n} 行',
     filePreviewClose: '关闭预览',
     filePreviewUnknownWindow: '日志窗口没覆盖到这一轮', filePreviewDiffFailed: '读取本轮改动失败',
@@ -3033,23 +3038,29 @@ expect(Boolean(fileButton), 'a path in an answer should be offered as a file ope
 await click(fileButton)
 const viewer = () => document.querySelector('.db-view')
 expect(Boolean(viewer()), 'clicking the path should open the file viewer')
-await waitFor(() => Boolean(viewer()?.querySelector('[data-diff-row="add"]')), 'the turn change to open first')
+// A link that names a line lands on the content, positioned at that line.
+await waitFor(() => Boolean(viewer()?.querySelector('[data-code-block]')), 'the named line to load with its content')
 const activeTab = () => viewer().querySelector('.db-view-tabs [role="tab"][aria-selected="true"]')
-expect((activeTab()?.textContent ?? '').includes('本轮改动'), `a file the turn changed should open on its change, saw ${activeTab()?.textContent}`)
-expect(viewer().querySelector('.db-diff-row.is-add').textContent.includes('return sign(order)'),
-  'the change view should show the added line')
-expect(viewer().querySelector('.db-diff-row.is-del').textContent.includes('return 1'),
-  'the change view should show the removed line')
-expect(scrolledTo.length > 0, 'the change view should position the viewport at its first changed line')
+expect((activeTab()?.textContent ?? '').includes('内容'), `a link that names a line should open on the content, saw ${activeTab()?.textContent}`)
+expect(scrolledTo.length > 0, 'a named line should position the content view')
 expect(viewer().querySelector('.db-modal-titles span').textContent === '/repo/web-architecture-skeleton/src/pay/callback.ts',
   `the viewer should show the resolved path, saw ${viewer().querySelector('.db-modal-titles span').textContent}`)
 expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === '/src/pay/callback.ts'),
   'the viewer should first ask for the path as written')
 expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === 'src/pay/callback.ts'),
   'a path the Host does not find must be retried from the workspace root')
-// The content view is one tab away and still pages the text.
+// The turn's own change is one tab away, positioned at its first changed line.
+const diffTab = () => [...viewer().querySelectorAll('.db-view-tab')].find(node => node.textContent.includes('本轮改动'))
+expect(Boolean(diffTab()), 'a text file should offer its turn change')
+await click(diffTab())
+await waitFor(() => Boolean(viewer()?.querySelector('[data-diff-row="add"]')), 'the turn change to render')
+expect(viewer().querySelector('.db-diff-row.is-add').textContent.includes('return sign(order)'),
+  'the change view should show the added line')
+expect(viewer().querySelector('.db-diff-row.is-del').textContent.includes('return 1'),
+  'the change view should show the removed line')
+expect(scrolledTo.length > 1, 'the change view should position the viewport at its first changed line')
+// Content still pages the text.
 const contentTab = () => [...viewer().querySelectorAll('.db-view-tab')].find(node => node.textContent === '内容')
-expect(Boolean(contentTab()), 'a text file should offer its content')
 await click(contentTab())
 await waitFor(() => Boolean(viewer()?.querySelector('[data-code-block]')), 'the file content to load')
 expect(viewer().querySelector('[data-code-block]').textContent.includes('export function callback'),
@@ -3075,6 +3086,81 @@ await click(otherDiffTab())
 await waitFor(() => (viewer()?.querySelector('.db-view-note')?.textContent ?? '').includes('没有记录到'),
   'the change tab to explain that the turn changed nothing')
 await click(viewer().querySelector('.db-modal-close'))
+
+// 11b. A turn that changed files keeps one fixed change block; a row opens the
+//      viewer with the rail of that turn's files, and the viewer searches the
+//      file it shows and offers jumps between this turn's changes.
+const changesRoutes = []
+const changedFiles = [
+  { path: 'src/pay/callback.ts', display: 'src/pay/callback.ts', added: 12, deleted: 3 },
+  { path: 'src/pay/ledger.ts', display: 'src/pay/ledger.ts', added: 4, deleted: 1 },
+]
+const nodeFetch = globalThis.fetch
+globalThis.fetch = async (input, init) => {
+  const route = String(input)
+  if (!route.startsWith('api/changes.')) return nodeFetch(input, init)
+  changesRoutes.push(route)
+  const body = route.startsWith('api/changes.summary')
+    ? { turn: 1, files: changedFiles, total: 2, added: 16, deleted: 4 }
+    : {
+        kind: 'text', path: 'src/pay/callback.ts', display: 'src/pay/callback.ts', before: true, after: true, coarse: false,
+        hunks: [{ oldStart: 2, oldLines: 1, newStart: 2, newLines: 2, lines: ['-return 1', '+return sign(order)', '+return commit(order)'] }],
+      }
+  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+}
+const changesAt = Date.now() - 22_000
+const changeViewing = await reseed({
+  v: 4,
+  threads: [{
+    id: 'changes-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '改动清单的卡',
+    mode: 'continue', createdAt: changesAt, updatedAt: changesAt, sessionId: 's1',
+    turns: [{
+      id: 'changes-1:1', task: '改动清单的卡', status: 'done', agentTurn: 1,
+      createdAt: changesAt, startedAt: changesAt, endedAt: changesAt,
+      report: '两个文件都改了', requestId: 'rq-changes',
+      changes: { seq: 7, turn: 1, files: changedFiles, total: 2, added: 16, deleted: 4 },
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+await waitFor(() => Boolean(changeViewing.host.querySelector('.db-changes')), 'the turn change block to appear')
+const changesBlock = () => changeViewing.host.querySelector('.db-changes')
+expect(changesBlock().textContent.includes('本轮改动 2 个文件'),
+  `the block should name the count, saw ${changesBlock().textContent}`)
+const changeRows = [...changesBlock().querySelectorAll('.db-change-row')]
+expect(changeRows.length === 2, `the block should list both files, saw ${changeRows.length}`)
+expect(changeRows[0].textContent.includes('+12') && changeRows[0].textContent.includes('−3'),
+  `a row should carry its own counts, saw ${changeRows[0].textContent}`)
+await click(changeRows[0])
+const changeViewer = () => document.querySelector('.db-view')
+expect(Boolean(changeViewer()), 'a change row should open the viewer')
+const rail = () => changeViewer().querySelector('.db-view-files')
+expect(Boolean(rail()), 'the viewer should list the turn\'s files')
+expect(rail().querySelectorAll('.db-view-file').length === 2, 'the rail should carry every changed file')
+expect(changeViewer().querySelectorAll('.db-view-resize').length === 8, 'the viewer should offer eight resize grips')
+expect((changeViewer().getAttribute('style') ?? '').includes('width'),
+  'the viewer should place itself from its own geometry')
+const ledgerRow = [...rail().querySelectorAll('.db-view-file')].find(node => node.textContent.includes('ledger.ts'))
+await click(ledgerRow)
+await waitFor(() => changeViewer().querySelector('.db-modal-titles strong').textContent === 'ledger.ts',
+  'picking a file in the rail to switch the page')
+changeViewer().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'f', metaKey: true, bubbles: true }))
+await flush()
+const viewFind = () => changeViewer().querySelector('.db-view-find input')
+expect(Boolean(viewFind()), 'Cmd+F should open the viewer find bar')
+await act(async () => { Simulate.change(viewFind(), { target: { value: 'order' } }) })
+await flush()
+expect((changeViewer().querySelector('.db-view-find-count')?.textContent ?? '').includes('/'),
+  `the find bar should count matches, saw ${changeViewer().querySelector('.db-view-find-count')?.textContent}`)
+viewFind().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+await flush()
+expect(!changeViewer().querySelector('.db-view-find'), 'Esc should close the viewer find bar')
+await click([...changeViewer().querySelectorAll('.db-view-tab')].find(node => node.textContent === '内容'))
+await waitFor(() => Boolean(changeViewer().querySelector('.db-view-nav')), 'the content tab to offer change jumps')
+expect(changeViewer().querySelector('.db-view-nav-count').textContent === '1/1',
+  `the jump group should count this turn\'s changes, saw ${changeViewer().querySelector('.db-view-nav-count').textContent}`)
+await click(changeViewer().querySelector('.db-modal-close'))
+globalThis.fetch = nodeFetch
 
 // 12. A card whose Session row has no projections still keeps its context slot,
 //     and asks the Host once so the percentage appears.
