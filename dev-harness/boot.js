@@ -664,6 +664,21 @@
           },
         },
         session: {
+          // Desktop path gestures: the settings read this capability and the
+          // open rules hand files through it.
+          canOpenWorkspacePath: async () => ({ ok: true, value: true }),
+          workspacePathApplications: async (request) => {
+            window.__harnessCalls.push(['applications', request])
+            return { ok: true, value: [
+              { id: '/Applications/Visual Studio Code.app', name: 'Visual Studio Code', default: true, icon: null },
+              { id: '/Applications/Cursor.app', name: 'Cursor', default: false, icon: null },
+              { id: '/Applications/Preview.app', name: 'Preview', default: false, icon: null },
+            ] }
+          },
+          openWorkspacePath: async (request) => {
+            window.__harnessCalls.push(['openPath', request])
+            return { ok: true, value: { opened: true } }
+          },
           wait: () => new Promise(() => {}),
           state: async () => ({ ok: true, value: { cursor: 0, running: false, queue: [] } }),
           updateQueue: async () => ({ ok: true, value: { accepted: true } }),

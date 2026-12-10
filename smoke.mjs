@@ -285,6 +285,8 @@ let stateRunning = false
 // keeps a per-session log and pushes each new event to open followers.
 const sessionLogs = new Map()
 const sessionFollowers = new Map()
+/** Whether the Host desktop answers the open-path gestures in this run. */
+let desktopCanOpen = true
 let eventSeq = 100
 const agentTurnOf = new Map()
 /** Sessions whose admitted turn is parked on a request. */
@@ -671,6 +673,20 @@ const ctx = {
       },
       cancel: async () => ({ ok: true, value: { accepted: true } }),
       selectModel: async (request) => { calls.push(['selectModel', request]); return { ok: true, value: { accepted: true } } },
+      // Desktop file opening: the panel hands paths to the OS through these, so
+      // the double records each gesture and serves one app list per file.
+      canOpenWorkspacePath: async () => ({ ok: true, value: desktopCanOpen }),
+      workspacePathApplications: async (request) => {
+        calls.push(['applications', request])
+        return { ok: true, value: desktopCanOpen ? [
+          { id: '/Applications/Visual Studio Code.app', name: 'Visual Studio Code', default: true, icon: null },
+          { id: '/Applications/Preview.app', name: 'Preview', default: false, icon: null },
+        ] : [] }
+      },
+      openWorkspacePath: async (request) => {
+        calls.push(['openPath', request])
+        return { ok: true, value: { opened: true } }
+      },
     },
   },
   remote_commands: {
@@ -769,6 +785,14 @@ function interpolate(key, params) {
     expand: '展开', collapse: '收起', close: '关闭', refreshTitle: '刷新会话列表', settingsHint: '设置只保存在本机',
     settingsDefaultMode: '新任务默认', settingsThreshold: '建议新开阈值', settingsMaxHandoff: '交接最大字符数',
     settingsReset: '恢复默认',
+    settingsOpeners: '文件打开方式', settingsOpenersHint: '回复与改动列表点开时按这里走',
+    openKindDefault: '默认', openKindWeb: '网页', openKindMarkdown: 'Markdown', openKindImage: '图片',
+    openKindVideo: '视频', openKindCode: '代码', openKindOther: '其他',
+    openTargetPreview: '调度台预览', openTargetDefault: '系统默认应用', openTargetApp: '指定应用',
+    openTargetReveal: '在文件管理器中显示', openPickApp: '选择应用…',
+    openPickNeedFile: '先点开一个这类文件', openPickNone: '没有关联应用', openAppDefault: '系统默认',
+    openAppListFailed: '读不到应用列表', openFallbackApp: '没找到「{name}」',
+    openDesktopOnly: '这一步只在桌面端可用', openFailed: '打开失败：{message}',
     dispatchRunning: '运行中', runningHint: '已派发，等待结果', autoSession: '自动（最近会话）',
     mentionSessions: '会话', mentionWorkspaces: '工作区',
     mentionFiles: '文件', mentionCommands: '命令', mentionSkills: '技能',
@@ -3161,6 +3185,71 @@ expect(changeViewer().querySelector('.db-view-nav-count').textContent === '1/1',
   `the jump group should count this turn\'s changes, saw ${changeViewer().querySelector('.db-view-nav-count').textContent}`)
 await click(changeViewer().querySelector('.db-modal-close'))
 globalThis.fetch = nodeFetch
+
+// 11c. Where a clicked file goes follows the settings' open rules.
+const openerAt = Date.now() - 18_000
+const openerSeed = (sessionId, settings) => ({
+  v: 4,
+  threads: [{
+    id: 'opener-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '打开方式的卡',
+    mode: 'continue', createdAt: openerAt, updatedAt: openerAt, sessionId,
+    turns: [{
+      id: 'opener-1:1', task: '打开方式的卡', status: 'done',
+      createdAt: openerAt, startedAt: openerAt, endedAt: openerAt,
+      report: '看 `src/client.tsx:400`', requestId: 'rq-opener',
+    }],
+  }],
+  ...LEDGER_SHELL,
+  ...(settings === undefined ? {} : { settings: { ...LEDGER_SHELL.settings, ...settings } }),
+})
+const openerCase = await reseed(openerSeed('s1'))
+const openerLink = () => openerCase.host.querySelector('.stub-file')
+const openCalls = () => calls.filter(([kind]) => kind === 'openPath')
+expect(Boolean(openerLink()), 'the reply should offer its file as an opener')
+const beforeOpen = openCalls().length
+await click(openerLink())
+await waitFor(() => Boolean(document.querySelector('.db-view')), 'the default rule to preview inside the panel')
+expect(openCalls().length === beforeOpen, 'the preview rule must not hand the file to the desktop')
+await click(document.querySelector('.db-modal-close'))
+
+// The default rule becomes the system default app.
+await click(openerCase.host.querySelector('[data-db="settings-trigger"]'))
+const defaultRow = () => openerCase.host.querySelector('[data-db-opener="default"]')
+await waitFor(() => Boolean(defaultRow()), 'the settings to list the default rule')
+await act(async () => { Simulate.change(defaultRow().querySelector('select'), { target: { value: 'default' } }) })
+await flush()
+await click([...openerCase.host.querySelectorAll('.db-settings-foot button')].find(node => node.textContent === '关闭'))
+await click(openerLink())
+await waitFor(() => openCalls().length > beforeOpen, 'the rule to hand the file to the desktop')
+const handed = openCalls().at(-1)[1]
+expect(handed.path.endsWith('/src/client.tsx'), `the desktop should get the resolved path, saw ${handed.path}`)
+expect(handed.application === undefined, 'the system-default rule must not name an application')
+
+// A specific app comes from the OS list for that file, not from a hard-coded one.
+await click(openerCase.host.querySelector('[data-db="settings-trigger"]'))
+await act(async () => { Simulate.change(defaultRow().querySelector('select'), { target: { value: 'app' } }) })
+await flush()
+const pickButton = () => [...defaultRow().querySelectorAll('button')].find(node => node.textContent === '选择应用…')
+expect(Boolean(pickButton()), 'a specific-app rule should offer the app picker')
+await click(pickButton())
+await waitFor(() => Boolean(defaultRow().querySelector('.db-opener-app-row')), 'the OS app list to render')
+await click([...defaultRow().querySelectorAll('.db-opener-app-row')].find(node => node.textContent.includes('Visual Studio Code')))
+await flush()
+await click([...openerCase.host.querySelectorAll('.db-settings-foot button')].find(node => node.textContent === '关闭'))
+await click(openerLink())
+await waitFor(() => openCalls().at(-1)[1].application !== undefined, 'the chosen application to open the file')
+expect(openCalls().at(-1)[1].application === '/Applications/Visual Studio Code.app',
+  `the chosen app id should travel, saw ${openCalls().at(-1)[1].application}`)
+
+// A deployment without a desktop keeps the panel viewer instead of doing nothing.
+desktopCanOpen = false
+const webCase = await reseed(openerSeed('s1', { openers: { fallback: { target: 'default' } } }))
+const webLink = () => webCase.host.querySelector('.stub-file')
+await click(webLink())
+await waitFor(() => (webCase.host.querySelector('.db-toast')?.textContent ?? '').includes('只在桌面端'),
+  'the fallback to explain that only the desktop can open it')
+expect(Boolean(document.querySelector('.db-view')), 'a Web deployment should fall back to the panel viewer')
+desktopCanOpen = true
 
 // 12. A card whose Session row has no projections still keeps its context slot,
 //     and asks the Host once so the percentage appears.

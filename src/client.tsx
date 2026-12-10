@@ -177,10 +177,35 @@ interface ComposerQuote {
   nonce: number
 }
 
+/** Where a clicked file leaves the board. */
+type OpenTarget = 'preview' | 'default' | 'app' | 'reveal'
+
+/** File kinds the open rules distinguish. */
+type FileKind = 'web' | 'markdown' | 'image' | 'video' | 'code' | 'other'
+
+/** One kind's opener: a target, plus the OS application an `app` target names. */
+interface OpenerChoice {
+  target: OpenTarget
+  /** Display name of the application chosen for an `app` target. */
+  appName?: string
+  /** OS application id the choice was made against; revalidated when opening. */
+  appId?: string
+}
+
+/** The open rules: one default plus per-kind overrides. */
+interface Openers {
+  fallback: OpenerChoice
+  kinds: Partial<Record<FileKind, OpenerChoice>>
+}
+
+/** Rows the settings list, in display order; `null` is the default rule. */
+const OPEN_KIND_ROWS: readonly (FileKind | null)[] = [null, 'web', 'markdown', 'image', 'video', 'code', 'other']
+
 interface Settings {
   defaultMode: Mode
   suggestNewAbove: number
   maxHandoffChars: number
+  openers: Openers
 }
 
 /** One file a turn changed, as the Host summarized it for that turn. */
@@ -672,10 +697,88 @@ const MAX_LIVE_HEIGHT = 480
 /** Longest one-line detail a live process row shows. */
 const LIVE_SUMMARY_CHARS = 96
 
+/** What a click does before any rule is set: the board's own viewer. */
+const DEFAULT_OPENERS: Openers = {
+  fallback: { target: 'preview' },
+  // A page in the board's viewer is source text; the OS browser is the useful
+  // default for it. That is also the only local HTML destination today: the
+  // in-panel browser's guest refuses every non-http(s) address.
+  kinds: { web: { target: 'default' } },
+}
+
 const DEFAULT_SETTINGS: Settings = {
   defaultMode: 'new',
   suggestNewAbove: 75,
   maxHandoffChars: DEFAULT_MAX_HANDOFF_CHARS,
+  openers: DEFAULT_OPENERS,
+}
+
+/** Extensions the open rules treat as source text. */
+const CODE_FILE_EXTENSIONS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'vue', 'svelte', 'astro', 'css', 'scss', 'sass', 'less',
+  'json', 'jsonc', 'yaml', 'yml', 'toml', 'ini', 'conf', 'xml', 'csv', 'log', 'txt',
+  'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'py', 'go', 'rs', 'java', 'kt', 'kts', 'c', 'h',
+  'cc', 'cpp', 'hpp', 'cs', 'php', 'rb', 'swift', 'dart', 'lua', 'sql', 'graphql', 'gql', 'proto',
+])
+
+/** What one attempt to hand a file to the desktop did. */
+type OpenOutcome =
+  | { kind: 'opened' }
+  | { kind: 'revealed' }
+  /** The chosen application was no longer registered; the system default ran instead. */
+  | { kind: 'fallback' }
+  /** This deployment has no native desktop to hand the file to. */
+  | { kind: 'unsupported' }
+  | { kind: 'failed'; message: string }
+
+/**
+ * Which open rule applies to one path.
+ * @param path - path as written by the reply or the change list.
+ * @returns the kind whose rule decides where it opens.
+ */
+function fileKindOf(path: string): FileKind {
+  const name = fileBaseName(path).toLowerCase()
+  const dot = name.lastIndexOf('.')
+  const extension = dot < 0 ? '' : name.slice(dot + 1)
+  if (extension === 'html' || extension === 'htm' || extension === 'xhtml') return 'web'
+  if (extension === 'md' || extension === 'mdx' || extension === 'markdown') return 'markdown'
+  if (IMAGE_FILE_EXTENSIONS.has(extension)) return 'image'
+  if (VIDEO_FILE_EXTENSIONS.has(extension)) return 'video'
+  if (CODE_FILE_EXTENSIONS.has(extension)) return 'code'
+  return 'other'
+}
+
+/**
+ * Read one stored opener choice, dropping a target the panel cannot run.
+ * @param raw - stored choice.
+ * @returns the normalized choice, or undefined when it names no usable target.
+ */
+function normalizeOpenerChoice(raw: any): OpenerChoice | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const target: OpenTarget | undefined = raw.target === 'preview' || raw.target === 'default'
+    || raw.target === 'app' || raw.target === 'reveal' ? raw.target : undefined
+  if (target === undefined) return undefined
+  const choice: OpenerChoice = { target }
+  if (target === 'app') {
+    if (typeof raw.appName === 'string' && raw.appName.length > 0) choice.appName = raw.appName
+    if (typeof raw.appId === 'string' && raw.appId.length > 0) choice.appId = raw.appId
+  }
+  return choice
+}
+
+/**
+ * Read stored open rules.
+ * @param raw - stored `settings.openers`.
+ * @returns the rules with unreadable entries replaced by the default rule.
+ */
+function normalizeOpeners(raw: any): Openers {
+  const fallback = normalizeOpenerChoice(raw?.fallback) ?? { ...DEFAULT_OPENERS.fallback }
+  const kinds: Partial<Record<FileKind, OpenerChoice>> = {}
+  for (const kind of ['web', 'markdown', 'image', 'video', 'code', 'other'] as const) {
+    const choice = normalizeOpenerChoice(raw?.kinds?.[kind])
+    if (choice !== undefined) kinds[kind] = choice
+  }
+  return { fallback, kinds }
 }
 
 // ---------------------------------------------------------------------------
@@ -769,6 +872,28 @@ const ZH: Dict = {
   settingsThreshold: '建议新开阈值（%）',
   settingsMaxHandoff: '交接最大字符数',
   settingsReset: '恢复默认',
+  settingsOpeners: '文件打开方式',
+  settingsOpenersHint: '回复里的文件链接、本轮改动列表点开时按这里走；本地页面用系统默认浏览器，内置浏览器只认 http(s) 地址。',
+  openKindDefault: '默认（未单独设置的类型）',
+  openKindWeb: '网页（html / htm）',
+  openKindMarkdown: 'Markdown',
+  openKindImage: '图片',
+  openKindVideo: '视频',
+  openKindCode: '代码 / 文本',
+  openKindOther: '其他 / 二进制',
+  openTargetPreview: '调度台预览',
+  openTargetDefault: '系统默认应用',
+  openTargetApp: '指定应用',
+  openTargetReveal: '在文件管理器中显示',
+  settingsOpenersMore: '按类型覆盖（网页 / Markdown / 图片 / 视频 / 代码 / 其他）',
+  openPickApp: '选择应用…',
+  openPickNeedFile: '先点开一个这类文件，再回来选应用',
+  openPickNone: '这台机器没有该类型的关联应用',
+  openAppDefault: '系统默认',
+  openAppListFailed: '读不到应用列表，稍后再试',
+  openFallbackApp: '没找到「{name}」，已用系统默认应用打开',
+  openDesktopOnly: '这一步只在桌面端可用，已改为在面板里预览',
+  openFailed: '打开失败：{message}',
   close: '关闭',
   mentionEmpty: '没有匹配的工作区或会话',
   mentionHint: '↑↓ 选择 · Enter 确认 · Esc 取消',
@@ -1147,6 +1272,28 @@ const EN: Dict = {
   settingsThreshold: 'Suggest a new session at (%)',
   settingsMaxHandoff: 'Max handoff characters',
   settingsReset: 'Reset',
+  settingsOpeners: 'How files open',
+  settingsOpenersHint: 'Used by file links in replies and by the turn\'s changed-file list. Local pages go to the system browser; the in-panel browser only takes http(s) addresses.',
+  openKindDefault: 'Default (kinds without their own rule)',
+  openKindWeb: 'Web page (html / htm)',
+  openKindMarkdown: 'Markdown',
+  openKindImage: 'Image',
+  openKindVideo: 'Video',
+  openKindCode: 'Code / text',
+  openKindOther: 'Other / binary',
+  openTargetPreview: 'Board preview',
+  openTargetDefault: 'System default app',
+  openTargetApp: 'Specific app',
+  openTargetReveal: 'Show in file manager',
+  settingsOpenersMore: 'Override per kind (web / Markdown / image / video / code / other)',
+  openPickApp: 'Choose app…',
+  openPickNeedFile: 'Open a file of this kind first, then choose its app',
+  openPickNone: 'No registered app for this kind on this machine',
+  openAppDefault: 'System default',
+  openAppListFailed: 'Could not read the app list; try again later',
+  openFallbackApp: 'Could not find "{name}"; the system default app opened it instead',
+  openDesktopOnly: 'This step needs the desktop app; previewing in the panel instead',
+  openFailed: 'Could not open the file: {message}',
   close: 'Close',
   mentionEmpty: 'No matching workspace or session',
   mentionHint: '↑↓ to move · Enter to pick · Esc to close',
@@ -2645,6 +2792,137 @@ class Board {
     this.save()
   }
 
+  /**
+   * The opener configured for one path.
+   * @param path - file the click named.
+   * @returns the kind's rule, else the default rule.
+   */
+  openChoice(path: string): OpenerChoice {
+    const kind = fileKindOf(path)
+    return this.settings.openers.kinds[kind] ?? this.settings.openers.fallback
+  }
+
+  /**
+   * Set one rule.
+   * @param kind - kind to override, or null for the default rule.
+   * @param choice - the opener to store.
+   */
+  setOpener(kind: FileKind | null, choice: OpenerChoice): void {
+    const openers: Openers = {
+      fallback: this.settings.openers.fallback,
+      kinds: { ...this.settings.openers.kinds },
+    }
+    // A kind keeps its own entry even when it repeats the default: deleting it
+    // would silently hand the kind back to a default the user did not choose.
+    if (kind === null) openers.fallback = choice
+    else openers.kinds[kind] = choice
+    this.updateSettings({ openers })
+  }
+
+  /**
+   * Remember which file a click opened, for the settings' application probe.
+   * @param sessionId - Session whose workspace resolves the path.
+   * @param path - path the user just opened.
+   */
+  rememberOpenPath(sessionId: string, path: string): void {
+    this.lastOpenByKind.set(fileKindOf(path), { path, sessionId })
+  }
+
+  /**
+   * The most recently opened file of one kind.
+   * @param kind - kind to look up, or null for any kind.
+   * @returns its path and Session, or undefined when none was opened yet.
+   */
+  lastOpenOf(kind: FileKind | null): { path: string; sessionId: string } | undefined {
+    if (kind === null) return this.lastOpenByKind.values().next().value
+    return this.lastOpenByKind.get(kind)
+  }
+
+  /**
+   * Whether this deployment can open paths on its desktop.
+   * @returns after the one per-page answer is known.
+   */
+  async canOpenDesktop(): Promise<boolean> {
+    if (this.desktopOpen !== null) return this.desktopOpen
+    try {
+      const answer = await this.call(() => this.ctx.remote.session.canOpenWorkspacePath())
+      this.desktopOpen = answer === true
+    } catch {
+      this.desktopOpen = false
+    }
+    return this.desktopOpen
+  }
+
+  /**
+   * The applications the operating system registers for one file.
+   *
+   * Probed per path: the list is the OS's own answer for that file type, so a
+   * machine without the app simply does not list it.
+   * @param sessionId - Session whose workspace resolves a relative path.
+   * @param path - file as written by the reply or change list.
+   * @returns the handlers, or null when the desktop or the query is unavailable.
+   */
+  async probeFileApplications(sessionId: string, path: string): Promise<readonly any[] | null> {
+    if (!await this.canOpenDesktop()) return null
+    try {
+      const absolute = await this.absolutePathOf(sessionId, path)
+      const list = await this.call(() => this.ctx.remote.session.workspacePathApplications({ path: absolute }))
+      return Array.isArray(list) ? list : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Hand one file to the desktop, following its rule.
+   * @param sessionId - Session whose workspace resolves a relative path.
+   * @param path - file as written by the reply or change list.
+   * @param choice - the rule to follow; `app` revalidates its application first.
+   * @returns what the attempt did.
+   */
+  async openExternally(sessionId: string, path: string, choice: OpenerChoice): Promise<OpenOutcome> {
+    if (!await this.canOpenDesktop()) return { kind: 'unsupported' }
+    let absolute = path
+    try {
+      absolute = await this.absolutePathOf(sessionId, path)
+    } catch {
+      // The Host resolves what it can; an unresolved spelling still reaches it.
+    }
+    const open = (request: any): Promise<any> => this.call(() => this.ctx.remote.session.openWorkspacePath(request))
+    try {
+      if (choice.target === 'reveal') {
+        await open({ path: absolute, action: 'reveal' })
+        return { kind: 'revealed' }
+      }
+      if (choice.target === 'app') {
+        const list = await this.probeFileApplications(sessionId, path) ?? []
+        const found = list.find((item: any) => item?.id === choice.appId)
+          ?? list.find((item: any) => choice.appName !== undefined && item?.name === choice.appName)
+        if (found === undefined) {
+          await open({ path: absolute })
+          return { kind: 'fallback' }
+        }
+        await open({ path: absolute, application: found.id })
+        return { kind: 'opened' }
+      }
+      await open({ path: absolute })
+      return { kind: 'opened' }
+    } catch (error: any) {
+      return { kind: 'failed', message: errorMessage(error) }
+    }
+  }
+
+  /**
+   * One file's absolute Host path, resolved through the workspace.
+   * @param sessionId - Session whose workspace resolves a relative path.
+   * @param path - file as written.
+   * @returns the absolute path the Host reported, else the path as written.
+   */
+  private async absolutePathOf(sessionId: string, path: string): Promise<string> {
+    const meta = await this.workspaceFileStat(sessionId, path)
+    return typeof meta?.absolutePath === 'string' && meta.absolutePath.length > 0 ? meta.absolutePath : path
+  }
+
   // -- persistence --------------------------------------------------------
 
   private load(): void {
@@ -2705,6 +2983,7 @@ class Board {
     }
     next.suggestNewAbove = clampNumber(next.suggestNewAbove, 50, 95, 75)
     next.maxHandoffChars = clampNumber(next.maxHandoffChars, 500, 8000, DEFAULT_MAX_HANDOFF_CHARS)
+    next.openers = normalizeOpeners(next.openers)
     return next
   }
 
@@ -2746,7 +3025,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
@@ -2885,7 +3164,7 @@ class Board {
   }
 
   resetSettings(): void {
-    this.settings = { ...DEFAULT_SETTINGS }
+    this.settings = this.normalizeSettings({})
     this.save()
     this.emit()
   }
@@ -3293,6 +3572,10 @@ class Board {
   private readonly diffCache = new Map<string, { files: Map<string, any[]>; complete: boolean }>()
   /** Host change summaries and comparisons, keyed by Session, event, and file. */
   private readonly changesCache = new Map<string, any>()
+  /** Whether the serving Host can hand a path to its desktop; asked once per page. */
+  private desktopOpen: boolean | null = null
+  /** Last file opened per kind, so the settings can probe that kind's applications. */
+  private readonly lastOpenByKind = new Map<FileKind, { path: string; sessionId: string }>()
 
   /**
    * The background-job service, when this deployment composes the job domain.
@@ -7867,6 +8150,60 @@ const CSS = `
   from { opacity: 0; transform: translateY(-6px) scale(.99) }
   to { opacity: 1; transform: none }
 }
+.db-field-note { align-items: flex-start; flex-direction: column; gap: 2px; }
+.db-field-note .db-field-hint { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 1.5; }
+.db-opener-select {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 11.5px;
+}
+.db-opener-app { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.db-opener-app > .db-btn { align-self: flex-start; }
+.db-opener-more { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 8px; }
+.db-opener-more > summary {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  list-style: none;
+}
+.db-opener-more > summary::-webkit-details-marker { display: none; }
+.db-opener-more > summary::before { content: '▸ '; color: var(--dsw-alias-label-tertiary); }
+.db-opener-more[open] > summary::before { content: '▾ '; }
+.db-opener-more[open] > .db-opener { margin-top: 10px; }
+.db-opener-apps {
+  display: flex;
+  flex-direction: column;
+  max-height: 148px;
+  overflow: auto;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.db-opener-app-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.db-opener-app-row:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-opener-app-row.is-active { background: var(--dsw-alias-state-business-tertiary); color: var(--dsw-alias-label-primary); }
+.db-opener-app-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.db-opener-app-tag { margin-left: auto; font-size: 10px; color: var(--dsw-alias-label-tertiary); }
+.db-opener-empty { padding: 6px 8px; font-size: 10.5px; color: var(--dsw-alias-label-tertiary); }
 .db-settings-head {
   position: sticky;
   top: 0;
@@ -12929,6 +13266,110 @@ function TurnBlock(props: {
   )
 }
 
+/** Label key for one kind row. */
+function openKindLabelKey(kind: FileKind | null): string {
+  if (kind === null) return 'openKindDefault'
+  return kind === 'web' ? 'openKindWeb'
+    : kind === 'markdown' ? 'openKindMarkdown'
+      : kind === 'image' ? 'openKindImage'
+        : kind === 'video' ? 'openKindVideo'
+          : kind === 'code' ? 'openKindCode' : 'openKindOther'
+}
+
+/**
+ * One open rule: which kind it covers and where that kind leaves the board.
+ *
+ * The application list is the operating system's own answer for a file of that
+ * kind, so it is probed on demand and only lists what this machine has.
+ * @param props.kind - kind this row edits, or null for the default rule.
+ * @param props.t - locale lookup.
+ * @param props.board - panel owner carrying the rules and the probe.
+ */
+function OpenerRow(props: { kind: FileKind | null; t: Locale; board: Board }) {
+  const { kind, t, board } = props
+  const settings = board.getSettings()
+  const choice = kind === null ? settings.openers.fallback : (settings.openers.kinds[kind] ?? { target: 'preview' })
+  const [desktop, setDesktop] = useState<boolean | null>(null)
+  const [apps, setApps] = useState<readonly any[] | null>(null)
+  const [probing, setProbing] = useState(false)
+
+  useEffect(() => {
+    let live = true
+    void board.canOpenDesktop().then((answer) => { if (live) setDesktop(answer) })
+    return () => { live = false }
+  }, [board])
+
+  const remote = kind === null ? desktop : desktop
+  const pick = (target: OpenTarget): void => {
+    board.setOpener(kind, target === 'app' && choice.target === 'app' ? choice : { target })
+    if (target !== 'app') setApps(null)
+  }
+  const probe = async (): Promise<void> => {
+    const last = board.lastOpenOf(kind)
+    if (last === undefined) {
+      board.notify(t('openPickNeedFile'))
+      return
+    }
+    setProbing(true)
+    const list = await board.probeFileApplications(last.sessionId, last.path)
+    setProbing(false)
+    if (list === null) {
+      board.notify(t('openAppListFailed'))
+      setApps([])
+      return
+    }
+    setApps(list)
+  }
+
+  return (
+    <div className="db-field db-opener" data-db-opener={kind ?? 'default'}>
+      <span className="db-field-label">{t(openKindLabelKey(kind))}</span>
+      <select
+        className="db-opener-select"
+        aria-label={t(openKindLabelKey(kind))}
+        value={choice.target}
+        onChange={event => pick(event.target.value as OpenTarget)}
+      >
+        <option value="preview">{t('openTargetPreview')}</option>
+        <option value="default" disabled={remote === false}>{t('openTargetDefault')}</option>
+        <option value="app" disabled={remote === false}>{t('openTargetApp')}</option>
+        <option value="reveal" disabled={remote === false}>{t('openTargetReveal')}</option>
+      </select>
+      {choice.target === 'app' ? (
+        <div className="db-opener-app">
+          <button type="button" className="db-btn is-quiet" disabled={probing} onClick={() => { void probe() }}>
+            {choice.appName === undefined ? t('openPickApp') : choice.appName}
+          </button>
+          {apps === null ? null : (
+            <div className="db-opener-apps" role="listbox" aria-label={t('openPickApp')}>
+              {apps.length === 0 ? <span className="db-opener-empty">{t('openPickNone')}</span> : apps.map((app: any) => (
+                <button
+                  key={String(app?.id ?? app?.name)}
+                  type="button"
+                  role="option"
+                  aria-selected={app?.id === choice.appId}
+                  className={`db-opener-app-row${app?.id === choice.appId ? ' is-active' : ''}`}
+                  onClick={() => {
+                    board.setOpener(kind, {
+                      target: 'app',
+                      ...(typeof app?.name === 'string' ? { appName: app.name } : {}),
+                      ...(typeof app?.id === 'string' ? { appId: app.id } : {}),
+                    })
+                    setApps(null)
+                  }}
+                >
+                  <span className="db-opener-app-name">{String(app?.name ?? '')}</span>
+                  {app?.default === true ? <span className="db-opener-app-tag">{t('openAppDefault')}</span> : null}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 /**
  * Board settings, opened from the panel header.
  *
@@ -13010,6 +13451,22 @@ function SettingsPopover(props: { t: Locale; board: Board; onClose: () => void }
             onBlur={event => board.updateSettings({ maxHandoffChars: Number(event.target.value) })}
           />
         </div>
+
+        <div className="db-field db-field-note">
+          <span className="db-field-label">{t('settingsOpeners')}</span>
+          <span className="db-field-hint">{t('settingsOpenersHint')}</span>
+        </div>
+        {OPEN_KIND_ROWS.map(kind => (
+          kind === null
+            ? <OpenerRow key="default" kind={null} t={t} board={board} />
+            : null
+        ))}
+        <details className="db-opener-more">
+          <summary>{t('settingsOpenersMore')}</summary>
+          {OPEN_KIND_ROWS.map(kind => (
+            kind === null ? null : <OpenerRow key={kind} kind={kind} t={t} board={board} />
+          ))}
+        </details>
       </div>
 
       <footer className="db-settings-foot">
@@ -14828,6 +15285,57 @@ function Panel(props: any) {
     promptSeq?: number
     changes?: TurnChanges
   } | null>(null)
+  /**
+   * Open one file the way the board's rules say.
+   *
+   * The rule decides first. A desktop that cannot take the gesture (a Web
+   * deployment, or an application that is gone) falls back to the panel viewer
+   * with a short notice, so a click never does nothing.
+   * @param sessionId - Session whose workspace resolves the path.
+   * @param path - file the click named.
+   * @param line - line the reply's link named, when it named one.
+   * @param agentTurn - Host turn whose change this file belongs to, when known.
+   * @param promptSeq - log position of that turn's first message, when known.
+   * @param changes - that turn's changed files, listed in the viewer.
+   */
+  const openBoardFile = useCallback((
+    sessionId: string, path: string, line?: number, agentTurn?: number, promptSeq?: number, changes?: TurnChanges,
+  ): void => {
+    const show = (): void => {
+      board.rememberOpenPath(sessionId, path)
+      setPreview({
+        sessionId,
+        path,
+        ...(line === undefined ? {} : { line }),
+        ...(agentTurn === undefined ? {} : { agentTurn }),
+        ...(promptSeq === undefined ? {} : { promptSeq }),
+        ...(changes === undefined ? {} : { changes }),
+      })
+    }
+    const choice = board.openChoice(path)
+    if (choice.target === 'preview') {
+      show()
+      return
+    }
+    void board.openExternally(sessionId, path, choice).then((outcome) => {
+      if (outcome.kind === 'opened' || outcome.kind === 'revealed') {
+        board.rememberOpenPath(sessionId, path)
+        return
+      }
+      if (outcome.kind === 'fallback') {
+        board.notify(t('openFallbackApp', { name: choice.appName ?? '' }))
+        show()
+        return
+      }
+      if (outcome.kind === 'unsupported') {
+        board.notify(t('openDesktopOnly'))
+        show()
+        return
+      }
+      board.notify(t('openFailed', { message: outcome.message }))
+    })
+  }, [board, t])
+
   // A monotonic counter, not the clock: the same card can be picked twice within
   // one millisecond, and an unchanged nonce would leave the composer untouched.
   const prefillNonce = useRef(0)
@@ -15252,14 +15760,7 @@ function Panel(props: any) {
         }}
         onPreviewFile={(card, turn, path, line, changes) => {
           if (!card.sessionId) return
-          setPreview({
-            sessionId: card.sessionId,
-            path,
-            ...(line === undefined ? {} : { line }),
-            ...(turn.agentTurn === undefined ? {} : { agentTurn: turn.agentTurn }),
-            ...(turn.promptSeq === undefined ? {} : { promptSeq: turn.promptSeq }),
-            ...(changes === undefined ? {} : { changes }),
-          })
+          openBoardFile(card.sessionId, path, line, turn.agentTurn, turn.promptSeq, changes)
         }}
         onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
         onReuse={reuseSetup}
