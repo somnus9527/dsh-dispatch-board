@@ -178,7 +178,7 @@ interface ComposerQuote {
 }
 
 /** Where a clicked file leaves the board. */
-type OpenTarget = 'preview' | 'default' | 'app' | 'reveal'
+type OpenTarget = 'preview' | 'default' | 'app' | 'reveal' | 'browser'
 
 /** File kinds the open rules distinguish. */
 type FileKind = 'web' | 'markdown' | 'image' | 'video' | 'code' | 'other'
@@ -192,10 +192,15 @@ interface OpenerChoice {
   appId?: string
 }
 
-/** The open rules: one default plus per-kind overrides. */
+/** Where an http(s) link in a reply opens. */
+type LinkTarget = 'local-browser' | 'browser' | 'system'
+
+/** The open rules: one default, per-kind overrides, and the link rule. */
 interface Openers {
   fallback: OpenerChoice
   kinds: Partial<Record<FileKind, OpenerChoice>>
+  /** Local addresses may want the in-panel browser while public pages do not. */
+  link: LinkTarget
 }
 
 /** Rows the settings list, in display order; `null` is the default rule. */
@@ -700,6 +705,9 @@ const LIVE_SUMMARY_CHARS = 96
 /** What a click does before any rule is set: the board's own viewer. */
 const DEFAULT_OPENERS: Openers = {
   fallback: { target: 'preview' },
+  // The board exists to inspect what it just built, and that is usually a
+  // localhost page; public documentation links keep the system browser.
+  link: 'local-browser',
   // A page in the board's viewer is source text; the OS browser is the useful
   // default for it. That is also the only local HTML destination today: the
   // in-panel browser's guest refuses every non-http(s) address.
@@ -749,6 +757,22 @@ function fileKindOf(path: string): FileKind {
 }
 
 /**
+ * Whether an http(s) address points at this machine.
+ * @param href - link from a reply.
+ * @returns true for loopback, `.local`, and private-range hosts.
+ */
+function isLocalAddress(href: string): boolean {
+  try {
+    const host = new URL(href).hostname.toLowerCase()
+    return host === 'localhost' || host === '::1' || host.endsWith('.local')
+      || /^127\./u.test(host) || /^10\./u.test(host) || /^192\.168\./u.test(host)
+      || /^172\.(?:1[6-9]|2\d|3[01])\./u.test(host)
+  } catch {
+    return false
+  }
+}
+
+/**
  * Read one stored opener choice, dropping a target the panel cannot run.
  * @param raw - stored choice.
  * @returns the normalized choice, or undefined when it names no usable target.
@@ -778,7 +802,8 @@ function normalizeOpeners(raw: any): Openers {
     const choice = normalizeOpenerChoice(raw?.kinds?.[kind])
     if (choice !== undefined) kinds[kind] = choice
   }
-  return { fallback, kinds }
+  const link: LinkTarget = raw?.link === 'browser' || raw?.link === 'system' ? raw.link : 'local-browser'
+  return { fallback, kinds, link }
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +911,15 @@ const ZH: Dict = {
   openTargetApp: '指定应用',
   openTargetReveal: '在文件管理器中显示',
   settingsOpenersMore: '按类型覆盖（网页 / Markdown / 图片 / 视频 / 代码 / 其他）',
+  settingsLinkRule: '回复里的链接（http/https）',
+  openLinkLocal: '本地地址用内置浏览器，其余走系统浏览器',
+  openLinkBrowser: '全部用内置浏览器',
+  openLinkSystem: '全部用系统默认浏览器',
+  openMenuOpenWith: '打开方式',
+  openMenuApps: '用其他应用打开',
+  openMenuPin: '设为该类型的默认',
+  openMenuCurrent: '当前',
+  openPinned: '已设为「{kind}」的默认',
   openPickApp: '选择应用…',
   openPickNeedFile: '先点开一个这类文件，再回来选应用',
   openPickNone: '这台机器没有该类型的关联应用',
@@ -1286,6 +1320,15 @@ const EN: Dict = {
   openTargetApp: 'Specific app',
   openTargetReveal: 'Show in file manager',
   settingsOpenersMore: 'Override per kind (web / Markdown / image / video / code / other)',
+  settingsLinkRule: 'Links in replies (http/https)',
+  openLinkLocal: 'Local addresses in the panel browser; others in the system browser',
+  openLinkBrowser: 'Always the panel browser',
+  openLinkSystem: 'Always the system browser',
+  openMenuOpenWith: 'Open with',
+  openMenuApps: 'Open with another app',
+  openMenuPin: 'Make this the default for the kind',
+  openMenuCurrent: 'Current',
+  openPinned: 'Now the default for {kind}',
   openPickApp: 'Choose app…',
   openPickNeedFile: 'Open a file of this kind first, then choose its app',
   openPickNone: 'No registered app for this kind on this machine',
@@ -2838,6 +2881,47 @@ class Board {
     return this.lastOpenByKind.get(kind)
   }
 
+  /** Where reply links open, before the address is considered. */
+  linkRule(): LinkTarget {
+    return this.settings.openers.link
+  }
+
+  /**
+   * Decide where one reply link opens.
+   * @param href - the link's address.
+   * @param browserAvailable - whether the in-panel browser can take it.
+   * @returns the surface that should open it.
+   */
+  linkTarget(href: string, browserAvailable: boolean): 'browser' | 'system' {
+    const rule = this.settings.openers.link
+    if (rule === 'system' || !browserAvailable) return 'system'
+    if (rule === 'browser') return 'browser'
+    return isLocalAddress(href) ? 'browser' : 'system'
+  }
+
+  /**
+   * Set where reply links open.
+   * @param target - the rule to store.
+   */
+  setLinkRule(target: LinkTarget): void {
+    this.updateSettings({ openers: { ...this.settings.openers, link: target } })
+  }
+
+  /**
+   * The OS applications for one file, reusing this page's earlier answer.
+   * @param sessionId - Session whose workspace resolves a relative path.
+   * @param path - file as written.
+   * @returns the handlers, or null when they cannot be read.
+   */
+  async applicationsFor(sessionId: string, path: string): Promise<readonly any[] | null> {
+    const key = fileBaseName(path).toLowerCase()
+    const cached = this.appCache.get(key)
+    if (cached !== undefined) return cached
+    const list = await this.probeFileApplications(sessionId, path)
+    if (list !== null) this.appCache.set(key, list)
+    return list
+  }
+
   /**
    * Whether this deployment can open paths on its desktop.
    * @returns after the one per-page answer is known.
@@ -3576,6 +3660,8 @@ class Board {
   private desktopOpen: boolean | null = null
   /** Last file opened per kind, so the settings can probe that kind's applications. */
   private readonly lastOpenByKind = new Map<FileKind, { path: string; sessionId: string }>()
+  /** OS application lists per extension, so a second menu opens without another probe. */
+  private readonly appCache = new Map<string, readonly any[]>()
 
   /**
    * The background-job service, when this deployment composes the job domain.
@@ -6776,6 +6862,106 @@ const CSS = `
 }
 .db-change-counts .is-add { color: var(--dsw-alias-state-success-primary); }
 .db-change-counts .is-del { color: var(--dsw-alias-state-error-primary); }
+.db-change-line { display: flex; align-items: stretch; }
+.db-change-line .db-change-row { flex: 1; min-width: 0; }
+.db-change-line + .db-change-line { border-top: 1px solid var(--dsw-alias-border-l1); }
+.db-change-line:first-child { border-top: 0; }
+.db-change-row { border-top: 0; }
+.db-change-open {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 9px;
+  border: 0;
+  border-left: 1px solid var(--dsw-alias-border-l1);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.db-change-open:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-change-open-caret { font-size: 9px; line-height: 1; }
+/* Open-with menu: a flat list anchored at the click, with a pin per row. */
+.db-openmenu {
+  position: fixed;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  max-height: min(400px, calc(100vh - 24px));
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md, 8px);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.28));
+}
+.db-openmenu-head {
+  padding: 5px 8px 6px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-openmenu-line { display: flex; align-items: center; gap: 2px; }
+.db-openmenu-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.db-openmenu-row:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-openmenu-row.is-current { color: var(--dsw-alias-label-primary); }
+.db-openmenu-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.db-openmenu-tag { margin-left: auto; color: var(--dsw-alias-label-tertiary); font-size: 10px; }
+.db-openmenu-pin {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.db-openmenu-pin:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-state-business-primary); }
+.db-openmenu-sep { height: 1px; margin: 4px 2px; background: var(--dsw-alias-border-l1); }
+.db-openmenu-sub { padding: 4px 8px 2px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-openmenu-apps { display: flex; flex-direction: column; }
+.db-openmenu-note { padding: 4px 8px 6px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-openmenu .is-disabled .db-openmenu-row { opacity: .45; cursor: default; }
+.db-view-open {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+.db-view-open:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .db-turns-toggle {
   align-self: flex-start;
   margin-top: 9px;
@@ -8758,11 +8944,30 @@ function fileTokenOf(token: string): { path: string; line?: number } | undefined
  * File paths open in this card's own viewer instead of the native sidebar: the
  * delegate is what turns Markdown links and inline-code paths into buttons.
  */
-function ReportBody({ text, t, onOpenFile }: { text: string; t: Locale; onOpenFile?: (path: string, line?: number) => void }) {
+function ReportBody({ text, t, onOpenFile, onFileMenu, onOpenLink }: {
+  text: string
+  t: Locale
+  onOpenFile?: (path: string, line?: number) => void
+  /** Opens the file's "open with" menu at a viewport point. */
+  onFileMenu?: (path: string, line: number | undefined, point: { x: number; y: number }) => void
+  /** Opens one http(s) destination where the board's link rule says. */
+  onOpenLink?: (href: string) => void
+}) {
   const labels = useMemo(() => markdownLabels(t), [t])
   const openFile = useCallback((path: string, options?: { line?: number }) => {
     onOpenFile?.(path, options?.line)
   }, [onOpenFile])
+  // A right-click (or a modifier click, captured below) asks where the file
+  // should go; both routes end in the same menu.
+  const triggerProps = useMemo(() => (onFileMenu === undefined ? undefined : (target: any) => {
+    if (target?.kind !== 'file' || typeof target.path !== 'string') return {}
+    return {
+      onContextMenu: (event: React.MouseEvent) => {
+        event.preventDefault()
+        onFileMenu(target.path, typeof target.line === 'number' ? target.line : undefined, { x: event.clientX, y: event.clientY })
+      },
+    }
+  }), [onFileMenu])
   const fileMentions = useMemo(() => (onOpenFile === undefined ? undefined : {
     resolve: (token: string) => {
       const file = fileTokenOf(token)
@@ -8776,10 +8981,32 @@ function ReportBody({ text, t, onOpenFile }: { text: string; t: Locale; onOpenFi
   }), [onOpenFile])
   if (MarkdownText !== null) {
     const body = <MarkdownText text={text} labels={labels} pathImages={PATH_IMAGES} fileMentions={fileMentions} />
+    const delegate = onOpenFile !== undefined
     return (
-      <div className="db-report-body db-report-md" data-db-quote-source>
-        {MarkdownDelegateProvider !== null && onOpenFile !== undefined
-          ? <MarkdownDelegateProvider openFile={openFile}>{body}</MarkdownDelegateProvider>
+      <div
+        className="db-report-body db-report-md"
+        data-db-quote-source
+        onClickCapture={onFileMenu === undefined ? undefined : (event) => {
+          // A modified click asks for the destination instead of opening: the
+          // shell hands file buttons no event, so the token on the button is how
+          // the path is recovered. Text that is not a file token falls through.
+          if (!event.metaKey && !event.ctrlKey) return
+          const element = event.target instanceof Element ? event.target.closest('button') : null
+          if (element === null) return
+          const token = (element.getAttribute('title') ?? element.textContent ?? '').trim()
+          const file = fileTokenOf(token)
+          if (file === undefined) return
+          event.preventDefault()
+          event.stopPropagation()
+          onFileMenu(file.path, file.line, { x: event.clientX, y: event.clientY })
+        }}
+      >
+        {delegate && MarkdownDelegateProvider !== null
+          ? <MarkdownDelegateProvider
+              openFile={openFile}
+              {...(triggerProps === undefined ? {} : { getTriggerProps: triggerProps })}
+              {...(onOpenLink === undefined ? {} : { openExternalLink: (href: string) => onOpenLink(href) })}
+            >{body}</MarkdownDelegateProvider>
           : body}
       </div>
     )
@@ -11406,8 +11633,10 @@ function FilePreview(props: {
   board: Board
   t: Locale
   onClose: () => void
+  /** Opens the "open with" menu for the file being read. */
+  onMenu: (path: string, point: { x: number; y: number }) => void
 }) {
-  const { sessionId, path, line, agentTurn, promptSeq, changes, board, t, onClose } = props
+  const { sessionId, path, line, agentTurn, promptSeq, changes, board, t, onClose, onMenu } = props
   const [activePath, setActivePath] = useState(path)
   const kind = filePreviewKind(activePath)
   const [meta, setMeta] = useState<{ loading: boolean; absolutePath?: string; bytes?: number; error?: string }>({ loading: true })
@@ -11842,6 +12071,24 @@ function FilePreview(props: {
               </button>
             </div>
           ) : null}
+          {kind === 'text' ? (
+            <button
+              type="button"
+              className="db-view-open"
+              title={t('openMenuOpenWith')}
+              aria-label={t('openMenuOpenWith')}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect()
+                onMenu(activePath, { x: rect.right - 248, y: rect.bottom + 4 })
+              }}
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+                <path d="M14 3v5h5" />
+              </svg>
+              <span aria-hidden>▾</span>
+            </button>
+          ) : null}
           <button type="button" className="db-modal-close" aria-label={t('filePreviewClose')} onClick={onClose}>×</button>
         </header>
 
@@ -12126,13 +12373,15 @@ function ThreadCard(props: {
   repliesFolded: boolean
   /** Open one file the card's answer names, in the panel's own viewer. */
   onPreviewFile: (thread: Thread, turn: Turn, path: string, line?: number, changes?: TurnChanges) => void
+  onFileMenu: (thread: Thread, turn: Turn, path: string, line: number | undefined, changes: TurnChanges | undefined, point: { x: number; y: number }) => void
+  onOpenLink: (href: string) => void
   onSelectWorkspace: (workspaceId: string) => void
   /** Load this card's setup and Session brief into the composer. */
   onReuse: (thread: Thread) => void
   /** Send one quoted excerpt to the panel composer, when this card's box is closed. */
   onQuote: (text: string) => void
 }) {
-  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, agents, suggestNewAbove, focus, replyFold, repliesFolded, drag, onPreviewFile, onSelectWorkspace, onReuse, onQuote } = props
+  const { thread, sessions, board, t, models, modelDefault, permissions, permissionDefault, agents, suggestNewAbove, focus, replyFold, repliesFolded, drag, onPreviewFile, onFileMenu, onOpenLink, onSelectWorkspace, onReuse, onQuote } = props
   const session = thread.sessionId ? sessions.byId[thread.sessionId] : undefined
   // The Agent preset is fixed when the Session starts, so the card states it
   // rather than offering a control. The Session's own record wins; the thread's
@@ -12511,6 +12760,8 @@ function ThreadCard(props: {
             foldOpen={foldOpen}
             dragged={dragged}
             onPreviewFile={(path, line, changes) => onPreviewFile(thread, candidate, path, line, changes)}
+            onFileMenu={(path, line, changes, point) => onFileMenu(thread, candidate, path, line, changes, point)}
+            onOpenLink={onOpenLink}
             quoteSink={answerQuote}
           />
         ))}
@@ -13056,12 +13307,158 @@ function LiveStatus(props: { rows: ProcessRow[]; activityAt?: number; anchor: nu
  * @param props.t - locale lookup.
  * @param props.onOpen - opens one listed file.
  */
+/** What one "open with" menu acts on. */
+interface OpenMenuTarget {
+  sessionId: string
+  path: string
+  line?: number
+  changes?: TurnChanges
+  x: number
+  y: number
+}
+
+/**
+ * The "open with" menu for one file.
+ *
+ * Every row can be pinned: pinning stores that choice as the default for the
+ * file's kind, which is the same rule the settings edit. Applications come from
+ * the operating system's list for this file, so only installed handlers appear.
+ * @param props.target - file and the viewport point the menu opens at.
+ * @param props.t - locale lookup.
+ * @param props.board - panel owner carrying the rules and the probe.
+ * @param props.onPreview - opens the board's viewer.
+ * @param props.onClose - dismisses the menu.
+ */
+function FileOpenMenu(props: {
+  target: OpenMenuTarget
+  t: Locale
+  board: Board
+  onPreview: () => void
+  onClose: () => void
+}) {
+  const { target, t, board, onPreview, onClose } = props
+  const [apps, setApps] = useState<readonly any[] | null>(null)
+  const [desktop, setDesktop] = useState<boolean | null>(null)
+  const kind = fileKindOf(target.path)
+  const current = board.openChoice(target.path)
+  const ref = useRef<HTMLDivElement | null>(null)
+  const width = 248
+  const height = 400
+  const view = viewportSize()
+  const left = Math.min(Math.max(8, target.x), Math.max(8, view.width - width - 8))
+  const top = Math.min(Math.max(8, target.y), Math.max(8, view.height - Math.min(height, view.height - 16) - 8))
+
+  useEffect(() => {
+    let live = true
+    void board.canOpenDesktop().then((answer) => { if (live) setDesktop(answer) })
+    void board.applicationsFor(target.sessionId, target.path).then((list) => { if (live) setApps(list ?? []) })
+    return () => { live = false }
+  }, [board, target])
+
+  useEffect(() => {
+    const onDown = (event: MouseEvent): void => {
+      const node = event.target
+      if (node instanceof Node && ref.current?.contains(node)) return
+      onClose()
+    }
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') onClose() }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  const run = (choice: OpenerChoice): void => {
+    onClose()
+    if (choice.target === 'preview') {
+      onPreview()
+      return
+    }
+    void board.openExternally(target.sessionId, target.path, choice).then((outcome) => {
+      if (outcome.kind === 'opened' || outcome.kind === 'revealed') {
+        board.rememberOpenPath(target.sessionId, target.path)
+        return
+      }
+      if (outcome.kind === 'fallback') {
+        board.notify(t('openFallbackApp', { name: choice.appName ?? '' }))
+        onPreview()
+        return
+      }
+      if (outcome.kind === 'unsupported') {
+        board.notify(t('openDesktopOnly'))
+        onPreview()
+        return
+      }
+      board.notify(t('openFailed', { message: outcome.message }))
+    })
+  }
+
+  const pin = (choice: OpenerChoice): void => {
+    board.setOpener(kind, choice)
+    board.notify(t('openPinned', { kind: t(openKindLabelKey(kind)) }))
+    onClose()
+  }
+
+  const matches = (choice: OpenerChoice): boolean => current.target === choice.target
+    && (choice.target !== 'app' || current.appId === choice.appId)
+
+  const row = (choice: OpenerChoice, label: string, canPin = true): React.ReactNode => (
+    <div className="db-openmenu-line" key={`row-${choice.target}-${choice.appId ?? ''}`}>
+      <button
+        type="button"
+        role="menuitem"
+        className={`db-openmenu-row${matches(choice) ? ' is-current' : ''}`}
+        onClick={() => run(choice)}
+      >
+        <span className="db-openmenu-label">{label}</span>
+        {matches(choice) ? <span className="db-openmenu-tag">{t('openMenuCurrent')}</span> : null}
+      </button>
+      {canPin ? (
+        <button
+          type="button"
+          className="db-openmenu-pin"
+          title={t('openMenuPin')}
+          aria-label={t('openMenuPin')}
+          onClick={() => pin(choice)}
+        >☆</button>
+      ) : null}
+    </div>
+  )
+
+  return ReactDOM.createPortal(
+    <div className="db-openmenu" role="menu" ref={ref} style={{ left, top, width }} onMouseDown={event => event.stopPropagation()}>
+      <div className="db-openmenu-head" title={target.path}>{fileBaseName(target.path)}</div>
+      {row({ target: 'preview' }, t('openTargetPreview'))}
+      <div className={desktop === false ? 'is-disabled' : ''}>
+        {row({ target: 'default' }, t('openTargetDefault'), desktop !== false)}
+        {row({ target: 'reveal' }, t('openTargetReveal'), desktop !== false)}
+      </div>
+      <div className="db-openmenu-sep" aria-hidden />
+      <div className="db-openmenu-sub">{t('openMenuApps')}</div>
+      <div className="db-openmenu-apps">
+        {apps === null ? <div className="db-openmenu-note">{t('filePreviewLoading')}</div>
+          : apps.length === 0 ? <div className="db-openmenu-note">{t('openPickNone')}</div>
+          : apps.map((app: any) => row(
+            { target: 'app', ...(typeof app?.name === 'string' ? { appName: app.name } : {}), ...(typeof app?.id === 'string' ? { appId: app.id } : {}) },
+            `${String(app?.name ?? '')}${app?.default === true ? ` · ${t('openAppDefault')}` : ''}`,
+            desktop !== false,
+          ))}
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 function TurnChangesBlock(props: {
   changes: TurnChanges
   t: Locale
   onOpen: (path: string) => void
+  /** Opens the file's "open with" menu at a viewport point. */
+  onMenu: (path: string, point: { x: number; y: number }) => void
 }) {
-  const { changes, t, onOpen } = props
+  const { changes, t, onOpen, onMenu } = props
   return (
     <div className="db-changes" data-db-changes>
       <div className="db-changes-head">
@@ -13074,7 +13471,7 @@ function TurnChangesBlock(props: {
       </div>
       <ul className="db-changes-list">
         {changes.files.map(file => (
-          <li key={file.path}>
+          <li key={file.path} className="db-change-line">
             <button type="button" className="db-change-row" title={file.display} onClick={() => onOpen(file.path)}>
               <span className="db-change-name">{fileBaseName(file.path)}</span>
               <span className="db-change-path">{file.display}</span>
@@ -13082,6 +13479,23 @@ function TurnChangesBlock(props: {
                 <span className="is-add">{`+${file.added}`}</span>
                 <span className="is-del">{`−${file.deleted}`}</span>
               </span>
+            </button>
+            <button
+              type="button"
+              className="db-change-open"
+              title={t('openMenuOpenWith')}
+              aria-label={t('openMenuOpenWith')}
+              onClick={(event) => {
+                event.stopPropagation()
+                const rect = event.currentTarget.getBoundingClientRect()
+                onMenu(file.path, { x: rect.left - 208, y: rect.bottom + 4 })
+              }}
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+                <path d="M14 3v5h5" />
+              </svg>
+              <span className="db-change-open-caret" aria-hidden>▾</span>
             </button>
           </li>
         ))}
@@ -13109,10 +13523,14 @@ function TurnBlock(props: {
   dragged?: boolean
   /** Open one file this turn's answer names. */
   onPreviewFile: (path: string, line?: number, changes?: TurnChanges) => void
+  /** Open the "open with" menu for one of this turn's files. */
+  onFileMenu: (path: string, line: number | undefined, changes: TurnChanges | undefined, point: { x: number; y: number }) => void
+  /** Follow one http(s) link in the answer. */
+  onOpenLink: (href: string) => void
   /** Card-level quote handoff for the pending question box. */
   quoteSink: React.MutableRefObject<((text: string) => boolean) | null>
 }) {
-  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, dragged = false, onPreviewFile, quoteSink } = props
+  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, dragged = false, onPreviewFile, onFileMenu, onOpenLink, quoteSink } = props
   const [open, setOpen] = useState(false)
   // Older turns open with their answer folded: the card stays scannable while
   // the whole history is in reach. A state the board already kept wins, because
@@ -13248,7 +13666,13 @@ function TurnBlock(props: {
             </button>
             <div className="db-report-wrap">
               <div className="db-report-inner">
-                <ReportBody text={turn.report} t={t} onOpenFile={(path, line) => onPreviewFile(path, line, turn.changes)} />
+                <ReportBody
+                  text={turn.report}
+                  t={t}
+                  onOpenFile={(path, line) => onPreviewFile(path, line, turn.changes)}
+                  onFileMenu={(path, line, point) => onFileMenu(path, line, turn.changes, point)}
+                  onOpenLink={onOpenLink}
+                />
               </div>
             </div>
           </div>
@@ -13259,7 +13683,12 @@ function TurnBlock(props: {
           <div className="db-turn-note">{t('turnStopped')}</div>
         ) : null}
         {turn.changes !== undefined ? (
-          <TurnChangesBlock changes={turn.changes} t={t} onOpen={path => onPreviewFile(path, undefined, turn.changes)} />
+          <TurnChangesBlock
+            changes={turn.changes}
+            t={t}
+            onOpen={path => onPreviewFile(path, undefined, turn.changes)}
+            onMenu={(path, point) => onFileMenu(path, undefined, turn.changes, point)}
+          />
         ) : null}
       </div>
     </section>
@@ -13461,6 +13890,17 @@ function SettingsPopover(props: { t: Locale; board: Board; onClose: () => void }
             ? <OpenerRow key="default" kind={null} t={t} board={board} />
             : null
         ))}
+        <div className="db-field">
+          <span className="db-field-label">{t('settingsLinkRule')}</span>
+          <select
+            value={settings.openers.link}
+            onChange={event => board.setLinkRule(event.target.value as LinkTarget)}
+          >
+            <option value="local-browser">{t('openLinkLocal')}</option>
+            <option value="browser">{t('openLinkBrowser')}</option>
+            <option value="system">{t('openLinkSystem')}</option>
+          </select>
+        </div>
         <details className="db-opener-more">
           <summary>{t('settingsOpenersMore')}</summary>
           {OPEN_KIND_ROWS.map(kind => (
@@ -15285,6 +15725,8 @@ function Panel(props: any) {
     promptSeq?: number
     changes?: TurnChanges
   } | null>(null)
+  /** The file whose "open with" menu is up, and where it anchors. */
+  const [openMenu, setOpenMenu] = useState<OpenMenuTarget | null>(null)
   /**
    * Open one file the way the board's rules say.
    *
@@ -15298,6 +15740,41 @@ function Panel(props: any) {
    * @param promptSeq - log position of that turn's first message, when known.
    * @param changes - that turn's changed files, listed in the viewer.
    */
+  /**
+   * Open the "open with" menu for one file.
+   * @param sessionId - Session whose workspace resolves the path.
+   * @param path - file the menu acts on.
+   * @param line - line to reveal when the board's viewer opens it.
+   * @param changes - that turn's files, listed in the viewer.
+   * @param point - viewport point the menu anchors at.
+   */
+  const openFileMenu = useCallback((
+    sessionId: string, path: string, line: number | undefined, changes: TurnChanges | undefined, point: { x: number; y: number },
+  ): void => {
+    setOpenMenu({
+      sessionId,
+      path,
+      ...(line === undefined ? {} : { line }),
+      ...(changes === undefined ? {} : { changes }),
+      x: point.x,
+      y: point.y,
+    })
+  }, [])
+
+  /**
+   * Follow one reply link where the board's link rule says.
+   * @param href - the link's address.
+   */
+  const openReplyLink = useCallback((href: string) => {
+    if (board.linkTarget(href, runtime.browser.available()) === 'browser') {
+      runtime.browser.open()
+      runtime.browser.pull(href)
+      return
+    }
+    // The main window routes a `_blank` open to the system browser.
+    window.open(href, '_blank', 'noopener,noreferrer')
+  }, [board, runtime])
+
   const openBoardFile = useCallback((
     sessionId: string, path: string, line?: number, agentTurn?: number, promptSeq?: number, changes?: TurnChanges,
   ): void => {
@@ -15762,6 +16239,11 @@ function Panel(props: any) {
           if (!card.sessionId) return
           openBoardFile(card.sessionId, path, line, turn.agentTurn, turn.promptSeq, changes)
         }}
+        onFileMenu={(card, turn, path, line, changes, point) => {
+          if (!card.sessionId) return
+          openFileMenu(card.sessionId, path, line, changes, point)
+        }}
+        onOpenLink={openReplyLink}
         onSelectWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
         onReuse={reuseSetup}
         onQuote={text => setComposerQuote({ text, nonce: quoteNonce.current += 1 })}
@@ -15941,6 +16423,27 @@ function Panel(props: any) {
             />
           </div>
 
+          {openMenu === null ? null : (
+            <FileOpenMenu
+              target={openMenu}
+              t={t}
+              board={board}
+              onClose={() => setOpenMenu(null)}
+              onPreview={() => {
+                const target = openMenu
+                setOpenMenu(null)
+                if (target === null) return
+                board.rememberOpenPath(target.sessionId, target.path)
+                setPreview({
+                  sessionId: target.sessionId,
+                  path: target.path,
+                  ...(target.line === undefined ? {} : { line: target.line }),
+                  ...(target.changes === undefined ? {} : { changes: target.changes }),
+                })
+              }}
+            />
+          )}
+
           {preview !== null ? (
             <FilePreview
               key={`${preview.sessionId}:${preview.path}`}
@@ -15951,6 +16454,7 @@ function Panel(props: any) {
               {...(preview.promptSeq === undefined ? {} : { promptSeq: preview.promptSeq })}
               {...(preview.changes === undefined ? {} : { changes: preview.changes })}
               board={board}
+              onMenu={(path, point) => openFileMenu(preview.sessionId, path, undefined, preview.changes, point)}
               t={t}
               onClose={() => setPreview(null)}
             />

@@ -937,6 +937,19 @@ window.__ModuleLoader__ = {
               onClick: () => mention.open(),
             }, token))
           }
+          const urls = [...new Set([...String(props.text).matchAll(/https?:\/\/[^\s`)]+/g)].map(match => match[0]))]
+          for (const url of urls) {
+            nodes.push(React.createElement('a', {
+              key: `url-${url}`,
+              className: 'stub-link',
+              href: url,
+              onClick: (event) => {
+                if (!owner.openExternalLink) return
+                event.preventDefault()
+                owner.openExternalLink(url)
+              },
+            }, url))
+          }
           return React.createElement('div', { 'data-markdown-stub': '' }, ...nodes)
         }
         return {
@@ -3184,6 +3197,26 @@ await waitFor(() => Boolean(changeViewer().querySelector('.db-view-nav')), 'the 
 expect(changeViewer().querySelector('.db-view-nav-count').textContent === '1/1',
   `the jump group should count this turn\'s changes, saw ${changeViewer().querySelector('.db-view-nav-count').textContent}`)
 await click(changeViewer().querySelector('.db-modal-close'))
+
+// The change row's caret opens the OS "open with" menu; a pin turns any row
+// into that kind's default rule.
+await click(changeViewing.host.querySelector('.db-change-open'))
+const openMenu = () => document.querySelector('.db-openmenu')
+await waitFor(() => Boolean(openMenu()), 'the change row caret to open the open-with menu')
+await waitFor(() => [...openMenu().querySelectorAll('.db-openmenu-row')].some(node => node.textContent.includes('Visual Studio Code')),
+  'the menu to list this machine\'s applications')
+await click([...openMenu().querySelectorAll('.db-openmenu-row')].find(node => node.textContent.includes('Visual Studio Code')))
+await waitFor(() => calls.filter(([kind]) => kind === 'openPath').at(-1)?.[1]?.application !== undefined,
+  'the application picked in the menu to open the file')
+await click(changeViewing.host.querySelector('.db-change-open'))
+await waitFor(() => Boolean(openMenu()), 'the menu to reopen')
+const previewLine = [...openMenu().querySelectorAll('.db-openmenu-line')].find(node => node.textContent.includes('调度台预览'))
+await click(previewLine.querySelector('.db-openmenu-pin'))
+await waitFor(() => document.querySelector('.db-openmenu') === null, 'pinning to close the menu')
+await waitFor(() => {
+  const payload = JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1'))
+  return payload?.settings?.openers?.kinds?.code?.target === 'preview'
+}, 'pinning to store the kind rule')
 globalThis.fetch = nodeFetch
 
 // 11c. Where a clicked file goes follows the settings' open rules.
@@ -3250,6 +3283,32 @@ await waitFor(() => (webCase.host.querySelector('.db-toast')?.textContent ?? '')
   'the fallback to explain that only the desktop can open it')
 expect(Boolean(document.querySelector('.db-view')), 'a Web deployment should fall back to the panel viewer')
 desktopCanOpen = true
+
+// 11d. A link in a reply follows the link rule; without a desktop browser the
+//      system browser takes it.
+const linkAt = Date.now() - 16_000
+const linkCase = await reseed({
+  v: 4,
+  threads: [{
+    id: 'link-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '链接的卡',
+    mode: 'continue', createdAt: linkAt, updatedAt: linkAt, sessionId: 's1',
+    turns: [{
+      id: 'link-1:1', task: '链接的卡', status: 'done',
+      createdAt: linkAt, startedAt: linkAt, endedAt: linkAt,
+      report: '预览： http://127.0.0.1:4321/v4.html?r=2', requestId: 'rq-link',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const systemOpened = []
+const realWindowOpen = window.open
+window.open = (url) => { systemOpened.push(url); return null }
+await waitFor(() => Boolean(linkCase.host.querySelector('.stub-link')), 'the reply to render its link')
+await click(linkCase.host.querySelector('.stub-link'))
+await waitFor(() => systemOpened.length > 0, 'a link without a desktop browser to reach the system browser')
+expect(systemOpened.at(-1) === 'http://127.0.0.1:4321/v4.html?r=2',
+  `the link rule should hand the address out, saw ${systemOpened.at(-1)}`)
+window.open = realWindowOpen
 
 // 12. A card whose Session row has no projections still keeps its context slot,
 //     and asks the Host once so the percentage appears.
