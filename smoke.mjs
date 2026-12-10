@@ -3249,8 +3249,13 @@ await click(document.querySelector('.db-modal-close'))
 await click(openerCase.host.querySelector('[data-db="settings-trigger"]'))
 const defaultRow = () => openerCase.host.querySelector('[data-db-opener="default"]')
 await waitFor(() => Boolean(defaultRow()), 'the settings to list the default rule')
-await act(async () => { Simulate.change(defaultRow().querySelector('select'), { target: { value: 'default' } }) })
-await flush()
+const pickOpener = async (label) => {
+  await click(defaultRow().querySelector('.db-select'))
+  await waitFor(() => Boolean(document.querySelector('.db-select-menu')), 'the opener dropdown to open')
+  await click([...document.querySelectorAll('.db-select-menu [role="option"]')].find(node => node.textContent.includes(label)))
+  await flush()
+}
+await pickOpener('系统默认应用')
 await click([...openerCase.host.querySelectorAll('.db-settings-foot button')].find(node => node.textContent === '关闭'))
 await click(openerLink())
 await waitFor(() => openCalls().length > beforeOpen, 'the rule to hand the file to the desktop')
@@ -3260,8 +3265,7 @@ expect(handed.application === undefined, 'the system-default rule must not name 
 
 // A specific app comes from the OS list for that file, not from a hard-coded one.
 await click(openerCase.host.querySelector('[data-db="settings-trigger"]'))
-await act(async () => { Simulate.change(defaultRow().querySelector('select'), { target: { value: 'app' } }) })
-await flush()
+await pickOpener('指定应用')
 const pickButton = () => [...defaultRow().querySelectorAll('button')].find(node => node.textContent === '选择应用…')
 expect(Boolean(pickButton()), 'a specific-app rule should offer the app picker')
 await click(pickButton())

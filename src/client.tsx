@@ -8338,17 +8338,56 @@ const CSS = `
 }
 .db-field-note { align-items: flex-start; flex-direction: column; gap: 2px; }
 .db-field-note .db-field-hint { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 1.5; }
-.db-opener-select {
-  flex: 1;
-  min-width: 0;
-  padding: 2px 6px;
+/* Settings dropdown: the board's own trigger and list, never the OS select. */
+.db-select {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-layer-1);
+  background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
 }
+.db-select:hover { border-color: var(--dsw-alias-border-l3); }
+.db-select.is-open { border-color: var(--dsw-alias-state-business-primary); }
+.db-select-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-select-caret { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 9px; }
+.db-select-menu {
+  position: fixed;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  max-height: 320px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md, 8px);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.28));
+}
+.db-select-option {
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.db-select-option:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-select-option.is-active { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-state-business-tertiary); }
+.db-select-option:disabled { opacity: .4; cursor: default; }
 .db-opener-app { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .db-opener-app > .db-btn { align-self: flex-start; }
 .db-opener-more { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 8px; }
@@ -12083,8 +12122,9 @@ function FilePreview(props: {
               }}
             >
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
-                <path d="M14 3v5h5" />
+                <path d="M15 4h5v5" />
+                <path d="M20 4l-7 7" />
+                <path d="M19 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
               </svg>
               <span aria-hidden>▾</span>
             </button>
@@ -13492,8 +13532,9 @@ function TurnChangesBlock(props: {
               }}
             >
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
-                <path d="M14 3v5h5" />
+                <path d="M15 4h5v5" />
+                <path d="M20 4l-7 7" />
+                <path d="M19 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
               </svg>
               <span className="db-change-open-caret" aria-hidden>▾</span>
             </button>
@@ -13695,6 +13736,117 @@ function TurnBlock(props: {
   )
 }
 
+/** One choice in a styled dropdown. */
+interface DbSelectOption<T extends string> {
+  value: T
+  label: string
+  disabled?: boolean
+}
+
+/**
+ * A dropdown with the board's own look, instead of the operating system's
+ * select control.
+ *
+ * The list opens in a portal below the trigger, so a scrolling settings panel
+ * cannot clip it; an outside press or Escape closes it.
+ * @param props.value - the selected value.
+ * @param props.options - choices in display order.
+ * @param props.onChange - called with the picked value.
+ * @param props.label - accessible name of the trigger.
+ */
+function DbSelect<T extends string>(props: {
+  value: T
+  options: readonly DbSelectOption<T>[]
+  onChange: (value: T) => void
+  label: string
+}) {
+  const { value, options, onChange, label } = props
+  const [open, setOpen] = useState(false)
+  const [rect, setRect] = useState<{ left: number; top: number; width: number } | null>(null)
+  const trigger = useRef<HTMLButtonElement | null>(null)
+  const menu = useRef<HTMLDivElement | null>(null)
+  const selected = options.find(option => option.value === value)
+
+  useEffect(() => {
+    if (!open) return undefined
+    const onDown = (event: MouseEvent): void => {
+      const node = event.target
+      if (!(node instanceof Node)) return
+      if (menu.current?.contains(node) || trigger.current?.contains(node)) return
+      setOpen(false)
+    }
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  const toggle = (): void => {
+    if (open) {
+      setOpen(false)
+      return
+    }
+    const box = trigger.current?.getBoundingClientRect()
+    if (box !== undefined) {
+      const height = Math.min(320, options.length * 30 + 8)
+      setRect({
+        left: Math.min(Math.max(8, box.left), Math.max(8, viewportSize().width - box.width - 8)),
+        top: Math.min(box.bottom + 4, Math.max(8, viewportSize().height - height - 8)),
+        width: box.width,
+      })
+    }
+    setOpen(true)
+  }
+
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className={`db-select${open ? ' is-open' : ''}`}
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={toggle}
+      >
+        <span className="db-select-label">{selected?.label ?? ''}</span>
+        <span className="db-select-caret" aria-hidden>▾</span>
+      </button>
+      {open && rect !== null ? ReactDOM.createPortal(
+        <div
+          ref={menu}
+          className="db-select-menu"
+          role="listbox"
+          aria-label={label}
+          style={{ left: rect.left, top: rect.top, width: rect.width }}
+          onMouseDown={event => event.stopPropagation()}
+        >
+          {options.map(option => (
+            <button
+              key={option.value}
+              type="button"
+              role="option"
+              aria-selected={option.value === value}
+              disabled={option.disabled === true}
+              className={`db-select-option${option.value === value ? ' is-active' : ''}`}
+              title={option.disabled === true ? option.label : undefined}
+              onClick={() => {
+                setOpen(false)
+                if (option.disabled === true) return
+                onChange(option.value)
+              }}
+            >{option.label}</button>
+          ))}
+        </div>,
+        document.body,
+      ) : null}
+    </>
+  )
+}
+
 /** Label key for one kind row. */
 function openKindLabelKey(kind: FileKind | null): string {
   if (kind === null) return 'openKindDefault'
@@ -13753,17 +13905,17 @@ function OpenerRow(props: { kind: FileKind | null; t: Locale; board: Board }) {
   return (
     <div className="db-field db-opener" data-db-opener={kind ?? 'default'}>
       <span className="db-field-label">{t(openKindLabelKey(kind))}</span>
-      <select
-        className="db-opener-select"
-        aria-label={t(openKindLabelKey(kind))}
+      <DbSelect
+        label={t(openKindLabelKey(kind))}
         value={choice.target}
-        onChange={event => pick(event.target.value as OpenTarget)}
-      >
-        <option value="preview">{t('openTargetPreview')}</option>
-        <option value="default" disabled={remote === false}>{t('openTargetDefault')}</option>
-        <option value="app" disabled={remote === false}>{t('openTargetApp')}</option>
-        <option value="reveal" disabled={remote === false}>{t('openTargetReveal')}</option>
-      </select>
+        options={[
+          { value: 'preview', label: t('openTargetPreview') },
+          { value: 'default', label: t('openTargetDefault'), disabled: remote === false },
+          { value: 'app', label: t('openTargetApp'), disabled: remote === false },
+          { value: 'reveal', label: t('openTargetReveal'), disabled: remote === false },
+        ] satisfies DbSelectOption<OpenTarget>[]}
+        onChange={pick}
+      />
       {choice.target === 'app' ? (
         <div className="db-opener-app">
           <button type="button" className="db-btn is-quiet" disabled={probing} onClick={() => { void probe() }}>
@@ -13892,14 +14044,16 @@ function SettingsPopover(props: { t: Locale; board: Board; onClose: () => void }
         ))}
         <div className="db-field">
           <span className="db-field-label">{t('settingsLinkRule')}</span>
-          <select
+          <DbSelect
+            label={t('settingsLinkRule')}
             value={settings.openers.link}
-            onChange={event => board.setLinkRule(event.target.value as LinkTarget)}
-          >
-            <option value="local-browser">{t('openLinkLocal')}</option>
-            <option value="browser">{t('openLinkBrowser')}</option>
-            <option value="system">{t('openLinkSystem')}</option>
-          </select>
+            options={[
+              { value: 'local-browser', label: t('openLinkLocal') },
+              { value: 'browser', label: t('openLinkBrowser') },
+              { value: 'system', label: t('openLinkSystem') },
+            ] satisfies DbSelectOption<LinkTarget>[]}
+            onChange={value => board.setLinkRule(value)}
+          />
         </div>
         <details className="db-opener-more">
           <summary>{t('settingsOpenersMore')}</summary>
