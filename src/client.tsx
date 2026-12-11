@@ -121,6 +121,14 @@ const FOLLOW_TAIL_MESSAGES = 500
 const TURN_UNATTRIBUTED = '这条记录缺少可核对的请求，旧版本没有收尾；会话可能已经结束，请重试'
 /** How often a card with still-queued turns compares them with the Host inbox. */
 const QUEUE_POLL_MS = 2_500
+/**
+ * How long a failed turn's Session counts as its follow-up.
+ *
+ * A failed turn can be followed by a turn the card did not dispatch (a subagent
+ * message, injected context, or another client). Past this window the Session is
+ * doing new work, not continuing that turn, so the card settles on the failure.
+ */
+const SESSION_CONTINUE_WINDOW_MS = 30 * 60_000
 /** Pages the change lookup may read back before it says the window misses the turn. */
 const TURN_DIFF_MAX_PAGES = 12
 /** Reconnect attempts for the event stream of one active card. */
@@ -291,6 +299,14 @@ interface Turn {
   steers?: SteeringLine[]
   /** Turn this one continues after a retry; set only on a retry's own turn. */
   resumeOf?: string
+  /**
+   * This turn failed, but its Session kept running afterward: the Session went
+   * on in a turn this card did not dispatch (a subagent message, injected
+   * context, or another client), so {@link endReason} names only this turn and
+   * never the Session. Carries when the continuation was noticed, which is what
+   * the card's clock counts from. Cleared when that later turn ends.
+   */
+  sessionContinues?: { since: number }
 }
 
 /** One line the Host inserted into a turn that had already started. */
@@ -891,6 +907,8 @@ const ZH: Dict = {
   turnStopped: '（本轮已停止）',
   queueLost: '排队未执行（会话已不在运行）',
   turnFailed: '本轮出错',
+  sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
+  retryWhileRunning: '会话还在跑，重试会排在它后面；等它停下再重试。',
   settings: '设置',
   settingsHint: '设置只保存在本机浏览器',
   settingsDefaultMode: '新任务默认',
@@ -1300,6 +1318,8 @@ const EN: Dict = {
   turnStopped: '(this turn was stopped)',
   queueLost: 'Never ran: the session is no longer running',
   turnFailed: 'The turn failed',
+  sessionContinuesNote: 'This turn failed, but its session is still working (in a turn this card did not dispatch); the card settles once the session goes idle.',
+  retryWhileRunning: 'The session is still working, so a retry would queue behind it; retry once it goes idle.',
   settings: 'Settings',
   settingsHint: 'Settings are stored in this browser only',
   settingsDefaultMode: 'Default for new tasks',
@@ -2338,6 +2358,9 @@ function threadStatus(thread: Thread): Status {
   if (turns.some(turn => turn.status === 'running')) return 'running'
   if (turns.some(turn => turnStarting(thread, turn))) return 'running'
   if (turns.some(turn => turn.status === 'queued')) return 'queued'
+  // The card's own turn failed, but that Session kept working past it: the work
+  // is still in flight, so reporting the failure as final would say it stopped.
+  if (turns.some(turn => turn.sessionContinues !== undefined)) return 'running'
   return currentTurn(thread)?.status ?? 'done'
 }
 
@@ -2525,6 +2548,9 @@ function normalizeTurn(raw: any, index: number): Turn | undefined {
     ...(raw.steering === true ? { steering: true } : {}),
     ...(raw.steerAtTurn === null || typeof raw.steerAtTurn === 'number' ? { steerAtTurn: raw.steerAtTurn } : {}),
     ...(steers === undefined ? {} : { steers }),
+    // Re-derived from the Session's own running state on load; the stored value
+    // only keeps the clock honest across a reload.
+    ...(typeof raw.sessionContinues?.since === 'number' ? { sessionContinues: { since: raw.sessionContinues.since } } : {}),
   }
 }
 
@@ -3111,7 +3137,7 @@ class Board {
     // of that state: the settings popover reads them through the same snapshot.
     const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
-      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
+      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
     if (signature === this.lastSignature) return
     this.lastSignature = signature
@@ -3272,21 +3298,71 @@ class Board {
   }
 
   /**
-   * Mirror every Session's pending approval/question into the board.
+   * Mirror every Session's pending approval/question into the board, and keep
+   * each card in step with whether its Session is still working.
    *
    * The Session UI publishes one pending interaction per Session while a
    * forwarded request waits for the human, including Sessions no panel is
    * showing. Subscribe once so a background dispatch that stops on a tool
-   * approval surfaces here without the user opening the Session first.
+   * approval surfaces here without the user opening the Session first. The same
+   * snapshot also carries every Session's running state, which is what decides
+   * whether a failed turn's card is still waiting on that Session.
    */
   private watchPendingInteractions(): void {
     try {
       const observable = this.ctx.uiSession?.sessionStatus
       if (!observable || typeof observable.subscribe !== 'function') return
-      this.pendingUnsubscribe = observable.subscribe(() => this.reconcilePending())
+      this.pendingUnsubscribe = observable.subscribe(() => {
+        this.reconcilePending()
+        this.reconcileSessionContinues()
+      })
       this.reconcilePending()
+      this.reconcileSessionContinues()
     } catch {
       // Without the Session UI status the card falls back to the wait loop.
+    }
+  }
+
+  /**
+   * Settle cards whose own turn failed while its Session kept working.
+   *
+   * A Session outlives the turn a card dispatched: a subagent message, injected
+   * context, or another client can open the next turn, and the Host keeps
+   * reporting the Session as running while it does. The card's own `turn/end`
+   * only closes that turn, so a card that reports it as the end of the work
+   * says "stopped" while the Session is still going. This pass marks the turn as
+   * continued (the card then presents 运行中 with the failure kept on the turn)
+   * and clears the mark once the Session is idle again.
+   *
+   * The mark is bounded to a window after the failure: a Session that starts
+   * unrelated work much later is not this turn's continuation.
+   */
+  private reconcileSessionContinues(): void {
+    if (this.disposed) return
+    let changed = false
+    for (const thread of this.threads) {
+      const sessionId = thread.sessionId
+      const turn = currentTurn(thread)
+      if (sessionId === undefined || turn === undefined) continue
+      const running = this.sessionRunning(sessionId)
+      if (turn.sessionContinues !== undefined) {
+        if (running) continue
+        delete turn.sessionContinues
+        thread.updatedAt = Date.now()
+        changed = true
+        continue
+      }
+      if (!running || hasActiveTurn(thread)) continue
+      if (turn.endReason !== 'error') continue
+      const endedAt = turn.endedAt ?? turn.createdAt
+      if (Date.now() - endedAt > SESSION_CONTINUE_WINDOW_MS) continue
+      turn.sessionContinues = { since: endedAt }
+      thread.updatedAt = Date.now()
+      changed = true
+    }
+    if (changed) {
+      this.emit()
+      this.save()
     }
   }
 
@@ -4088,6 +4164,9 @@ class Board {
       if (hasActiveTurn(thread)) this.ensureTracking(thread)
       if (thread.pendingKey !== undefined) this.pollInput(thread)
     }
+    // A stored continuation mark is only as good as the Session's own state:
+    // one whose Session stopped while the page was away settles here.
+    this.reconcileSessionContinues()
     this.emit()
     this.save()
   }
@@ -4358,7 +4437,8 @@ class Board {
    * @returns true for a card whose every turn is done, failed, or stopped.
    */
   canFile(thread: Thread): boolean {
-    return !hasActiveTurn(thread)
+    if (hasActiveTurn(thread)) return false
+    return currentTurn(thread)?.sessionContinues === undefined
   }
 
   /**
@@ -4842,11 +4922,15 @@ class Board {
    */
   stop(thread: Thread): void {
     const turn = liveTurn(thread)
-    const running = turn !== undefined
+    const continued = currentTurn(thread)?.sessionContinues !== undefined
+    const running = turn !== undefined || continued
     if (turn) {
       turn.status = 'stopped'
       turn.endedAt = Date.now()
     }
+    // The card's own turn already ended, so stopping here means stopping the
+    // Session turn that outlived it; the card then settles on its own failure.
+    if (continued) delete currentTurn(thread)?.sessionContinues
     thread.pendingKey = undefined
     thread.updatedAt = Date.now()
     this.emit()
@@ -4992,6 +5076,12 @@ class Board {
   retry(thread: Thread): void {
     const turn = shownTurn(thread)
     if (!turn) return
+    // A Session still working would take this retry as a queued turn behind the
+    // work it is already doing, asking for the same thing twice.
+    if (thread.sessionId !== undefined && this.sessionRunning(thread.sessionId)) {
+      this.notify(this.ctx.locale.bind(NS)('retryWhileRunning'))
+      return
+    }
     if (!thread.sessionId) {
       const mode: Mode = thread.mode
       const options = {
@@ -5635,6 +5725,10 @@ class Board {
     thread.updatedAt = Date.now()
     this.emit()
     this.save()
+    // A Session that is still working at this instant cannot have its status
+    // change again, so the continuation has to be noticed here as well as on
+    // the status subscription.
+    this.reconcileSessionContinues()
     if (!hasActiveTurn(thread)) this.releaseTracking(thread)
     else this.ensureQueuePoll(thread)
   }
@@ -6795,6 +6889,9 @@ const CSS = `
 .db-queue-cancel:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .db-turn-answer > .db-report { margin-top: 0; padding-top: 0; border-top: 0; }
 .db-turn-note { margin-top: 6px; font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+/* A failed turn whose Session kept working: the warning ink keeps it apart
+   from the plain hints that share this line's type. */
+.db-continues { color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary)); }
 /* The turn's changed files: one fixed block whatever the count, so the card
    keeps its height and the list scrolls inside. */
 .db-changes {
@@ -13720,6 +13817,9 @@ function TurnBlock(props: {
         ) : null}
 
         {turn.error ? <div className="db-error-text" data-db-quote-source>{turn.error}</div> : null}
+        {turn.sessionContinues === undefined ? null : (
+          <div className="db-turn-note db-continues">{t('sessionContinuesNote')}</div>
+        )}
         {turn.status === 'stopped' && !turn.report && !turn.error ? (
           <div className="db-turn-note">{t('turnStopped')}</div>
         ) : null}

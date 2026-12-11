@@ -194,6 +194,8 @@
 - 卡片的两个会话动作都不复制历史：**「据此新开」只装填 composer**（`ComposerPrefill`：工作区、模型/强度/权限、Agent 模式、交接来源，不派发、不建卡），**「分叉」确认框里的「交接并新开」**走 `handoffNew`——用同一个 `buildHandoffBrief` 提取简报，再按同一套 `applyControls` 新开会话。确认框在会话上下文达到 `suggestNewAbove` 时换成红字建议 + 三个按钮，阈值与设置页、输入框提示共用同一个值。
 - 待确认状态来自 `ctx.uiSession.sessionStatus`：它是每个 Session 当前最高优先级的 pending interaction（Host 转发过来的授权或提问），
   包括没被任何面板打开的 Session。面板按 Session 归属挑出唯一一张卡片渲染，`answer()` 直接结算同一个 waterfall 请求。
+- 卡片状态与会话真实状态对账：卡片自己那一轮的 `turn/end` 只结束那一轮，会话可能在它之后由别处（子 agent 消息、注入的上下文、另一个客户端）接着开新一轮，Host 在此期间一直报 `running`。这种情况下卡片不把这次 `error`/`aborted` 当成任务结束——`ctx.uiSession.sessionStatus` 里该会话的 `running` 为真时，卡片保持「运行中」，本轮错误和错误原文留在轮次上，并标注「会话仍在继续（这一轮不是这张卡派发的）」；会话空闲后标记自动清掉，卡片落回它自己那一轮的终态。续跑标记只在该轮结束后 30 分钟内成立，之后同一会话跑的是新工作，不再算它的续跑。
+- 「重试」在一次派发前会先问会话是否还在跑：会话仍在跑时只提示「重试会排在它后面」并放弃这次派发，不往队列里插一条重复的续跑轮。
 - 附图走 `prompt` 的 image part；非图片文件先 `ctx.fileUpload.upload` 拿回执，再以 file part 引用。
 - 卡片跟随会话标题：`ThreadCard` 从会话列表读 live 标题，变化时写回 ledger（`adoptSessionTitle`），发布签名里带上 `sessionTitle`，所以改名后卡头、搜索索引和会话视图是同一个名字；`thread.title` 只剩「这张卡的 prompt 首行」这一个职责（副标题、搜索兜底、新建卡还没有标题时的占位）。
 - 引用手势由**卡片自己**实现：原生那套「选中 → 引用文本」挂在 `ctx.uiConversation.interactions` + `conversation.chat.text-interaction` slot 上，作用域是会话 transcript，卡片在它之外，所以卡片自己监听 `selectionchange`/`pointerup`/`keyup`，只接受单个 `data-db-quote-source` 容器里的选区。引用文本的编码用平台模块里的 `formatQuoteText`（本地留了同实现兜底），落到 prompt 的字节和会话里原生引用完全一致。

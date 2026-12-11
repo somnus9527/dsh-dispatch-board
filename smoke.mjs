@@ -119,12 +119,12 @@ const batchSessions = Array.from({ length: 25 }, (_, index) => {
   }
 })
 const workspaces = [
-  { workspaceId: 'w1', title: '前端骨架', path: '/repo/web-architecture-skeleton', sessionIds: ['s1', 's2', ...batchSessions.map(session => session.id)], createdAt: '', updatedAt: '' },
+  { workspaceId: 'w1', title: '前端骨架', path: '/repo/web-architecture-skeleton', sessionIds: ['s1', 's2', 's-busy', ...batchSessions.map(session => session.id)], createdAt: '', updatedAt: '' },
   { workspaceId: 'w2', title: 'b2b-web', path: '/repo/b2b-web', sessionIds: ['s3'], createdAt: '', updatedAt: '' },
   { workspaceId: 'w3', title: '批量工作区', path: '/repo/batch-ops', sessionIds: [], createdAt: '', updatedAt: '' },
 ]
 const sessions = {
-  ids: ['s1', 's2', 's3', ...batchSessions.map(session => session.id)],
+  ids: ['s1', 's2', 's3', 's-busy', ...batchSessions.map(session => session.id)],
   byId: {
     ...Object.fromEntries(batchSessions.map(session => [session.id, session])),
     s1: {
@@ -145,6 +145,9 @@ const sessions = {
       projectionValues: { contextPressure: { pressureTokens: 40_000, contextWindow: 200_000 } },
     },
     s3: { id: 's3', title: '列表页', displayTitle: '列表页', running: false, blank: false, updatedAt: now - 30_000, projectionValues: {} },
+    // Older than the sessions the composer cases continue, so an automatic
+    // target never resolves to it.
+    's-busy': { id: 's-busy', title: '空闲会话', displayTitle: '空闲会话', running: false, blank: false, updatedAt: now - 20 * 60_000, projectionValues: {} },
     's-new': { id: 's-new', displayTitle: '新会话', running: false, blank: true, updatedAt: now, projectionValues: {} },
   },
   phase: 'ready',
@@ -172,9 +175,9 @@ const sessionStatus = {
     return () => { statusListeners.delete(listener) }
   },
 }
-function publishStatus(sessionId, pendingInteraction) {
+function publishStatus(sessionId, pendingInteraction, running = false) {
   const next = new Map(statusMap)
-  next.set(sessionId, { running: false, pendingInteraction, completionUnread: false })
+  next.set(sessionId, { running, pendingInteraction, completionUnread: false })
   statusMap = next
   for (const listener of statusListeners) listener()
 }
@@ -839,6 +842,8 @@ function interpolate(key, params) {
     noOutput: '（本轮完成，没有文本输出）', turnNo: '第 {n} 轮', expandTurns: '展开全部 {n} 轮',
     collapseTurns: '收起较早的 {n} 轮', turnsTrimmed: '更早的 {n} 轮未保留',
     turnQueuedHint: '已排队，等当前回合结束', queueTitle: '排队 {n} 条', queueHint: '等当前回合结束',
+    sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
+    retryWhileRunning: '会话还在跑，重试会排在它后面；等它停下再重试。',
   steerAction: '插话', steering: '插话中…', steerTag: '插话', steerHint: '插进正在跑的这一轮',
   steerUnavailable: '这一轮已经结束了，插话没送出去，仍排在队列里', steerGone: '这条排队已经不在队列里了', cancelQueued: '取消排队', turnStopped: '（本轮已停止）',
     queueLost: '排队未执行（会话已不在运行）', turnFailed: '本轮出错', queuedHint: '正在创建会话…',
@@ -1254,7 +1259,8 @@ await click(document.querySelector('.db-target-btn'))
 const pickerRows = () => [...document.querySelectorAll('.db-picker-target .db-mention-item.is-session')]
 expect(Boolean(document.querySelector('.db-picker-target')), 'the continuation picker should open')
 expect(pickerRows().length === 20, `the picker should reveal 20 rows first, saw ${pickerRows().length}`)
-expect(text().includes('共 27 个可续接会话'), 'the picker should state how many sessions are continuable')
+const continuableCount = workspaces.find(item => item.workspaceId === 'w1').sessionIds.length
+expect(text().includes(`共 ${continuableCount} 个可续接会话`), 'the picker should state how many sessions are continuable')
 const targetSearch = () => document.querySelector('.db-picker-search input')
 await typeInto(targetSearch(), '批量会话 07')
 expect(pickerRows().length === 1, `search should narrow to one row, saw ${pickerRows().length}`)
@@ -1269,7 +1275,7 @@ expect(Boolean(document.querySelector('.db-picker-target .db-mention-empty')), '
 await typeInto(targetSearch(), '')
 expect(text().includes('加载更多'), 'a long list should offer more rows')
 await click(document.querySelector('.db-picker-more'))
-expect(pickerRows().length === 27, `load more should reveal every row, saw ${pickerRows().length}`)
+expect(pickerRows().length === continuableCount, `load more should reveal every row, saw ${pickerRows().length}`)
 await act(async () => { document.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await flush()
 expect(!document.querySelector('.db-picker-target'), 'an outside click should close the picker')
@@ -2329,6 +2335,50 @@ await click(cardButton(unlandedCard, '重试'))
 await waitFor(() => promptCount() > promptsBefore, 'the retry to reach the Host')
 expect(lastPrompt() === '这条没落地', `an ask that never landed should be sent again, saw ${lastPrompt()}`)
 expect(!unlandedCard.textContent.includes('续跑第'), 'an unlanded retry keeps its own turn')
+
+// 6d2b. A card whose own turn failed while its Session kept working is not
+//       reported as stopped: the Session opens a turn this card never
+//       dispatched (a subagent message does exactly that), so the card keeps
+//       following it until the Session is idle instead of closing on its turn.
+waitScript.push('error')
+await dispatchInto('接口联调', '报错后会话还在跑')
+await waitFor(() => cardFor('报错后会话还在跑')?.getAttribute('data-status') === 'failed',
+  'the failing turn to fail first')
+const continuingCard = cardFor('报错后会话还在跑')
+expect(continuingCard.textContent.includes('本轮失败'), 'the failed turn should keep its error')
+await act(async () => { publishStatus('s2', undefined, true) })
+await flush()
+await waitFor(() => continuingCard.getAttribute('data-status') === 'running',
+  'the card to follow the Session that is still working')
+expect(continuingCard.textContent.includes('会话仍在继续跑'), 'the card should say the Session is still working')
+expect(continuingCard.textContent.includes('本轮失败'), 'the failure stays on the turn it belongs to')
+expect(!cardButton(continuingCard, '重试'),
+  'a card following its Session must not offer a retry that queues behind it')
+// The Session going idle settles the card back on its own failure.
+await act(async () => { publishStatus('s2', undefined, false) })
+await flush()
+await waitFor(() => continuingCard.getAttribute('data-status') === 'failed',
+  'the card to settle once the Session is idle')
+expect(!continuingCard.textContent.includes('会话仍在继续跑'), 'a settled card drops the live note')
+
+// 6d2c. Retry refuses to queue behind a Session that is still working. The ask
+//       the Host refused never landed, so nothing marks its card as continued
+//       and it keeps the button; pressing it must explain instead of queueing
+//       the same work behind the turn already running.
+await act(async () => { publishStatus('s-busy', undefined, true) })
+await flush()
+waitScript.push('reject')
+await dispatchInto('空闲会话', '会话忙时的重试')
+await waitFor(() => cardFor('会话忙时的重试')?.getAttribute('data-status') === 'failed',
+  'the refused prompt to fail its card')
+const busyCard = cardFor('会话忙时的重试')
+const promptsBeforeBusy = promptCount()
+await click(cardButton(busyCard, '重试'))
+await flush()
+expect(promptCount() === promptsBeforeBusy, 'a retry while the Session works must not queue a turn')
+expect(text().includes('会话还在跑'), 'the refused retry should say why it did not run')
+await act(async () => { publishStatus('s-busy', undefined, false) })
+await flush()
 
 // 6d3. Selecting card text offers 引用文本; the quote becomes a removable chip in
 //      the composer and travels as a Markdown blockquote ahead of the ask.
