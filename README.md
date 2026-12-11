@@ -223,8 +223,8 @@
 
 ## 存储
 
-- 账本存在 **Host 半边的 SQLite** 里：`$DSH_HOME/storages/dispatch-board.db`（`node:sqlite`，WAL）。库由 DSH 的 storage 域提供，本插件在 `cordis.patch.yml` 里把 `board` 域路由到 `sqlite` 后端。
-- 一张卡一行（`threads` 表）、一轮一行（`turns` 表），设置与面板状态在 domain 的 global 槽。流式回合只改写自己那一轮的行，不再整包重写账本。
+- 账本存在 **Host 半边自己的 SQLite** 里：`$DSH_HOME/storages/dispatch-board.db`（`node:sqlite`，WAL，文件权限 0600）。数据库由 host 半边直接打开，**不走** DSH 的 storage 域：线上桌面应用只组合了 `json` 后端，没有 `storage-sqlite`，走域路由会在真实安装上解析失败。
+- 三张表：`threads`（一卡一行）、`turns`（一轮一行）、`meta`（设置、面板状态、写入版本、导入标记）。每次写入是一个 SQLite 事务；流式回合只改写自己那一轮的行，不再整包重写账本。
 - 面板与 Host 之间走 DSH 自带认证的 exact Fetch 路由：`GET api/dispatch-board/state`、`POST …/write`、`POST …/import`、`GET …/export`。鉴权与同源判定由 DSH 的连接层负责，插件不自造 token。
 - 从旧版升级时，面板在第一次连接成功后把 `localStorage` 里的 `dsh.dispatch-board.v1` **一次性导入**并校验条数；校验失败就不覆盖、下次再试。导入之后那份 `localStorage` 不再被写入，也不再被读取（除非 Host 不可用，见下）。
 - **Host 半边在 DSH 进程启动时加载**，所以装完这个版本要重启一次 DSH；只刷新页面不会拿到存储能力。

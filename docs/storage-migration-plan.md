@@ -11,7 +11,7 @@
 | 项 | 结论 |
 |---|---|
 | 换存储的实质 | 不是换一个存储库，而是**插件从纯客户端变成 Client + Host 两半**；sqlite 是随之而来的结果 |
-| 要不要自己写 sqlite | 不要。DSH 已有 `ctx.storageDomain`（schema 校验 + 按域路由）与 `storage-sqlite`（`node:sqlite`，无原生依赖），按 domain 路由到 sqlite 即可 |
+| 要不要自己写 sqlite | 原计划用 DSH 的 `ctx.storageDomain` + `storage-sqlite` 路由；实施前核对 `app.asar` 发现桌面应用**只装了 json 后端**、没有 `dsh-storage-sqlite`，那条路由在真实安装上会解析失败。最终由 host 半边直接用 `node:sqlite`（运行时 Node 24.21）打开自己的库，见 §15 |
 | 面板怎么拿到数据 | host 注册一条 exact route（`ctx.webServer.register`），面板同源 `fetch`；POC 已跑通 |
 | 迁移范围 | 只有账本：卡片、轮次、设置、UI 状态。`sessionStorage` 的 `dsh.dispatch-board.active-at` 不动 |
 | 影响使用 | 需要**重启一次 DSH**（host 半边在进程启动时装载）；之后打开面板后台完成迁移，界面不阻塞，跑着的任务不受影响 |
@@ -76,6 +76,8 @@
 ---
 
 ## 4. 数据模型
+
+> 实施时改成了 host 半边直接建表（原因见 §15），表结构与下面的行模型一致：`threads` / `turns` 两张行表 + `meta` 一张设置表，不再经过 storage 域的 domain 声明。
 
 domain 名 `board`，`version: 1`，`layout: 'per-record'`（每行一条记录，单条改只写一行）。
 
@@ -258,8 +260,8 @@ exact route 只绑 `127.0.0.1`，但**本机任何进程都能打，浏览器也
 
 实施细节：
 
-- `index.js`：Host 半边，注册 `board` 域（`per-record`，`threads` / `turns` 两表 + global），暴露 `/api/dispatch-board/{state,write,import,export,health}`；`import` 单事务语义靠补偿删除实现，重复导入 409。
-- `cordis.patch.yml`：插入 `storage-sqlite`（`!!js dshHomePath('storages','dispatch-board.db')`），并把 `storage-domain` 的 `backend: json` 与 `routes.board: sqlite` **一起重述**。
+- `index.js`：Host 半边，用 `node:sqlite` 自己打开 `$DSH_HOME/storages/dispatch-board.db`（WAL、0600），建 `threads` / `turns` / `meta` 三张表，暴露 `/api/dispatch-board/{state,write,import,export,health}`；写入与导入都是单事务，重复导入 409。
+- **没有**改 `cordis.patch.yml`：原本打算把 `board` 域路由到 `sqlite` 后端，但核对 `app.asar` 后发现桌面应用只组合了 `json` 后端、根本没装 `dsh-storage-sqlite`，那条路由在真实安装上会解析失败。改用 host 自带 `node:sqlite`（运行时是 Node 24.21），插件包不新增任何依赖、也不碰别人的 storage 配置。
 - `src/client.tsx`：`loadLegacy` / `legacyRows` / `fetchLedgerState` / `bootLedger` / `applyLedgerState` / `flushLedger`；写入按「行签名」差分，250ms 防抖，串行批量，`baseRev` 冲突时重载。
 - 删掉了 `LEDGER_THUMB_BUDGET_BYTES` 与 `ledgerPayload`：不再有本地配额，缩略图保留在库里。
 - `smoke.mjs` 增加内存版 Host（state/write/import/export），旧账本用例改为「重置 Host 后再导入」，断言从 `localStorage` 换成 Host 行。
