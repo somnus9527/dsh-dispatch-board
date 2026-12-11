@@ -150,13 +150,18 @@ const ACTIVE_HEARTBEAT_MS = 4_000
  */
 const ACTIVE_RESTORE_WINDOW_MS = 10_000
 /**
- * Serialized ledger size at which attachment previews are dropped.
+ * Route prefix the Host half serves on the shared `/api` channel.
  *
- * Thumbnails are a convenience, not dispatch data: localStorage holds about
- * 5 MB for the whole origin, so the ledger keeps its text and gives up the
- * previews of older cards instead of failing the write altogether.
+ * The panel reaches it through `document.baseURI`, which resolves on both the
+ * http deployment and the desktop `dsh-app://app` carrier.
  */
-const LEDGER_THUMB_BUDGET_BYTES = 3_200_000
+const BOARD_API = 'api/dispatch-board'
+/** How long the ledger snapshot may take before the board calls the Host missing. */
+const LEDGER_TIMEOUT_MS = 4_000
+/** How long one write may take before it counts as failed and falls back to offline. */
+const LEDGER_WRITE_TIMEOUT_MS = 15_000
+/** Rows per write request; the Host refuses larger batches. */
+const LEDGER_MAX_OPS = 400
 
 type Mode = 'new' | 'continue' | 'fork'
 type Status = 'queued' | 'running' | 'needs-input' | 'done' | 'failed' | 'stopped'
@@ -469,6 +474,8 @@ interface Snapshot {
   returnSessionId?: string
   /** Transient notice shown above the composer. */
   toast: { id: number; text: string } | null
+  /** Persistent notice while the durable ledger is unavailable. */
+  storageNotice?: string
   /** Host model catalog for the dispatch pickers; absent until it loads. */
   models?: ModelChoice[]
   /** Deployment default model, shown before a target Session records its own. */
@@ -837,6 +844,10 @@ const ZH: Dict = {
   panel: '调度台',
   subtitle: '{workspaces} 个工作区 · {running} 个任务在跑',
   emptyTitle: '还没有派发记录',
+  storageOffline: '本地库不可用（Host 半边没起来），账本改动只会留在内存里，刷新或重开就没了。请重启 DSH 或检查插件版本。',
+  storageImportFailed: '账本导入校验失败，没有覆盖本地缓存。下次打开会重试。',
+  storageWriteFailed: '写本地库失败，已停止保存；请重启 DSH 后重试。',
+  storageConflict: '另一个窗口也改了账本，已重新载入它的版本。',
   emptyFiledTitle: '任务都收纳好了',
   emptyFiledBody: '已收纳的任务在上面的工作区文件夹里；派发新任务会出现在这里。',
   emptyBody: '点上方工作区卡片或输入 # 选中工作区/会话，再写任务；完成后点卡片右上角「收纳」归进工作区文件夹。',
@@ -1248,6 +1259,10 @@ const EN: Dict = {
   panel: 'Dispatch board',
   subtitle: '{workspaces} workspaces · {running} tasks running',
   emptyTitle: 'No dispatches yet',
+  storageOffline: 'The local ledger is unavailable (the Host half did not load). Changes stay in memory and are lost on reload. Restart DSH or check the plugin version.',
+  storageImportFailed: 'Ledger import failed verification, so the browser copy was left untouched. The next open retries.',
+  storageWriteFailed: 'Writing the local ledger failed and saving stopped. Restart DSH and try again.',
+  storageConflict: 'Another window changed the ledger; its version was reloaded.',
   emptyFiledTitle: 'Everything is filed away',
   emptyFiledBody: 'Filed tasks live in the workspace folders above. A new dispatch shows up here.',
   emptyBody: 'Click a workspace card or type # to pick a workspace or session, then write the task. File a finished card away and it moves into that workspace folder.',
@@ -2440,17 +2455,83 @@ function trimTurns(thread: Thread): void {
   }
 }
 
-/** A ledger record without attachment previews. */
-function trimPreviews(thread: Thread): Thread {
-  if (!thread.turns.some(turn => turn.attachments?.some(attachment => attachment.thumb !== undefined))) return thread
-  return {
-    ...thread,
-    turns: thread.turns.map(turn => {
-      const attachments = turn.attachments
-      if (!attachments || !attachments.some(attachment => attachment.thumb !== undefined)) return turn
-      return { ...turn, attachments: attachments.map(({ thumb: _thumb, ...rest }) => rest) }
-    }),
+/** One ledger row as the Host stores it. */
+interface LedgerRow {
+  /** Change-detection key: the row's serialized length plus two hashes. */
+  signature: string
+  table: 'threads' | 'turns'
+  key: string
+  value: any
+}
+
+/**
+ * Change-detection signature of one record.
+ *
+ * Length plus two independent 32-bit hashes: two records would have to collide
+ * on all three to be treated as unchanged.
+ * @param value - JSON-serializable record.
+ * @returns the signature string.
+ */
+function recordSignature(value: unknown): string {
+  const text = JSON.stringify(value)
+  let first = 0x811c9dc5
+  let second = 0x9e3779b9
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    first = Math.imul(first ^ code, 0x01000193)
+    second = Math.imul(second ^ (code + index), 0x85ebca6b)
   }
+  return `${text.length}:${(first >>> 0).toString(36)}${(second >>> 0).toString(36)}`
+}
+
+/**
+ * Split the in-memory ledger into Host rows.
+ *
+ * A card keeps everything except its turns; each turn becomes its own row with
+ * the owning card and its position, so a streaming answer rewrites one small
+ * row instead of the whole ledger.
+ * @param threads - cards in feed order.
+ * @returns thread rows and turn rows.
+ */
+function ledgerRows(threads: readonly Thread[]): { threads: any[]; turns: any[] } {
+  const threadRows: any[] = []
+  const turnRows: any[] = []
+  for (const thread of threads) {
+    const { turns, ...rest } = thread
+    threadRows.push(rest)
+    turns.forEach((turn, order) => turnRows.push({ ...turn, threadId: thread.id, order }))
+  }
+  return { threads: threadRows, turns: turnRows }
+}
+
+/**
+ * Signatures of every row, keyed by `<table>:<key>`.
+ * @param rows - output of {@link ledgerRows}.
+ * @returns row key to signature and address.
+ */
+function signaturesOf(rows: { threads: any[]; turns: any[] }): Map<string, LedgerRow> {
+  const map = new Map<string, LedgerRow>()
+  for (const value of rows.threads) {
+    map.set(`threads:${value.id}`, { signature: recordSignature(value), table: 'threads', key: value.id, value })
+  }
+  for (const value of rows.turns) {
+    const key = `${value.threadId}_${value.id}`
+    map.set(`turns:${key}`, { signature: recordSignature(value), table: 'turns', key, value })
+  }
+  return map
+}
+
+/**
+ * Split a row key back into its table and record key.
+ * @param rowKey - `<table>:<key>`.
+ * @returns the pair, or null for an unrecognized prefix.
+ */
+function splitSignature(rowKey: string): ['threads' | 'turns', string] | null {
+  const index = rowKey.indexOf(':')
+  if (index < 0) return null
+  const table = rowKey.slice(0, index)
+  const key = rowKey.slice(index + 1)
+  return table === 'threads' || table === 'turns' ? [table, key] : null
 }
 
 /** Attachment summary from a stored record, or undefined when it is unusable. */
@@ -2695,6 +2776,20 @@ class Board {
   private returnSessionId: string | undefined = undefined
   private saveTimer: any = null
   private lastSignature = ''
+  /** Where the ledger lives right now: the Host, the legacy read, or nowhere. */
+  private storageMode: 'pending' | 'host' | 'offline' = 'pending'
+  /** Persistent notice shown while the durable ledger is unavailable. */
+  private storageNotice: string | null = null
+  /** Revision of the last acknowledged Host write, for conflict detection. */
+  private ledgerRev = 0
+  /** Signature of every row the Host acknowledged, keyed by `<table>:<key>`. */
+  private persisted = new Map<string, string>()
+  /** Signature of the acknowledged settings/UI document. */
+  private persistedGlobal = ''
+  /** Serializes ledger writes so two batches never race on the revision. */
+  private writeChain: Promise<void> = Promise.resolve()
+  /** A change that arrived before the Host connection finished. */
+  private bootingWrites = false
   private pendingUnsubscribe: (() => void) | undefined = undefined
   /** Loaded dispatch pickers; null when the deployment offers none. */
   private models: ModelChoice[] | null = null
@@ -2729,7 +2824,7 @@ class Board {
 
   constructor(ctx: any) {
     this.ctx = ctx
-    this.load()
+    this.loadLegacy()
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -2745,6 +2840,19 @@ class Board {
 
   getUi(): BoardUi {
     return this.ui
+  }
+
+  /**
+   * Panel-localized text for ledger notices.
+   * @param key - dictionary key.
+   * @returns the localized string, or the key when the locale is unavailable.
+   */
+  private t(key: string): string {
+    try {
+      return this.ctx.locale.bind(NS)(key)
+    } catch {
+      return key
+    }
   }
 
   /** Collapse or expand the workspace cards; the choice survives a reload. */
@@ -3035,7 +3143,15 @@ class Board {
 
   // -- persistence --------------------------------------------------------
 
-  private load(): void {
+  /**
+   * Paint from the legacy localStorage ledger before the Host answers.
+   *
+   * This build never writes that key again: it is read once here for the first
+   * paint and once more as the one-shot import source for the Host ledger, so a
+   * failed Host connection still shows the last ledger the browser kept.
+   * @returns nothing; the in-memory ledger is populated on success.
+   */
+  private loadLegacy(): void {
     try {
       const raw = window.localStorage.getItem(STORE_KEY)
       if (raw) {
@@ -3057,6 +3173,236 @@ class Board {
       this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list' }
     }
     this.snapshot = { threads: this.threads.slice(), unread: 0, error: null, ready: true, toast: null }
+  }
+
+  /**
+   * The legacy ledger as rows, or null when the browser kept none.
+   *
+   * Normalization runs here so the import carries exactly what the board would
+   * have shown, not whatever an older serializer left behind.
+   * @returns thread rows, turn rows, and the settings/UI document.
+   */
+  private legacyRows(): { threads: any[]; turns: any[]; global: { settings: Settings; ui: BoardUi } } | null {
+    try {
+      const raw = window.localStorage.getItem(STORE_KEY)
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      const threads: Thread[] = []
+      for (const item of parsed?.threads ?? []) {
+        const thread = normalizeThread(item)
+        if (thread) threads.push(thread)
+      }
+      if (threads.length === 0) return null
+      const rows = ledgerRows(threads.slice(0, MAX_THREADS))
+      return {
+        threads: rows.threads,
+        turns: rows.turns,
+        global: {
+          settings: this.normalizeSettings(parsed?.settings),
+          ui: this.normalizeUi(parsed?.ui),
+        },
+      }
+    } catch {
+      return null
+    }
+  }
+
+  /** Absolute URL of one Host ledger route, on both the http and desktop carriers. */
+  private ledgerUrl(path: string): string {
+    return new URL(`${BOARD_API}/${path}`, document.baseURI).href
+  }
+
+  /**
+   * Read the Host ledger snapshot.
+   * @returns the snapshot, or null when the Host half is missing or unreachable.
+   */
+  private async fetchLedgerState(): Promise<any | null> {
+    try {
+      const response = await fetch(this.ledgerUrl('state'), {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(LEDGER_TIMEOUT_MS),
+      })
+      if (!response.ok) return null
+      const body = await response.json()
+      return body?.ok === true ? body : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Send one ledger request.
+   * @param path - route below the ledger prefix.
+   * @param body - JSON body, or undefined for GET.
+   * @returns the parsed reply, or null when the request failed.
+   */
+  private async ledgerRequest(path: string, body?: any): Promise<any | null> {
+    try {
+      const response = await fetch(this.ledgerUrl(path), {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: body === undefined ? { accept: 'application/json' } : { 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(LEDGER_WRITE_TIMEOUT_MS),
+      })
+      const parsed = await response.json().catch(() => null)
+      if (parsed === null) return { ok: false, status: response.status }
+      return { ...parsed, status: response.status }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Connect to the Host ledger, importing the browser's legacy ledger once.
+   *
+   * The import is verified before it is trusted: a size mismatch keeps the
+   * legacy ledger on screen instead of replacing it with a half-filled one.
+   * @returns nothing; the board ends in host mode or in the visible offline mode.
+   */
+  private async bootLedger(): Promise<void> {
+    let state = await this.fetchLedgerState()
+    if (state === null) {
+      this.setLedgerOffline(this.t('storageOffline'))
+      return
+    }
+    if (state.global?.importedAt === undefined || state.global?.importedAt === null) {
+      const legacy = this.legacyRows()
+      if (legacy !== null) {
+        const reply = await this.ledgerRequest('import', legacy)
+        const reloaded = reply?.ok === true ? await this.fetchLedgerState() : null
+        const counts = reloaded?.global?.importedCounts
+        const expected = reply?.ok === true
+          && counts?.threads === legacy.threads.length
+          && counts?.turns === legacy.turns.length
+          && Array.isArray(reloaded?.threads) && reloaded.threads.length === legacy.threads.length
+          && Array.isArray(reloaded?.turns) && reloaded.turns.length === legacy.turns.length
+        if (!expected) {
+          this.setLedgerOffline(this.t('storageImportFailed'))
+          return
+        }
+        state = reloaded
+      }
+    }
+    this.applyLedgerState(state)
+  }
+
+  /**
+   * Replace the in-memory ledger with the Host snapshot.
+   * @param state - reply of the `/state` route.
+   * @returns nothing.
+   */
+  private applyLedgerState(state: any): void {
+    const grouped = new Map<string, Array<{ order: number; turn: Turn }>>()
+    for (const row of state.turns ?? []) {
+      const { threadId, order, ...rest } = row ?? {}
+      if (typeof threadId !== 'string') continue
+      const list = grouped.get(threadId) ?? []
+      list.push({ order: typeof order === 'number' ? order : 0, turn: rest as Turn })
+      grouped.set(threadId, list)
+    }
+    const threads: Thread[] = []
+    const rows = [...(state.threads ?? [])]
+      .sort((left: any, right: any) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))
+    for (const row of rows) {
+      const turns = (grouped.get(row?.id) ?? []).sort((left, right) => left.order - right.order).map(item => item.turn)
+      const thread = normalizeThread({ ...row, turns })
+      if (thread) threads.push(thread)
+    }
+    this.threads = threads
+    this.settings = this.normalizeSettings(state.global?.settings)
+    this.ui = this.normalizeUi(state.global?.ui)
+    this.ledgerRev = typeof state.global?.rev === 'number' ? state.global.rev : 0
+    this.storageMode = 'host'
+    this.storageNotice = null
+    const snapshotRows = ledgerRows(this.threads)
+    this.persisted = new Map([...signaturesOf(snapshotRows)].map(([rowKey, row]) => [rowKey, row.signature]))
+    this.persistedGlobal = recordSignature({ settings: this.settings, ui: this.ui })
+    this.emit()
+    if (this.bootingWrites) {
+      this.bootingWrites = false
+      this.save()
+    }
+  }
+
+  /** Leave the board usable but explicit about the missing durable store. */
+  private setLedgerOffline(message: string): void {
+    this.storageMode = 'offline'
+    this.storageNotice = message
+    this.emit()
+  }
+
+  /**
+   * Persist the ledger.
+   *
+   * Writes are debounced, diffed per row against the last acknowledged write,
+   * and sent to the Host ledger. Nothing is written to the browser once the
+   * Host is connected; before it is, changes are held in memory and flushed
+   * after the connection succeeds.
+   * @returns nothing.
+   */
+  private save(): void {
+    if (this.storageMode === 'offline') return
+    if (this.storageMode !== 'host') {
+      this.bootingWrites = true
+      return
+    }
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null
+      this.writeChain = this.writeChain.then(() => this.flushLedger()).catch(() => undefined)
+    }, 250)
+  }
+
+  /** Write every changed row; a failed batch leaves the signatures untouched so it retries. */
+  private async flushLedger(): Promise<void> {
+    if (this.storageMode !== 'host') return
+    const next = signaturesOf(ledgerRows(this.threads))
+    const ops: Array<{ table: string; key: string; value?: any; del?: true }> = []
+    for (const [rowKey, row] of next) {
+      if (this.persisted.get(rowKey) === row.signature) continue
+      ops.push({ table: row.table, key: row.key, value: row.value })
+    }
+    for (const rowKey of this.persisted.keys()) {
+      if (next.has(rowKey)) continue
+      const address = splitSignature(rowKey)
+      if (address === null) continue
+      ops.push({ table: address[0], key: address[1], del: true })
+    }
+    const global = { settings: this.settings, ui: this.ui }
+    const globalSignature = recordSignature(global)
+    const globalChanged = globalSignature !== this.persistedGlobal
+    if (ops.length === 0 && !globalChanged) return
+    const acknowledged = new Map(this.persisted)
+    for (let start = 0; start < Math.max(ops.length, 1); start += LEDGER_MAX_OPS) {
+      const chunk = ops.slice(start, start + LEDGER_MAX_OPS)
+      const reply = await this.ledgerRequest('write', {
+        baseRev: this.ledgerRev,
+        ops: chunk,
+        ...(globalChanged && start === 0 ? { global } : {}),
+      })
+      if (reply === null || reply.ok !== true) {
+        if (reply?.error === 'rev-conflict') {
+          const state = await this.fetchLedgerState()
+          if (state !== null) {
+            this.applyLedgerState(state)
+            this.notify(this.t('storageConflict'))
+          }
+          return
+        }
+        this.setLedgerOffline(this.t('storageWriteFailed'))
+        return
+      }
+      if (typeof reply.rev === 'number') this.ledgerRev = reply.rev
+      for (const op of chunk) {
+        const rowKey = `${op.table}:${op.key}`
+        const signature = next.get(rowKey)?.signature
+        if (op.del === true || signature === undefined) acknowledged.delete(rowKey)
+        else acknowledged.set(rowKey, signature)
+      }
+    }
+    this.persisted = acknowledged
+    if (globalChanged) this.persistedGlobal = globalSignature
   }
 
   /**
@@ -3097,45 +3443,12 @@ class Board {
     return next
   }
 
-  private save(): void {
-    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
-    this.saveTimer = window.setTimeout(() => {
-      this.saveTimer = null
-      try {
-        window.localStorage.setItem(STORE_KEY, JSON.stringify(this.ledgerPayload(true)))
-      } catch {
-        // A full or unavailable storage keeps the in-memory ledger working.
-        try {
-          window.localStorage.setItem(STORE_KEY, JSON.stringify(this.ledgerPayload(false)))
-        } catch {
-          // Without any room the ledger stays in memory only.
-        }
-      }
-    }, 250)
-  }
-
-  /**
-   * Serialized ledger, optionally thinned to fit the origin's storage quota.
-   * @param withPreviews - whether attachment thumbnails may be included.
-   * @returns the value written to localStorage.
-   */
-  private ledgerPayload(withPreviews: boolean): any {
-    const threads = withPreviews ? this.threads.slice(0, MAX_THREADS) : this.threads.slice(0, MAX_THREADS).map(trimPreviews)
-    const payload = { v: STORE_VERSION, threads, settings: this.settings, ui: this.ui }
-    if (!withPreviews) return payload
-    const size = JSON.stringify(payload).length
-    if (size <= LEDGER_THUMB_BUDGET_BYTES) return payload
-    // Drop previews newest-last: the cards the user is most likely to reopen
-    // keep theirs.
-    const thinned = threads.map((thread, index) => index < 20 ? thread : trimPreviews(thread))
-    return { ...payload, threads: thinned }
-  }
 
   private emit(): void {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
@@ -3147,6 +3460,7 @@ class Board {
       error: this.lastError,
       ready: true,
       toast: this.toast,
+      ...(this.storageNotice === null ? {} : { storageNotice: this.storageNotice }),
       ...(this.returnSessionId === undefined ? {} : { returnSessionId: this.returnSessionId }),
       ...(this.models === null ? {} : { models: this.models }),
       ...(this.modelDefault === null ? {} : { modelDefault: this.modelDefault }),
@@ -3282,6 +3596,9 @@ class Board {
   // -- lifecycle ----------------------------------------------------------
 
   start(): void {
+    // The ledger connection is not delayed with the Session work: the panel
+    // should know within one round trip whether writes are durable at all.
+    void this.bootLedger().catch(() => undefined)
     window.setTimeout(() => {
       if (this.disposed) return
       try {
@@ -16636,6 +16953,7 @@ function Panel(props: any) {
                 <div className={dropIndicator.className} style={dropIndicator.style} aria-hidden />
               )}
               {snapshot.error ? <div className="db-error">{snapshot.error}</div> : null}
+              {snapshot.storageNotice ? <div className="db-error is-storage">{snapshot.storageNotice}</div> : null}
 
               {feedThreads.length === 0 ? (
                 <div className="db-empty">

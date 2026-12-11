@@ -907,6 +907,76 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
   ui: { workspaceCollapsed: false, selectedWorkspaceId: null },
 }))
 
+// -- Host ledger stand-in ----------------------------------------------------
+// The panel persists through the Host's sqlite-backed domain now, so this
+// double answers the same routes in memory. It also lets the one-shot legacy
+// import run for real, which is what the old-ledger cases below exercise.
+const boardHost = { rev: 0, importedAt: null, threads: new Map(), turns: new Map(), global: { rev: 0 } }
+const hostThreads = () => [...boardHost.threads.values()]
+const hostTurns = () => [...boardHost.turns.values()]
+const hostGlobal = () => boardHost.global
+function resetBoardHost() {
+  boardHost.rev = 0
+  boardHost.importedAt = null
+  boardHost.threads.clear()
+  boardHost.turns.clear()
+  boardHost.global = { rev: 0 }
+}
+const boardHostState = () => ({
+  ok: true,
+  api: 1,
+  global: boardHost.global,
+  threads: hostThreads(),
+  turns: hostTurns(),
+})
+const boardHostReply = (body, status = 200) => ({
+  ok: status < 400,
+  status,
+  json: async () => body,
+})
+const boardFetch = async (input, init = {}) => {
+  const url = new URL(typeof input === 'string' ? input : input.url, window.document.baseURI)
+  const prefix = '/api/dispatch-board/'
+  if (!url.pathname.startsWith(prefix)) throw new Error(`unexpected fetch ${url.pathname}`)
+  const route = url.pathname.slice(prefix.length)
+  const method = String(init.method ?? 'GET').toUpperCase()
+  const body = typeof init.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : undefined
+  if (route === 'health') return boardHostReply({ ok: true, api: 1 })
+  if (route === 'state' || route === 'export') return boardHostReply(boardHostState())
+  if (route === 'import' && method === 'POST') {
+    if (boardHost.importedAt) return boardHostReply({ ok: false, error: 'already-imported' }, 409)
+    for (const thread of body.threads) boardHost.threads.set(thread.id, thread)
+    for (const turn of body.turns) boardHost.turns.set(`${turn.threadId}_${turn.id}`, turn)
+    boardHost.rev = 1
+    boardHost.importedAt = Date.now()
+    boardHost.global = {
+      ...(body.global ?? {}),
+      rev: 1,
+      importedAt: boardHost.importedAt,
+      importedCounts: { threads: body.threads.length, turns: body.turns.length },
+    }
+    return boardHostReply({ ok: true, api: 1, rev: 1, counts: boardHost.global.importedCounts })
+  }
+  if (route === 'write' && method === 'POST') {
+    for (const op of body.ops ?? []) {
+      const table = op.table === 'threads' ? boardHost.threads : op.table === 'turns' ? boardHost.turns : null
+      if (table === null) continue
+      if (op.del === true) table.delete(op.key)
+      else table.set(op.key, op.value)
+    }
+    if (body.global) {
+      boardHost.global.settings = body.global.settings
+      boardHost.global.ui = body.global.ui
+    }
+    boardHost.rev += 1
+    boardHost.global = { ...boardHost.global, rev: boardHost.rev }
+    return boardHostReply({ ok: true, api: 1, rev: boardHost.rev })
+  }
+  return boardHostReply({ ok: false, error: 'not-found' }, 404)
+}
+globalThis.fetch = boardFetch
+window.fetch = boardFetch
+
 let exported
 const markdownCalls = []
 window.__ModuleLoader__ = {
@@ -1246,7 +1316,7 @@ const zone = () => document.querySelector('.db-zone')
 await click(document.querySelector('.db-zone-toggle'))
 expect(zone().classList.contains('is-collapsed'), 'the zone should collapse')
 await waitFor(
-  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').ui?.workspaceCollapsed === true,
+  () => hostGlobal().ui?.workspaceCollapsed === true,
   'the collapsed state to persist',
 )
 await click(document.querySelector('.db-zone-toggle'))
@@ -1457,8 +1527,7 @@ await waitFor(
 )
 // The ledger write is debounced, so give the timer its turn.
 await waitFor(() => {
-  const rows = JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').threads ?? []
-  return rows.some(thread => thread.sessionTitle === '支付重构（改名）')
+  return hostThreads().some(thread => thread.sessionTitle === '支付重构（改名）')
 }, 'the rename to reach the ledger')
 // Put the fixture back: later steps quote this Session's title in the brief.
 sessions.byId.s1.title = '支付重构'
@@ -1608,7 +1677,7 @@ const b2bFolder = folderFor('b2b-web')
 expect(Boolean(b2bFolder), 'the first filing should create that workspace folder')
 expect(b2bFolder.querySelector('.db-folder-count').textContent === '1', 'the folder should count its filed card')
 await waitFor(
-  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').threads?.some(thread => thread.filed && thread.title === filedTask),
+  () => hostThreads().some(thread => thread.filed && thread.title === filedTask),
   'the filed state to persist',
 )
 
@@ -2011,7 +2080,7 @@ expect(Boolean(segButton('续接')), 'the settings popover should carry the defa
 await click(segButton('续接'))
 expect(segButton('续接').className === 'is-active', 'picking a default mode should move the active segment')
 await waitFor(
-  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').settings?.defaultMode === 'continue',
+  () => hostGlobal().settings?.defaultMode === 'continue',
   'the picked default mode to persist',
 )
 await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '恢复默认'))
@@ -2207,7 +2276,7 @@ await act(async () => {
   thresholdInput.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }))
 })
 await waitFor(
-  () => JSON.parse(localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').settings?.suggestNewAbove === 50,
+  () => hostGlobal().settings?.suggestNewAbove === 50,
   'the threshold write to persist',
 )
 await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '关闭'))
@@ -2449,6 +2518,7 @@ expect(!composerRail(), 'an open reply box keeps the quote out of the composer')
 // 6e. A ledger written before turns existed still loads: its prompt, reply,
 //     attachments, and title become turn 1 of the card.
 await act(async () => { root.render(null) })
+resetBoardHost()
 window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
   v: 3,
   threads: [{
@@ -2487,10 +2557,9 @@ expect(migratedCard.querySelectorAll('.db-attach-chip').length === 1, 'the pre-v
 // Selecting anything persists the ledger, now in the turn format.
 await click([...legacyHost.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('前端骨架')))
 await waitFor(() => {
-  const stored = JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1') ?? '{}')
-  return stored.v === 4 && Array.isArray(stored.threads?.[0]?.turns)
-    && stored.threads[0].turns[0].task === '旧的第一次任务'
-    && stored.threads[0].turns[0].report === '旧的回复'
+  const turn = hostTurns().find(row => row.threadId === 'legacy-1')
+  return boardHost.importedAt !== null && turn?.task === '旧的第一次任务'
+    && turn?.report === '旧的回复'
 }, 'the ledger to be rewritten in the turn format')
 
 // 6f. A reloaded card is resolved from the Session's own log: the turn it left
@@ -2507,6 +2576,7 @@ pushEvent('s-resume', 'assistant/message', {
   message: { role: 'assistant', content: [{ type: 'text', text: '断线前已经跑完' }] },
 })
 pushEvent('s-resume', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+resetBoardHost()
 window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
   v: 4,
   threads: [{
@@ -2547,6 +2617,7 @@ expect(!resumeHost.textContent.includes('已派发，等待结果'), 'a resolved
 // stays in the document (the earlier hosts are removed, not just unmounted).
 const reseed = async (payload) => {
   for (const node of [...document.body.children]) if (node.id !== 'root') node.remove()
+  resetBoardHost()
   window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify(payload))
   exported.apply(ctx)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
@@ -2826,7 +2897,7 @@ const heightAfterDrag = tickerCard.querySelector('.db-live-body')?.style.height
 expect(heightAfterDrag === '124px',
   `dragging the bottom edge 40px should grow the viewport, saw ${heightBeforeDrag} -> ${heightAfterDrag}`)
 await waitFor(
-  () => JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').ui?.liveHeight === 124,
+  () => hostGlobal().ui?.liveHeight === 124,
   'the dragged process height to persist',
 )
 expect(tickerFeed.textContent.includes('bash') && tickerFeed.textContent.includes('跑单测'),
@@ -3022,7 +3093,7 @@ expect(folding.host.querySelector('.db-tile')?.textContent.includes('前端骨�
   'a tile should name the workspace the task belongs to')
 expect(folding.host.querySelector('.db-tile .db-status') !== null, 'a tile should show where the task stands')
 await waitFor(
-  () => JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1') ?? '{}').ui?.feedLayout === 'grid',
+  () => hostGlobal().ui?.feedLayout === 'grid',
   'the picked layout to persist',
 )
 await click(layoutTab('卡片列表'))
@@ -3264,8 +3335,7 @@ const previewLine = [...openMenu().querySelectorAll('.db-openmenu-line')].find(n
 await click(previewLine.querySelector('.db-openmenu-pin'))
 await waitFor(() => document.querySelector('.db-openmenu') === null, 'pinning to close the menu')
 await waitFor(() => {
-  const payload = JSON.parse(window.localStorage.getItem('dsh.dispatch-board.v1'))
-  return payload?.settings?.openers?.kinds?.code?.target === 'preview'
+  return hostGlobal().settings?.openers?.kinds?.code?.target === 'preview'
 }, 'pinning to store the kind rule')
 globalThis.fetch = nodeFetch
 
