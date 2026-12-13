@@ -3641,7 +3641,7 @@ class Board {
    */
   private watchPendingInteractions(): void {
     try {
-      const observable = this.ctx.uiSession?.sessionStatus
+      const observable = this.statusTable()
       if (!observable || typeof observable.subscribe !== 'function') return
       this.pendingUnsubscribe = observable.subscribe(() => {
         this.reconcilePending()
@@ -3651,6 +3651,34 @@ class Board {
       this.reconcileSessionContinues()
     } catch {
       // Without the Session UI status the card falls back to the wait loop.
+    }
+  }
+
+  /**
+   * The Session status table, read without declaring `uiSession.sessionStatus`
+   * in `inject`.
+   *
+   * dsh 0.2 exposes the table as a property of the `uiSession` service; dsh 0.3
+   * moved it to the `uiSession.sessionStatus` sub-service, and Cordis refuses
+   * that property read unless the plugin declares the name. `ctx.get` reads a
+   * service without the inject requirement, so the reflective lookup serves
+   * 0.3 while the property read keeps 0.2 working without narrowing the
+   * declared version range. Both are optional: a deployment without the table
+   * leaves cards on the wait loop.
+   * @returns the status observable, or undefined when this deployment has none.
+   */
+  private statusTable(): { getSnapshot?: () => any; subscribe?: (listener: () => void) => () => void } | undefined {
+    try {
+      const reflective = this.ctx.get?.('uiSession.sessionStatus')
+      if (reflective !== undefined && reflective !== null) return reflective
+    } catch {
+      // `ctx.get` is absent in harnesses that pass a plain object as the context.
+    }
+    try {
+      return this.ctx.uiSession?.sessionStatus
+    } catch {
+      // 0.3 refuses this read without the injection; the lookup above covers it.
+      return undefined
     }
   }
 
@@ -4047,7 +4075,7 @@ class Board {
   private sessionRunning(sessionId: string | undefined): boolean {
     if (!sessionId) return false
     try {
-      const status = this.ctx.uiSession?.sessionStatus?.getSnapshot?.()
+      const status = this.statusTable()?.getSnapshot?.()
       return status?.get?.(sessionId)?.running === true
     } catch {
       return false
@@ -4336,7 +4364,7 @@ class Board {
   pendingOf(sessionId: string | undefined): any {
     if (!sessionId) return undefined
     try {
-      const status = this.ctx.uiSession?.sessionStatus?.getSnapshot?.()
+      const status = this.statusTable()?.getSnapshot?.()
       return status?.get?.(sessionId)?.pendingInteraction
     } catch {
       return undefined

@@ -460,6 +460,10 @@ const ctx = {
     if (name === 'remote.agentPresets') return ctx.remote.agentPresets
     if (name === 'jobs') return ctx.jobs
     if (name === 'remote.workspaceFiles') return ctx.remote.workspaceFiles
+    // dsh 0.3 serves the Session status table as the `uiSession.sessionStatus`
+    // sub-service; the board reads it this way because it does not declare that
+    // name in `inject`.
+    if (name === 'uiSession.sessionStatus') return sessionStatus
     return undefined
   },
   layout: {
@@ -497,7 +501,11 @@ const ctx = {
     },
   },
   workspaces: { list: { getSnapshot: () => ({ items: workspaces }), subscribe: () => () => {} } },
-  uiSession: { sessionStatus },
+  // dsh 0.3 Cordis refuses `ctx.uiSession.sessionStatus` without an inject
+  // entry, so the property throws exactly as it does in the deployed app.
+  uiSession: Object.defineProperty({}, 'sessionStatus', {
+    get() { throw new Error('cannot get property "uiSession.sessionStatus" without inject') },
+  }),
   jobs: jobsService,
   fileUpload: {
     async upload(sessionId, data, name) {
