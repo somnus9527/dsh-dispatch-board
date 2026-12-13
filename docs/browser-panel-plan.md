@@ -167,7 +167,7 @@ localStorage（与账本分开的 key）：
 - **原生浏览器**：保留不动，两套并存。
 - **`dsh-browser-annotation`**：保留不动；本插件用自己的全局键与元素标记，两者可同时启用。
 - **调度台现有逻辑**：只在面板里增加占位区，不改派发 / 卡片 / 草稿 / 自愈逻辑。
-- **DSH 版本**：依赖 `dshDesktop.browser` 协议与 lease 语义；`package.json` 声明 `dsh: >=0.2.2-rc.3 <0.3.0-0`，0.3 升级前需复核。
+- **DSH 版本**：依赖 `dshDesktop.browser` 协议与 lease 语义；`package.json` 声明 `dsh: >=0.2.2-rc.3 <0.4.0-0`，已按 0.3.0-rc.1 复核（`tool-office` 行改为 `tool-document`）。
 
 ## 7. 风险与缓解
 
