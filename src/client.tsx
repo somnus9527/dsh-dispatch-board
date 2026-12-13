@@ -3077,7 +3077,10 @@ class Board {
   async canOpenDesktop(): Promise<boolean> {
     if (this.desktopOpen !== null) return this.desktopOpen
     try {
-      const answer = await this.call(() => this.ctx.remote.session.canOpenWorkspacePath())
+      const desktop = this.desktopFiles()
+      const answer = desktop && typeof desktop.canOpen === 'function'
+        ? await this.call(() => desktop.canOpen())
+        : await this.call(() => this.ctx.remote.session.canOpenWorkspacePath())
       this.desktopOpen = answer === true
     } catch {
       this.desktopOpen = false
@@ -3098,7 +3101,10 @@ class Board {
     if (!await this.canOpenDesktop()) return null
     try {
       const absolute = await this.absolutePathOf(sessionId, path)
-      const list = await this.call(() => this.ctx.remote.session.workspacePathApplications({ path: absolute }))
+      const desktop = this.desktopFiles()
+      const list = desktop && typeof desktop.applications === 'function'
+        ? await this.call(() => desktop.applications({ path: absolute }))
+        : await this.call(() => this.ctx.remote.session.workspacePathApplications({ path: absolute }))
       return Array.isArray(list) ? list : null
     } catch {
       return null
@@ -3120,7 +3126,14 @@ class Board {
     } catch {
       // The Host resolves what it can; an unresolved spelling still reaches it.
     }
-    const open = (request: any): Promise<any> => this.call(() => this.ctx.remote.session.openWorkspacePath(request))
+    // dsh 0.3 moved open/reveal to the `desktopFiles` namespace; 0.2 keeps it on
+    // the Session namespace.
+    const desktop = this.desktopFiles()
+    const open = (request: any): Promise<any> => this.call(() => (
+      desktop && typeof desktop.open === 'function'
+        ? desktop.open(request)
+        : this.ctx.remote.session.openWorkspacePath(request)
+    ))
     try {
       if (choice.target === 'reveal') {
         await open({ path: absolute, action: 'reveal' })
@@ -3736,7 +3749,13 @@ class Board {
     if (this.disposed || this.modelsLoaded) return
     this.modelsLoaded = true
     try {
-      const catalog = await this.call(() => this.ctx.remote.session.modelCatalog())
+      // dsh 0.3 moved the catalog to the `models` Remote namespace; 0.2 serves
+      // it from the Session namespace, so both stay reachable.
+      const catalog = await this.call(() => {
+        const models = this.remoteOf('models', this.ctx)
+        if (models && typeof models.catalog === 'function') return models.catalog()
+        return this.ctx.remote.session.modelCatalog()
+      })
       const models: ModelChoice[] = []
       const fallback = catalog?.default
       this.modelDefault = fallback !== null
@@ -3931,6 +3950,19 @@ class Board {
     } catch {
       return undefined
     }
+  }
+
+  /**
+   * The desktop file opener namespace, when this deployment mounts one.
+   *
+   * dsh 0.3 moved open/reveal and the application list from the Session
+   * namespace to `desktopFiles`; 0.2 keeps them on `session`. Callers fall back
+   * per method, so a deployment with neither simply reports that it cannot open
+   * paths outside the panel.
+   * @returns the `desktopFiles` namespace, or undefined without the desktop face.
+   */
+  private desktopFiles(): any {
+    return this.remoteOf('desktopFiles', this.ctx)
   }
 
   /** Model routes the dispatch pickers offer, in provider order. */

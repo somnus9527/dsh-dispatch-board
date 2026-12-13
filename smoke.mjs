@@ -516,8 +516,10 @@ const ctx = {
   remote: {
     workspaceFiles,
     agentPresets: agentPresetsRemote,
-    session: {
-      modelCatalog: async () => ({
+    // dsh 0.3 moved the model catalog from the Session namespace to `models`,
+    // and desktop file opening to `desktopFiles`.
+    models: {
+      catalog: async () => ({
         ok: true,
         value: {
           default: { provider: 'deepseek', model: 'deepseek-v4.1-flash' },
@@ -533,6 +535,22 @@ const ctx = {
           ],
         },
       }),
+    },
+    desktopFiles: {
+      canOpen: async () => ({ ok: true, value: desktopCanOpen }),
+      applications: async (request) => {
+        calls.push(['applications', request])
+        return { ok: true, value: desktopCanOpen ? [
+          { id: '/Applications/Visual Studio Code.app', name: 'Visual Studio Code', default: true, icon: null },
+          { id: '/Applications/Preview.app', name: 'Preview', default: false, icon: null },
+        ] : [] }
+      },
+      open: async (request) => {
+        calls.push(['openPath', request])
+        return { ok: true, value: { opened: true } }
+      },
+    },
+    session: {
       state: async (request) => {
         calls.push(['state', request])
         return {
@@ -699,20 +717,6 @@ const ctx = {
       },
       cancel: async () => ({ ok: true, value: { accepted: true } }),
       selectModel: async (request) => { calls.push(['selectModel', request]); return { ok: true, value: { accepted: true } } },
-      // Desktop file opening: the panel hands paths to the OS through these, so
-      // the double records each gesture and serves one app list per file.
-      canOpenWorkspacePath: async () => ({ ok: true, value: desktopCanOpen }),
-      workspacePathApplications: async (request) => {
-        calls.push(['applications', request])
-        return { ok: true, value: desktopCanOpen ? [
-          { id: '/Applications/Visual Studio Code.app', name: 'Visual Studio Code', default: true, icon: null },
-          { id: '/Applications/Preview.app', name: 'Preview', default: false, icon: null },
-        ] : [] }
-      },
-      openWorkspacePath: async (request) => {
-        calls.push(['openPath', request])
-        return { ok: true, value: { opened: true } }
-      },
     },
   },
   remote_commands: {
