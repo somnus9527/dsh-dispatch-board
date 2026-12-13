@@ -342,6 +342,21 @@ function endTurn(sessionId, turn, text, kind = 'completed') {
   stateRunning = false
 }
 
+/**
+ * Push one prose step of the turn the session is working on, the way the model
+ * writes the body it then asks a question about.
+ */
+function narrate(sessionId, prose) {
+  const log = sessionLog(sessionId)
+  const start = [...log].reverse().find(event => event.type === 'turn/start')
+  const turn = start?.data?.turn ?? agentTurnOf.get(sessionId) ?? 1
+  return pushEvent(sessionId, 'assistant/message', {
+    turn,
+    step: 2,
+    message: { role: 'assistant', content: [{ type: 'text', text: prose }] },
+  })
+}
+
 /** Finish the turn the panel was parked on, once its request is answered. */
 function finishBlocked(sessionId) {
   if (!blockedSessions.has(sessionId)) return
@@ -851,6 +866,7 @@ function interpolate(key, params) {
     attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}',
     attachFailed: '读取附件失败：{message}', reply: '发送', replyPlaceholder: '回复这条任务',
     needsInputHint: '会话在等你处理，点「打开会话」',
+    liveWaiting: '等你回答 · 已等 {elapsed}', pendingContext: '上文',
     mdCopy: '复制', mdCopied: '复制成功', mdCode: '代码块', mdWrap: '自动换行', mdUnwrap: '取消自动换行', mdFootnotes: '脚注',
     workspacesZone: '工作区', workspacePickHint: '点一张卡片选中', filedZone: '已收纳',
     filedHint: '完成的任务点「收纳」后归到这里', folderCount: '{n} 个任务',
@@ -1591,7 +1607,6 @@ expect(submittedQ2?.custom?.startsWith('> 再确认两个问题'), `the answer s
 expect(submittedQ2?.custom?.endsWith('也请看一下引用'), 'the typed answer should follow the quote')
 await waitFor(() => cardFor('再确认两个问题')?.getAttribute('data-status') === 'done', 'the question turn to finish')
 
-
 // 7. A Session whose dispatch already finished can still block a later turn
 //    started elsewhere; its card owns the request because nothing else does.
 const retired = makeApproval('s2', 'Edit')
@@ -1602,6 +1617,56 @@ expect(retiredCard.textContent.includes('允许一次'), 'a finished card owns t
 expect(!cardFor('再确认两个问题').textContent.includes('允许一次'), 'other sessions must not offer it')
 await click(button('允许一次'))
 expect(retired.answered === 'allowed-once', 'the owning finished card should answer it')
+
+// 7b. A turn parked on a question keeps the prose it asked from. The answer is
+//     only assembled at turn/end, so without this block the card would offer
+//     options with no way to read what they refer to.
+waitScript.push('input-required')
+await dispatchInto('批量会话 01', '先讲清楚为什么再问我')
+const preQuestion = '先在本地核对了一圈，避免改错地方：\n\n'
+  + '- 搜过工作区所有文档、全部会话日志、记忆库与 mneme 归档；\n'
+  + '- 结果：P3-10 只出现在你这条消息里，P1-3 / P2-6 / P2-7 同时出现的唯一文档是 12-07 的鉴权加固方案，'
+  + '但那份只列了 P3-1，而且这三项在那里已标「已实施」。\n\n'
+  + '所以先确认口径再动手：'
+narrate('s-batch-01', preQuestion)
+pushEvent('s-batch-01', 'tool/call', { name: 'bash', callId: 'ctx-1', arguments: JSON.stringify({ command: 'rg -l "P3-10"' }) })
+const contextQuestion = makeQuestion('s-batch-01', [{
+  id: 'plan_source',
+  header: '确认清单来源',
+  question: 'P1-3 / P2-6 / P2-7 / P3-10 指的是哪份清单？',
+  options: [{ label: '鉴权加固方案' }, { label: '另一份连续编号的评审清单' }],
+}])
+await act(async () => { publishStatus('s-batch-01', contextQuestion) })
+await flush()
+await waitFor(() => cardFor('先讲清楚为什么再问我')?.getAttribute('data-status') === 'needs-input',
+  'the prose turn to block')
+const proseCard = cardFor('先讲清楚为什么再问我')
+const contextBlock = () => proseCard.querySelector('.db-context')
+expect(Boolean(contextBlock()), 'a blocked turn should show the prose it asked from')
+expect(contextBlock().textContent.includes('所以先确认口径再动手'),
+  'the context should carry the whole block, past the one-line summary the feed keeps')
+expect(contextBlock().textContent.includes('唯一文档是 12-07 的鉴权加固方案'),
+  'the middle of the prose must survive, not just its opening')
+expect(contextBlock().querySelector('.db-context-body').classList.contains('is-clamped'),
+  'a long block should start folded')
+await click([...contextBlock().querySelectorAll('button')].find(node => node.textContent === '展开'))
+expect(!contextBlock().querySelector('.db-context-body').classList.contains('is-clamped'),
+  '展开 should reveal the whole block')
+// The rows of the same turn stay readable while the question waits.
+expect(Boolean(proseCard.querySelector('.db-live-row')), 'the process feed should stay while the turn waits')
+expect(proseCard.querySelector('.db-live-now')?.textContent.includes('等你回答'),
+  'the feed should say it waits instead of pretending to think')
+// A quote can be taken from the context and carried into the answer.
+await selectIn(contextBlock().querySelector('.db-context-body .db-report-body'))
+await waitFor(() => Boolean(quotePill()), 'the quote action over the context block')
+await click(quotePill())
+await waitFor(() => Boolean(proseCard.querySelector('.db-q .db-quote-chip')), 'the context quote to land in the answer box')
+expect(button('提交回答').disabled === false, 'a quote from the context should count as an answer')
+await click(button('提交回答'))
+await waitFor(() => cardFor('先讲清楚为什么再问我')?.getAttribute('data-status') === 'done',
+  'the context question to finish')
+expect(!proseCard.querySelector('.db-context'), 'the context should give way to the answer once the turn ends')
+
 
 // 8. `#` also lists workspaces, and picking one defaults to a new session.
 await typeInto(composerTextarea(), '#b2b')

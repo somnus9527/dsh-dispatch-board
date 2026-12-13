@@ -714,6 +714,16 @@ const ANSWER_TAIL_MERGE_CHARS = 400
  */
 const ANSWER_TAIL_MERGE_MIN_PREVIOUS = 200
 
+/**
+ * Length, in characters, under which a waiting turn's newest prose block reads
+ * as a lead-in to the question rather than the reasoning behind it.
+ *
+ * A model that asks for a decision writes the body first and closes with one
+ * line ("所以先确认口径再动手："); the previous block is what the options refer
+ * to, so it joins the block the card puts above the question.
+ */
+const CONTEXT_LEADIN_CHARS = 120
+
 /** Live process rows kept per turn before the oldest is dropped from the view. */
 const LIVE_ROW_LIMIT = 300
 
@@ -897,7 +907,9 @@ const ZH: Dict = {
   liveResize: '拖动调整过程区高度（聚焦后 ↑/↓ 也可）',
   liveHidden: '前 {n} 条已省略',
   liveRunningTool: '正在执行 {name} · {elapsed}',
+  liveWaiting: '等你回答 · 已等 {elapsed}',
   needsInputHint: '会话在等你处理，点「打开会话」',
+  pendingContext: '上文',
   noOutput: '（本轮完成，没有文本输出）',
   turnNo: '第 {n} 轮',
   quoteAdd: '引用文本',
@@ -1312,7 +1324,9 @@ const EN: Dict = {
   liveResize: 'Drag to resize the process box (↑/↓ when focused)',
   liveHidden: '{n} earlier rows hidden',
   liveRunningTool: 'Running {name} · {elapsed}',
+  liveWaiting: 'Waiting for your answer · {elapsed}',
   needsInputHint: 'The session is waiting for you; open it to answer',
+  pendingContext: 'Context',
   noOutput: '(this turn finished with no text output)',
   turnNo: 'Turn {n}',
   quoteAdd: 'Quote text',
@@ -5700,6 +5714,37 @@ class Board {
   }
 
   /**
+   * Prose of a turn that waits on the user, for the card to show with the
+   * request.
+   *
+   * A waiting turn's text is folded by log sequence exactly like a finished
+   * one, but its answer is only assembled at `turn/end`; the process feed keeps
+   * one flattened line per step. This returns the newest block as written, plus
+   * the block before it when the newest is only a lead-in, so the person
+   * answering reads the reasoning the options refer to instead of the question
+   * alone. A Session reopened later refills the same map from the stream's
+   * replayed tail.
+   * @param thread - card owning the turn.
+   * @param turn - turn waiting on the user.
+   * @returns the prose to show, or an empty string when the turn wrote none.
+   */
+  pendingContext(thread: Thread, turn: Turn): string {
+    const parts = this.answerText.get(this.liveKey(thread, turn))
+    if (parts === undefined || parts.size === 0) return ''
+    const texts = [...parts.entries()]
+      .sort((left, right) => left[0] - right[0])
+      .map(([, text]) => text.trim())
+      .filter(text => text.length > 0)
+    const newest = texts.at(-1)
+    if (newest === undefined) return ''
+    const previous = texts.length > 1 ? texts.at(-2) : undefined
+    if (newest.length < CONTEXT_LEADIN_CHARS && previous !== undefined && previous.length > newest.length) {
+      return `${previous}\n\n${newest}`
+    }
+    return newest
+  }
+
+  /**
    * The turn a live event belongs to.
    *
    * A reopened stream replays earlier turns; the card's active turn alone would
@@ -7517,6 +7562,7 @@ const CSS = `
   animation: db-spin .9s linear infinite;
 }
 .db-live-now span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-live-now.is-waiting { color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary)); }
 .db-live-row.is-note { color: var(--dsw-alias-label-tertiary); }
 .db-live-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; }
 .db-live-dot {
@@ -8439,6 +8485,23 @@ const CSS = `
 .db-target-btn-meta { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; flex: none; }
 .db-caret { color: var(--dsw-alias-label-tertiary); font-size: 9px; flex: none; }
 .db-badge.is-quiet { color: var(--dsw-alias-label-tertiary); border-color: var(--dsw-alias-border-l1); max-width: 200px; }
+/* The prose a question was asked from: a plain surface, so it reads as the
+   turn's own text rather than as part of the question card below it. */
+.db-context {
+  margin-top: 9px;
+  padding: 7px 10px 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+  min-width: 0;
+}
+.db-context-head { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-context-title { font-weight: 600; letter-spacing: .02em; }
+.db-context-head .db-task-toggle { margin: 0; align-self: center; }
+.db-context-body { margin-top: 4px; min-width: 0; }
+.db-context-body.is-clamped { max-height: 140px; overflow: hidden; }
+.db-context-body .db-report-body { margin-top: 0; font-size: 12.5px; }
+.db-context-body .db-report-md > div { font-size: 12.5px; }
 .db-pending {
   margin-top: 9px;
   padding: 9px 11px;
@@ -9681,6 +9744,49 @@ function QuestionSteps(props: {
             {t('stepNext')}
           </button>
         )}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The prose a turn wrote just before the request it now waits on.
+ *
+ * A question's options usually refer to work the turn described in its own
+ * text — what it searched, which file it means, which clause it is asking
+ * about. That text is in the Session above the question card; here it sits
+ * above the card's own question, so the board can be answered without leaving
+ * it. Long blocks start folded and open on demand; the body is a quote source,
+ * so an excerpt can be carried into the answer.
+ * @param props.text - the turn's prose as written.
+ * @param props.t - locale lookup.
+ * @param props.onOpenFile - opens one file the prose names.
+ * @param props.onFileMenu - opens the "open with" menu for one of its files.
+ * @param props.onOpenLink - follows one http(s) link in the prose.
+ */
+function TurnContext(props: {
+  text: string
+  t: Locale
+  onOpenFile: (path: string, line?: number) => void
+  onFileMenu: (path: string, line: number | undefined, point: { x: number; y: number }) => void
+  onOpenLink: (href: string) => void
+}) {
+  const { text, t, onOpenFile, onFileMenu, onOpenLink } = props
+  const [open, setOpen] = useState(false)
+  const long = text.length > 260 || text.split('\n').length > 5
+  return (
+    <div className="db-context">
+      <div className="db-context-head">
+        <span className="db-context-title">{t('pendingContext')}</span>
+        <span className="db-spacer" />
+        {long ? (
+          <button type="button" className="db-task-toggle" onClick={() => setOpen(value => !value)}>
+            {open ? t('collapse') : t('expand')}
+          </button>
+        ) : null}
+      </div>
+      <div className={`db-context-body${long && !open ? ' is-clamped' : ''}`}>
+        <ReportBody text={text} t={t} onOpenFile={onOpenFile} onFileMenu={onFileMenu} onOpenLink={onOpenLink} />
       </div>
     </div>
   )
@@ -13528,10 +13634,11 @@ function liveScrollBehavior(): ScrollBehavior {
  * @param props.rev - revision of the rows, used to scroll after an append.
  * @param props.activityAt - moment the newest event landed; the thinking clock starts here.
  * @param props.anchor - turn start, used before the turn produced any event.
+ * @param props.waiting - the turn is parked on a request, so the status line says so.
  * @param props.t - locale lookup.
  */
-function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; activityAt?: number; anchor: number; board: Board; t: Locale }) {
-  const { rows, rev, dropped, activityAt, anchor, board, t } = props
+function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; activityAt?: number; anchor: number; waiting: boolean; board: Board; t: Locale }) {
+  const { rows, rev, dropped, activityAt, anchor, waiting, board, t } = props
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const pinnedRef = useRef(true)
   const hoverRef = useRef(false)
@@ -13693,7 +13800,7 @@ function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; 
           </div>
         </div>
       ) : null}
-      <LiveStatus rows={rows} activityAt={activityAt} anchor={anchor} t={t} />
+      <LiveStatus rows={rows} activityAt={activityAt} anchor={anchor} waiting={waiting} t={t} />
       {rows.length > 0 ? (
         <div
           className="db-live-resize"
@@ -13725,17 +13832,28 @@ function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; 
  *
  * A tool in flight names itself with its elapsed time; otherwise the model is
  * generating, and the clock restarts from the newest event so a long silence is
- * visible instead of an apparently frozen card.
+ * visible instead of an apparently frozen card. A turn parked on a request
+ * says it waits, with the time since its last event, instead of pretending to
+ * think.
  * @param props.rows - folded rows of the turn.
  * @param props.activityAt - moment the newest event landed.
  * @param props.anchor - turn start, used before any event.
+ * @param props.waiting - the turn is parked on a request the user must answer.
  * @param props.t - locale lookup.
  */
-function LiveStatus(props: { rows: ProcessRow[]; activityAt?: number; anchor: number; t: Locale }) {
-  const { rows, activityAt, anchor, t } = props
+function LiveStatus(props: { rows: ProcessRow[]; activityAt?: number; anchor: number; waiting: boolean; t: Locale }) {
+  const { rows, activityAt, anchor, waiting, t } = props
   useSecondTick(true)
   const running = rows.find(row => row.status === 'running')
   const since = running !== undefined ? running.startedAt : (activityAt ?? anchor)
+  if (waiting) {
+    return (
+      <div className="db-live-now is-waiting">
+        <span className="db-dot is-warn" />
+        <span>{t('liveWaiting', { elapsed: elapsedText(since) })}</span>
+      </div>
+    )
+  }
   return (
     <div className="db-live-now">
       <span className="db-spinner" />
@@ -14027,6 +14145,9 @@ function TurnBlock(props: {
   // starts next is presented as running even before its own event lands.
   const shown = shownStatus
   const live = board.processView(thread, turn)
+  // The prose a question refers to: the answer proper only exists after
+  // `turn/end`, so while the card waits it shows that block above the request.
+  const context = pending === undefined ? '' : board.pendingContext(thread, turn)
   // A retry turn names the turn it continues, so the card shows which one it
   // resumes instead of reading like a user-written follow-up.
   const resumed = turn.resumeOf === undefined
@@ -14067,9 +14188,7 @@ function TurnBlock(props: {
       ) : null}
 
       <div className="db-turn-answer">
-        {pending !== undefined ? (
-          <PendingBlock thread={thread} pending={pending} board={board} t={t} quoteSink={quoteSink} />
-        ) : elsewhere ? (
+        {pending !== undefined ? null : elsewhere ? (
           <div className="db-pending is-quiet">
             <div className="db-pending-head">
               <span className="db-dot is-warn" />
@@ -14100,9 +14219,27 @@ function TurnBlock(props: {
           </div>
         ) : null}
 
-        {shown === 'running' && turn.report === undefined
-          ? <LiveProcess rows={live.rows} rev={live.rev} dropped={live.dropped} anchor={turnAnchor(turn)} {...(live.activityAt === undefined ? {} : { activityAt: live.activityAt })} board={board} t={t} />
+        {/* A waiting turn keeps its process rows: the tools it already ran stay
+            readable while the question is open. Without rows the box would be a
+            status line under a card that already says it waits. */}
+        {turn.report === undefined && (shown === 'running' || (shown === 'needs-input' && live.rows.length > 0))
+          ? <LiveProcess waiting={shown === 'needs-input'} rows={live.rows} rev={live.rev} dropped={live.dropped} anchor={turnAnchor(turn)} {...(live.activityAt === undefined ? {} : { activityAt: live.activityAt })} board={board} t={t} />
           : null}
+
+        {pending !== undefined ? (
+          <>
+            {context === '' ? null : (
+              <TurnContext
+                text={context}
+                t={t}
+                onOpenFile={(path, line) => onPreviewFile(path, line, turn.changes)}
+                onFileMenu={(path, line, point) => onFileMenu(path, line, turn.changes, point)}
+                onOpenLink={onOpenLink}
+              />
+            )}
+            <PendingBlock thread={thread} pending={pending} board={board} t={t} quoteSink={quoteSink} />
+          </>
+        ) : null}
 
         {turn.report ? (
           <div className={`db-report${reportOpen ? '' : ' is-collapsed'}`}>

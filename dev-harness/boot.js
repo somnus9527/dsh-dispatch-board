@@ -257,6 +257,18 @@
     }
   }
 
+  // The prose the pending turn wrote before it asked: the board folds it from
+  // the Session's own events, so the fixture feeds it through the stream.
+  const pendingProse = [
+    '先在本地核对了一圈，避免改错地方：',
+    '',
+    '- 搜过工作区所有 markdown 文档、全部会话日志（含 zstd 压缩包，约 1GB）、`~/.dsh/memory` 与 mneme 库；',
+    '- 结果：`P3-10` 只出现在你这条消息里；`P1-3 / P2-6 / P2-7` 同时出现的唯一文档是 `docs/analysis/2026-12-07-auth-permission-hardening-plan.md`，但那份的 P3 只有一条 `P3-1`，而且这三项在那里已标「已实施」；',
+    '- 会话里也没有第二份带 `P3-10` 的清单。',
+    '',
+    '所以先确认口径再动手：',
+  ].join('\n')
+
   const question = pendingQuestion()
   const statuses = new Map([['s2', { pendingInteraction: question }]])
 
@@ -685,7 +697,19 @@
           // Fixture Sessions are not driven by a Host, so the stream only has
           // to open and stay quiet: the running card keeps its state.
           follow: async function* follow(request, signal) {
-            yield { type: 'snapshot', header: { id: request?.address?.sessionId }, cursor: 0, records: [], hasMore: false, projections: {} }
+            const sessionId = request?.address?.sessionId
+            const records = sessionId === 's2'
+              ? [{
+                  type: 'event',
+                  event: {
+                    type: 'assistant/message',
+                    seq: 2,
+                    time: Date.now() - minutes(4),
+                    data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: pendingProse }] } },
+                  },
+                }]
+              : []
+            yield { type: 'snapshot', header: { id: sessionId }, cursor: 0, records, hasMore: false, projections: {} }
             while (!signal?.aborted) await new Promise(resolve => setTimeout(resolve, 1000))
           },
           // Handoff reads a Session's log tail; two messages are enough to build
