@@ -9,7 +9,7 @@
  *
  * The panel is client-only. Tasks run in their own Host Sessions, so closing
  * the panel or the browser does not stop them; the board stores its ledger in
- * localStorage and reconciles a running entry with `session.wait` when the
+ * localStorage and reconciles a running entry from its Session log when the
  * page loads again.
  *
  * Every business call goes through the public Client remotes
@@ -25,6 +25,8 @@ import type { Browser } from './browser/index.ts'
 import { BrowserSlot, leaseWorkspace, useBrowserState, wantsSplit } from './browser/panel.tsx'
 import { CODE_BLOCKS, findRanges, paintMatches, revealRange } from './find.ts'
 import { pickActiveTurn } from './turn-rail.ts'
+import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
+import type { RecoveredOutcome } from './turn-recovery.ts'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -132,6 +134,20 @@ const QUEUE_POLL_MS = 2_500
 const SESSION_CONTINUE_WINDOW_MS = 30 * 60_000
 /** Pages the change lookup may read back before it says the window misses the turn. */
 const TURN_DIFF_MAX_PAGES = 12
+/**
+ * Pages one boot-time recovery may read back to a turn's own prompt.
+ *
+ * A card left `running` by a panel reload can sit far behind the log tail, so
+ * this budget is wider than the handoff reader's; running out of budget is
+ * reported as an incomplete read and never as a settled turn.
+ */
+const BOOT_TURN_SCAN_PAGES = 40
+/** How long a boot-time turn must look idle before the panel settles it. */
+const BOOT_IDLE_GRACE_MS = 3_000
+/** Events requested per page when one process row's body is read on demand. */
+const PROCESS_DETAIL_PAGE = 120
+/** Characters one opened row keeps and renders before it says the body was truncated. */
+const PROCESS_DETAIL_MAX_CHARS = 120_000
 /** Reconnect attempts for the event stream of one active card. */
 const FOLLOW_RETRIES = 3
 /** Fallback lifetime of the focus pulse: three 0.42s iterations, plus slack. */
@@ -332,7 +348,7 @@ interface SteeringLine {
 interface ProcessRow {
   /** Stable identity: the call id, or `note:<seq>` for a prose line. */
   id: string
-  kind: 'tool' | 'note'
+  kind: 'tool' | 'note' | 'context'
   /** Tool name; empty for a note. */
   name: string
   /** One-line detail: a command, path, pattern, or truncated prose. */
@@ -340,6 +356,14 @@ interface ProcessRow {
   status: 'running' | 'ok' | 'error'
   startedAt: number
   endedAt?: number
+  /** Log position of the tool call, used to read its body on demand. */
+  callSeq?: number
+  /** Log position of the tool result, once it arrives. */
+  resultSeq?: number
+  /** Log position of the message behind a note or context row. */
+  bodySeq?: number
+  /** What a readable non-tool row contains. */
+  body?: 'reasoning' | 'context'
 }
 
 /** Live rows of one running turn. */
@@ -352,6 +376,24 @@ interface TurnProcess {
   activityAt?: number
   /** Rows already dropped from the front of the view. */
   dropped: number
+}
+
+/** One process row's body, read from the Session log when it is opened. */
+interface ProcessBody {
+  input?: string
+  output?: string
+  text?: string
+  /** File diffs carried by one file-mutation result. */
+  diffs?: ProcessDiff[]
+  /** At least one section was cut at the display limit. */
+  truncated?: boolean
+}
+
+/** One file's before/after text, read from a tool result's metadata. */
+interface ProcessDiff {
+  path: string
+  oldText: string | null
+  newText: string
 }
 
 interface Thread {
@@ -712,27 +754,6 @@ const HANDOFF_FILE_COUNT = 20
 const HANDOFF_FILE_CHARS = 120
 
 /**
- * Answer-tail length, in characters, under which the turn's previous prose
- * block stays part of the answer.
- *
- * The loop ends on a tool-free message, but a model that delivers a file (or
- * answers a question) often writes the answer beside that last tool call and
- * closes with one short sentence. Treating only the closing sentence as the
- * answer loses the body; a body written before a tool call is long, while a
- * closing sentence is not, so the previous block joins an answer this short.
- */
-const ANSWER_TAIL_MERGE_CHARS = 400
-
-/**
- * Shortest earlier block that counts as an answer body rather than narration.
- *
- * Only a real body is worth keeping when the closing sentence is short; a
- * one-line lead-in ("Now the header markup:") that happens to be longer than a
- * terse sign-off must stay out of the reply.
- */
-const ANSWER_TAIL_MERGE_MIN_PREVIOUS = 200
-
-/**
  * Length, in characters, under which a waiting turn's newest prose block reads
  * as a lead-in to the question rather than the reasoning behind it.
  *
@@ -966,6 +987,81 @@ const ZH: Dict = {
   queuedHint: '正在创建会话…',
   runningHint: '已派发，等待结果',
   liveTitle: '过程',
+  processToolBash: '运行命令',
+  processToolRead: '读取',
+  processToolReadImage: '读取图片',
+  processToolWrite: '写入',
+  processToolEdit: '编辑',
+  processToolPatch: '应用补丁',
+  processToolSearch: '搜索文件内容',
+  processToolGlob: '查找文件',
+  processToolWebSearch: '网页搜索',
+  processToolWebFetch: '网页获取',
+  processToolCode: '代码',
+  processToolTodo: '更新任务清单',
+  processToolPresent: '展示',
+  processToolAsk: '提问',
+  processToolGeneric: '工具调用',
+  processToolSkill: '加载技能',
+  processToolGoalCreate: '创建目标',
+  processToolGoalView: '查看目标',
+  processToolGoalUpdate: '更新目标',
+  processToolScheduleCreate: '创建自动化任务',
+  processToolScheduleList: '查看自动化任务',
+  processToolScheduleView: '查看自动化任务详情',
+  processToolScheduleEdit: '编辑自动化任务',
+  processToolScheduleDelete: '删除自动化任务',
+  processToolScheduleUpdate: '修改自动化任务',
+  processToolCordisInspect: '查询 Cordis 环境',
+  processToolCordisRun: '运行 Cordis 插件',
+  processToolCordisStop: '停止 Cordis 插件',
+  processToolCordisRemove: '移除 Cordis 插件',
+  processToolWorkflow: '运行工作流',
+  processToolRalph: '运行循环工作流',
+  processToolReadEvent: '读取事件',
+  processToolSearchEvents: '搜索事件',
+  processToolTraceEvent: '追踪事件',
+  processToolSearchSessions: '搜索会话',
+  processToolTraceSession: '追踪会话',
+  processToolListModels: '查看可用模型',
+  processToolSubagent: '创建子智能体',
+  processToolListAgents: '查看子智能体',
+  processToolSendMessage: '发送消息',
+  processToolInterruptAgent: '中断智能体',
+  processToolWaitAgent: '等待子智能体',
+  processToolListJobs: '查看后台任务',
+  processToolReadJob: '读取任务输出',
+  processToolKillJob: '取消后台任务',
+  processToolOpenTerminal: '创建终端',
+  processToolReadTerminal: '读取终端',
+  processToolListTerminals: '查看终端',
+  processToolSignalTerminal: '发送终端信号',
+  processToolCloseTerminal: '关闭终端',
+  processToolLsp: '查询代码符号',
+  processToolFindDefinition: '查找定义',
+  processToolFindReferences: '查找引用',
+  processToolFindImplementation: '查找实现',
+  processToolSymbol: '查看符号信息',
+  processToolSpawnTeammate: '创建队友',
+  processToolTeamTaskCreate: '创建团队任务',
+  processToolTeamTaskGet: '读取团队任务',
+  processToolTeamTaskUpdate: '更新团队任务',
+  processToolTeamTaskList: '查看团队任务',
+  processTodoProgress: '{done}/{total} 已完成',
+  processTodoAdded: '新增 {n}',
+  processTodoUpdated: '更新 {n}',
+  processTodoRemoved: '移除 {n}',
+  processThink: '思考',
+  processContext: '上下文注入',
+  processDetailLoading: '正在读取详情…',
+  processDetailFailed: '详情不可用（会话日志里找不到这一步）',
+  processDetailTruncated: '内容过长，已截断',
+  processDetailCommand: '命令参数',
+  processDetailInput: '输入',
+  processDetailOutput: '输出',
+  processDetailPath: '路径',
+  processDetailUrl: 'URL',
+  processDetailQuery: '查询',
   liveTop: '滚动到顶部',
   livePageUp: '上滚一页',
   livePageDown: '下滚一页',
@@ -998,6 +1094,7 @@ const ZH: Dict = {
   cancelQueued: '取消排队',
   turnStopped: '（本轮已停止）',
   queueLost: '排队未执行（会话已不在运行）',
+  trackingLost: '面板重载后没追上这一轮的收尾；会话已空闲，结果请打开会话查看',
   turnFailed: '本轮出错',
   sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
   retryWhileRunning: '会话还在跑，重试会排在它后面；等它停下再重试。',
@@ -1434,6 +1531,81 @@ const EN: Dict = {
   queuedHint: 'Creating the session…',
   runningHint: 'Dispatched, waiting for the result',
   liveTitle: 'Process',
+  processToolBash: 'Run command',
+  processToolRead: 'Read',
+  processToolReadImage: 'Read image',
+  processToolWrite: 'Write',
+  processToolEdit: 'Edit',
+  processToolPatch: 'Apply patch',
+  processToolSearch: 'Search contents',
+  processToolGlob: 'Find files',
+  processToolWebSearch: 'Web search',
+  processToolWebFetch: 'Web fetch',
+  processToolCode: 'Code',
+  processToolTodo: 'Update to-do list',
+  processToolPresent: 'Present',
+  processToolAsk: 'Ask',
+  processToolGeneric: 'Tool call',
+  processToolSkill: 'Load skill',
+  processToolGoalCreate: 'Create goal',
+  processToolGoalView: 'View goal',
+  processToolGoalUpdate: 'Update goal',
+  processToolScheduleCreate: 'Create automation task',
+  processToolScheduleList: 'List automation tasks',
+  processToolScheduleView: 'View automation task',
+  processToolScheduleEdit: 'Edit automation task',
+  processToolScheduleDelete: 'Delete automation task',
+  processToolScheduleUpdate: 'Update automation task',
+  processToolCordisInspect: 'Inspect Cordis environment',
+  processToolCordisRun: 'Run Cordis plugin',
+  processToolCordisStop: 'Stop Cordis plugin',
+  processToolCordisRemove: 'Remove Cordis plugin',
+  processToolWorkflow: 'Run workflow',
+  processToolRalph: 'Run ralph loop',
+  processToolReadEvent: 'Read event',
+  processToolSearchEvents: 'Search events',
+  processToolTraceEvent: 'Trace event',
+  processToolSearchSessions: 'Search sessions',
+  processToolTraceSession: 'Trace session',
+  processToolListModels: 'List models',
+  processToolSubagent: 'Create subagent',
+  processToolListAgents: 'List subagents',
+  processToolSendMessage: 'Send message',
+  processToolInterruptAgent: 'Interrupt agent',
+  processToolWaitAgent: 'Wait for subagent',
+  processToolListJobs: 'List background jobs',
+  processToolReadJob: 'Read job output',
+  processToolKillJob: 'Cancel background job',
+  processToolOpenTerminal: 'Open terminal',
+  processToolReadTerminal: 'Read terminal',
+  processToolListTerminals: 'List terminals',
+  processToolSignalTerminal: 'Signal terminal',
+  processToolCloseTerminal: 'Close terminal',
+  processToolLsp: 'Inspect symbol',
+  processToolFindDefinition: 'Find definition',
+  processToolFindReferences: 'Find references',
+  processToolFindImplementation: 'Find implementation',
+  processToolSymbol: 'View symbol info',
+  processToolSpawnTeammate: 'Create teammate',
+  processToolTeamTaskCreate: 'Create team task',
+  processToolTeamTaskGet: 'Read team task',
+  processToolTeamTaskUpdate: 'Update team task',
+  processToolTeamTaskList: 'List team tasks',
+  processTodoProgress: '{done}/{total} completed',
+  processTodoAdded: '{n} added',
+  processTodoUpdated: '{n} updated',
+  processTodoRemoved: '{n} removed',
+  processThink: 'Thinking',
+  processContext: 'Context injection',
+  processDetailLoading: 'Loading details…',
+  processDetailFailed: 'Details unavailable (this step is not in the session log)',
+  processDetailTruncated: 'Content truncated',
+  processDetailCommand: 'Command',
+  processDetailInput: 'Input',
+  processDetailOutput: 'Output',
+  processDetailPath: 'Path',
+  processDetailUrl: 'URL',
+  processDetailQuery: 'Query',
   liveTop: 'Scroll to top',
   livePageUp: 'Page up',
   livePageDown: 'Page down',
@@ -1466,6 +1638,7 @@ const EN: Dict = {
   cancelQueued: 'Remove from queue',
   turnStopped: '(this turn was stopped)',
   queueLost: 'Never ran: the session is no longer running',
+  trackingLost: 'The panel reloaded before this turn ended; the session is idle, so open it to read the result',
   turnFailed: 'The turn failed',
   sessionContinuesNote: 'This turn failed, but its session is still working (in a turn this card did not dispatch); the card settles once the session goes idle.',
   retryWhileRunning: 'The session is still working, so a retry would queue behind it; retry once it goes idle.',
@@ -1981,6 +2154,287 @@ function assistantTextOf(event: any): string {
     .trim()
 }
 
+/** Prose and reasoning carried by one assistant message. */
+function assistantPartsOf(event: any): { text: string; reasoning: string } {
+  const content = event?.data?.message?.content
+  if (!Array.isArray(content)) return { text: '', reasoning: '' }
+  const text: string[] = []
+  const reasoning: string[] = []
+  for (const part of content) {
+    if (!part || typeof part.text !== 'string') continue
+    if (part.type === 'text') text.push(part.text)
+    else if (part.type === 'reasoning') reasoning.push(part.text)
+  }
+  return { text: text.join('\n').trim(), reasoning: reasoning.join('\n').trim() }
+}
+
+/** Tool name to the label the process row shows. */
+const TOOL_TITLE_KEYS: Record<string, string> = {
+  bash: 'processToolBash',
+  pwsh: 'processToolBash',
+  read: 'processToolRead',
+  read_image: 'processToolReadImage',
+  write: 'processToolWrite',
+  edit: 'processToolEdit',
+  apply_patch: 'processToolPatch',
+  grep: 'processToolSearch',
+  glob: 'processToolGlob',
+  web_search: 'processToolWebSearch',
+  web_fetch: 'processToolWebFetch',
+  run_code: 'processToolCode',
+  todo_write: 'processToolTodo',
+  present: 'processToolPresent',
+  ask_user_question: 'processToolAsk',
+  skill: 'processToolSkill',
+  create_goal: 'processToolGoalCreate',
+  get_goal: 'processToolGoalView',
+  update_goal: 'processToolGoalUpdate',
+  schedule_create: 'processToolScheduleCreate',
+  schedule_list: 'processToolScheduleList',
+  schedule_view: 'processToolScheduleView',
+  schedule_edit: 'processToolScheduleEdit',
+  schedule_delete: 'processToolScheduleDelete',
+  schedule_update: 'processToolScheduleUpdate',
+  cordis_package_inspect: 'processToolCordisInspect',
+  cordis_runtime_inspect: 'processToolCordisInspect',
+  cordis_run: 'processToolCordisRun',
+  cordis_stop: 'processToolCordisStop',
+  cordis_undefine: 'processToolCordisRemove',
+  workflow: 'processToolWorkflow',
+  ralph: 'processToolRalph',
+  session_event_read: 'processToolReadEvent',
+  session_event_search: 'processToolSearchEvents',
+  session_event_trace: 'processToolTraceEvent',
+  session_search: 'processToolSearchSessions',
+  session_trace: 'processToolTraceSession',
+  list_subagent_models: 'processToolListModels',
+  subagent: 'processToolSubagent',
+  list_agents: 'processToolListAgents',
+  send_message: 'processToolSendMessage',
+  interrupt_agent: 'processToolInterruptAgent',
+  wait_agent: 'processToolWaitAgent',
+  job_list: 'processToolListJobs',
+  job_output: 'processToolReadJob',
+  job_kill: 'processToolKillJob',
+  terminal_open: 'processToolOpenTerminal',
+  terminal_read: 'processToolReadTerminal',
+  terminal_list: 'processToolListTerminals',
+  terminal_signal: 'processToolSignalTerminal',
+  terminal_close: 'processToolCloseTerminal',
+  lsp: 'processToolLsp',
+  find_definition: 'processToolFindDefinition',
+  find_references: 'processToolFindReferences',
+  find_implementation: 'processToolFindImplementation',
+  hover_symbol: 'processToolSymbol',
+  spawn_teammate: 'processToolSpawnTeammate',
+  team_task_create: 'processToolTeamTaskCreate',
+  team_task_get: 'processToolTeamTaskGet',
+  team_task_update: 'processToolTeamTaskUpdate',
+  team_task_list: 'processToolTeamTaskList',
+}
+
+/** Label of one process row: a tool's Chinese title, or the note's own kind. */
+function processRowTitle(row: ProcessRow, t: Locale): string {
+  if (row.kind === 'tool') {
+    const key = TOOL_TITLE_KEYS[row.name]
+    if (key !== undefined) return t(key)
+    // An MCP or third-party tool name is not user-facing copy.
+    if (row.name.startsWith('mcp__') || row.name === '') return t('processToolGeneric')
+    return row.name
+  }
+  if (row.body === 'reasoning') return t('processThink')
+  if (row.body === 'context') return t('processContext')
+  return ''
+}
+
+/** Whether a row can open a body read from the Session log. */
+function processRowExpandable(row: ProcessRow): boolean {
+  return row.kind === 'tool' || row.body === 'reasoning' || row.body === 'context'
+}
+
+/** Label of one opened row's input section, chosen by the tool's argument kind. */
+function processInputLabel(row: ProcessRow, t: Locale): string {
+  if (row.kind !== 'tool') return t('processDetailInput')
+  if (row.name === 'bash' || row.name === 'pwsh') return t('processDetailCommand')
+  if (row.name === 'web_fetch') return t('processDetailUrl')
+  if (row.name === 'web_search' || row.name === 'grep' || row.name === 'glob') return t('processDetailQuery')
+  if (row.name === 'read' || row.name === 'read_image' || row.name === 'write'
+    || row.name === 'edit' || row.name === 'apply_patch') return t('processDetailPath')
+  return t('processDetailInput')
+}
+
+/** Text a user-role message carries, for a context row's body. */
+function userMessageTextOf(event: any): string {
+  const content = event?.data?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((part: any) => part && typeof part.text === 'string')
+    .map((part: any) => part.text)
+    .join('\n')
+    .trim()
+}
+
+/** Producer name of an injected context message, or its source kind. */
+function contextSourceSummary(source: any): string {
+  const candidates = [source?.producer?.name, source?.producer?.label, source?.name, source?.label, source?.kind]
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.length > 0) return value
+  }
+  return ''
+}
+
+/** Tool call arguments as readable text: a shell command, or pretty JSON. */
+function processCallInput(name: string, raw: any): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  let parsed: any
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return raw
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return raw
+  const text = (value: any): string | undefined => (typeof value === 'string' && value.length > 0 ? value : undefined)
+  if (name === 'bash' || name === 'pwsh') return text(parsed.command) ?? raw
+  if (name === 'read' || name === 'read_image' || name === 'write' || name === 'edit' || name === 'apply_patch') {
+    return text(parsed.file_path) ?? text(parsed.path) ?? raw
+  }
+  if (name === 'grep' || name === 'glob') return text(parsed.pattern) ?? text(parsed.query) ?? raw
+  if (name === 'web_fetch') return text(parsed.url) ?? raw
+  if (name === 'web_search') {
+    const queries = Array.isArray(parsed.queries)
+      ? parsed.queries.filter((query: any) => typeof query === 'string' && query.length > 0)
+      : []
+    if (queries.length > 0) return queries.join(', ')
+  }
+  return JSON.stringify(parsed, null, 2)
+}
+
+/** Text blocks of one tool result, for the row's output body. */
+function toolResultTextOf(event: any): string | undefined {
+  const content = event?.data?.message?.content
+  if (!Array.isArray(content)) return undefined
+  const text = content
+    .filter((part: any) => part && typeof part.text === 'string')
+    .map((part: any) => part.text)
+    .join('\n')
+    .trim()
+  return text.length > 0 ? text : undefined
+}
+
+/** Lines of one diff side, bounded so a huge write cannot freeze the panel. */
+const DIFF_LINE_LIMIT = 600
+/** Rows one diff renders before it says the comparison was cut. */
+const DIFF_ROW_LIMIT = 400
+
+/** Unified-ish row of one file comparison. */
+interface DiffRow {
+  kind: 'same' | 'add' | 'del'
+  text: string
+}
+
+function splitDiffLines(text: string): string[] {
+  return text.replace(/\r\n?/gu, '\n').split('\n')
+}
+
+/**
+ * Line diff of one file: the common head and tail stay, the changed middle
+ * becomes deletions followed by additions.
+ *
+ * The live panel needs a readable comparison, not a full Myers diff; keeping
+ * the unchanged edges makes a single edit read like the native card.
+ */
+function buildDiffRows(diff: ProcessDiff): { rows: DiffRow[]; truncated: boolean } {
+  const before = splitDiffLines(diff.oldText ?? '')
+  const after = splitDiffLines(diff.newText)
+  // A new file has no previous side: every line is an addition.
+  if (diff.oldText === null || diff.oldText === '') {
+    const rows = after.slice(0, DIFF_ROW_LIMIT).map(text => ({ kind: 'add' as const, text }))
+    return { rows, truncated: after.length > DIFF_ROW_LIMIT }
+  }
+  let head = 0
+  while (head < before.length && head < after.length && before[head] === after[head]) head += 1
+  let beforeEnd = before.length
+  let afterEnd = after.length
+  while (beforeEnd > head && afterEnd > head && before[beforeEnd - 1] === after[afterEnd - 1]) {
+    beforeEnd -= 1
+    afterEnd -= 1
+  }
+  const rows: DiffRow[] = []
+  let truncated = before.length > DIFF_LINE_LIMIT || after.length > DIFF_LINE_LIMIT
+  const push = (kind: DiffRow['kind'], text: string): void => {
+    if (rows.length >= DIFF_ROW_LIMIT) {
+      truncated = true
+      return
+    }
+    rows.push({ kind, text })
+  }
+  for (let index = 0; index < head; index += 1) push('same', before[index] as string)
+  for (let index = head; index < Math.min(beforeEnd, DIFF_LINE_LIMIT); index += 1) push('del', before[index] as string)
+  for (let index = head; index < Math.min(afterEnd, DIFF_LINE_LIMIT); index += 1) push('add', after[index] as string)
+  for (let index = beforeEnd; index < before.length && index - beforeEnd < DIFF_LINE_LIMIT; index += 1) {
+    push('same', before[index] as string)
+  }
+  return { rows, truncated }
+}
+
+/** File diffs one tool result carries, or the edit/write arguments' own pair. */
+function processDiffsFrom(result: any, call: any, name: string): ProcessDiff[] | undefined {
+  const diffs: ProcessDiff[] = []
+  const raw: any[] = Array.isArray(result?.data?.meta?.diffs) ? result.data.meta.diffs : []
+  for (const entry of raw) {
+    const path = typeof entry?.path === 'string' ? entry.path : ''
+    if (path === '' || typeof entry?.newText !== 'string') continue
+    diffs.push({
+      path,
+      oldText: typeof entry.oldText === 'string' ? entry.oldText : null,
+      newText: entry.newText,
+    })
+  }
+  if (diffs.length > 0) return diffs.slice(0, 5)
+  if (name !== 'write' && name !== 'edit') return undefined
+  let args: any
+  try {
+    args = typeof call?.data?.arguments === 'string' ? JSON.parse(call.data.arguments) : undefined
+  } catch {
+    return undefined
+  }
+  const path = typeof args?.file_path === 'string' ? args.file_path : typeof args?.path === 'string' ? args.path : ''
+  if (path === '') return undefined
+  if (name === 'write') {
+    const newText = typeof args?.content === 'string' ? args.content : typeof args?.file_text === 'string' ? args.file_text : ''
+    if (newText === '') return undefined
+    return [{ path, oldText: null, newText }]
+  }
+  const oldText = typeof args?.old_string === 'string' ? args.old_string : null
+  const newText = typeof args?.new_string === 'string' ? args.new_string : ''
+  if (newText === '') return undefined
+  return [{ path, oldText, newText }]
+}
+
+/** Bound one opened body before it is kept in component state. */
+function clipProcessBody(body: ProcessBody): ProcessBody {
+  let truncated = false
+  const clip = (value: string | undefined): string | undefined => {
+    if (value === undefined) return undefined
+    if (value.length <= PROCESS_DETAIL_MAX_CHARS) return value
+    truncated = true
+    return value.slice(0, PROCESS_DETAIL_MAX_CHARS)
+  }
+  return {
+    ...(body.input === undefined ? {} : { input: clip(body.input) }),
+    ...(body.output === undefined ? {} : { output: clip(body.output) }),
+    ...(body.text === undefined ? {} : { text: clip(body.text) }),
+    ...(body.diffs === undefined ? {} : {
+      diffs: body.diffs.map(diff => ({
+        path: diff.path,
+        oldText: diff.oldText === null ? null : clip(diff.oldText) ?? null,
+        newText: clip(diff.newText) ?? '',
+      })),
+    }),
+    ...(truncated ? { truncated: true } : {}),
+  }
+}
+
 /**
  * Collapse text to one display line of at most `limit` characters.
  * @param text - source text, possibly multi-line.
@@ -2016,6 +2470,17 @@ function redactSecrets(text: string): string {
  * @param raw - the call's arguments JSON string, as recorded.
  * @returns a short detail, or an empty string when the tool has none.
  */
+/** File paths named by a Codex-style apply_patch payload. */
+function patchFilePaths(patch: string): string[] {
+  const paths: string[] = []
+  for (const line of patch.split('\n')) {
+    const match = /^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/u.exec(line)
+      ?? /^\*\*\* Move to:\s*(.+)$/u.exec(line)
+    if (match?.[1] !== undefined && match[1].trim() !== '') paths.push(match[1].trim())
+  }
+  return paths
+}
+
 function toolCallDetail(name: string, raw: any): string {
   if (typeof raw !== 'string') return ''
   let args: any
@@ -2034,7 +2499,6 @@ function toolCallDetail(name: string, raw: any): string {
     case 'read':
     case 'write':
     case 'edit':
-    case 'apply_patch':
     case 'str_replace_editor':
       detail = pick(args.file_path) || pick(args.path)
       break
@@ -2055,11 +2519,61 @@ function toolCallDetail(name: string, raw: any): string {
     }
     case 'web_search': {
       const queries: any[] = Array.isArray(args.queries) ? args.queries : []
-      detail = pick(queries[0])
+      detail = queries.filter((query: any) => typeof query === 'string' && query !== '').join(', ')
       break
     }
     case 'web_fetch':
       detail = pick(args.url)
+      break
+    case 'apply_patch': {
+      // The tool's argument key is `input` (Codex-compatible), not `patch`.
+      const paths = patchFilePaths(pick(args.input) || pick(args.patch))
+      const first = paths[0] ?? ''
+      detail = paths.length > 1 ? `${first} +${paths.length - 1}` : first
+      break
+    }
+    case 'skill':
+      detail = pick(args.name)
+      break
+    case 'subagent':
+      detail = pick(args.description) || pick(args.agent) || pick(args.prompt)
+      break
+    case 'send_message':
+      detail = [pick(args.agent) || pick(args.to), pick(args.text) || pick(args.message)]
+        .filter(part => part !== '')
+        .map(part => oneLineText(part, 60))
+        .join(' · ')
+      break
+    case 'list_agents':
+    case 'wait_agent':
+    case 'interrupt_agent':
+      detail = pick(args.agent) || pick(args.agentId) || pick(args.name)
+      break
+    case 'run_code':
+      detail = pick(args.description) || pick(args.language)
+      break
+    case 'create_goal':
+    case 'get_goal':
+    case 'update_goal':
+      detail = pick(args.objective) || pick(args.action)
+      break
+    case 'schedule_create':
+    case 'schedule_list':
+    case 'schedule_view':
+    case 'schedule_edit':
+    case 'schedule_delete':
+    case 'schedule_update':
+      detail = pick(args.name) || pick(args.title) || pick(args.id)
+      break
+    case 'job_output':
+    case 'job_kill':
+      detail = pick(args.jobId) || pick(args.id)
+      break
+    case 'terminal_open':
+    case 'terminal_read':
+    case 'terminal_signal':
+    case 'terminal_close':
+      detail = pick(args.sessionId) || pick(args.command)
       break
     case 'todo_write':
       detail = Array.isArray(args.todos) ? String(args.todos.length) : ''
@@ -2068,7 +2582,13 @@ function toolCallDetail(name: string, raw: any): string {
       detail = pick(args.description)
       break
     default:
-      detail = ''
+      // Native's generic row shows the first non-empty string argument.
+      for (const value of Object.values(args)) {
+        if (typeof value === 'string' && value !== '') {
+          detail = value
+          break
+        }
+      }
   }
   return oneLineText(redactSecrets(detail), LIVE_SUMMARY_CHARS)
 }
@@ -2904,6 +3424,14 @@ class Board {
   /** Queue probes of cards whose prompts still wait in the Host inbox. */
   private readonly queuePolls = new Map<string, any>()
   private readonly inputPolls = new Map<string, any>()
+  /** Turns that were already in flight when the panel mounted, keyed by `threadId:turnId`. */
+  private readonly bootActiveTurns = new Set<string>()
+  /** Turns whose boot-time log scan is still running. */
+  private readonly recoveringTurns = new Set<string>()
+  /** Idle-settlement timers of boot-time turns, per card. */
+  private readonly idleTimers = new Map<string, number>()
+  /** Last todo list written per card, for the update row's change counts. */
+  private readonly todoLists = new Map<string, Array<{ content: string; status: string }>>()
   /** Card turn the latest owned `user/message` opened, per card; null when a foreign prompt did. */
   private readonly activeTurn = new Map<string, string | null>()
   /** Latest prompt position another client sent into the card's Session, per card. */
@@ -3826,6 +4354,10 @@ class Board {
       void this.loadPermissions()
       void this.loadAgents()
       this.resumeAll()
+      // A reload can drop a turn's ending before it is folded; recover what the
+      // Session log still holds, then let the idle guard settle the rest.
+      void this.reconcileBootTurns()
+      this.reconcileIdleTurns()
     }, 800)
   }
 
@@ -3847,6 +4379,7 @@ class Board {
       this.pendingUnsubscribe = observable.subscribe(() => {
         this.reconcilePending()
         this.reconcileSessionContinues()
+        this.reconcileIdleTurns()
       })
       this.reconcilePending()
       this.reconcileSessionContinues()
@@ -4548,17 +5081,21 @@ class Board {
   /**
    * Read a Session's tail back to (and past) one turn's first message.
    *
-   * The handoff reader stops at a fixed page budget; this one keeps going until
-   * it reaches `promptSeq`, with a larger budget, because the answer it feeds
-   * ("this turn changed nothing") must be a fact rather than a truncated guess.
+   * The caller owns the page budget: the handoff reader stops at its own, and
+   * boot-time recovery allows a wider scan back to the turn's prompt.
    * @param sessionId - Session whose log is read.
    * @param promptSeq - log position of the turn's first message; undefined reads the tail budget.
+   * @param maxPages - pages to read before the window is reported as incomplete.
    * @returns the events read, oldest first, and whether the window reached the turn.
    */
-  private async readTurnEvents(sessionId: string, promptSeq: number | undefined): Promise<{ events: any[]; complete: boolean }> {
+  private async readTurnEvents(
+    sessionId: string,
+    promptSeq: number | undefined,
+    maxPages = TURN_DIFF_MAX_PAGES,
+  ): Promise<{ events: any[]; complete: boolean }> {
     const collected: any[] = []
     let beforeSeq: number | undefined
-    for (let page = 0; page < TURN_DIFF_MAX_PAGES; page += 1) {
+    for (let page = 0; page < maxPages; page += 1) {
       const value = await this.call(() => this.ctx.remote.session.events({
         address: { kind: 'session', sessionId },
         ...(beforeSeq === undefined ? {} : { beforeSeq }),
@@ -4578,6 +5115,78 @@ class Board {
       beforeSeq = head
     }
     return { events: collected, complete: false }
+  }
+
+  /**
+   * Read one process row's body from its Session log.
+   *
+   * The live feed keeps only a one-line summary; the call's arguments and the
+   * result's text stay in the log and are fetched when the row is opened.
+   * @param thread - card owning the turn.
+   * @param row - process row whose body is opened.
+   * @returns the body, or null when the log no longer serves that step.
+   */
+  async readProcessBody(thread: Thread, row: ProcessRow): Promise<ProcessBody | null> {
+    const sessionId = thread.sessionId
+    const endSeq = row.resultSeq ?? row.callSeq ?? row.bodySeq
+    if (!sessionId || endSeq === undefined) return null
+    try {
+      const events = await this.readProcessEvents(sessionId, endSeq, row.callSeq)
+      const body = this.processBodyFrom(row, events)
+      return body === null ? null : clipProcessBody(body)
+    } catch {
+      return null
+    }
+  }
+
+  /** Page the log back from one step until its call (if needed) is in hand. */
+  private async readProcessEvents(sessionId: string, endSeq: number, needSeq?: number): Promise<any[]> {
+    const collected: any[] = []
+    let beforeSeq = endSeq + 1
+    for (let page = 0; page < 3; page += 1) {
+      const value = await this.call(() => this.ctx.remote.session.events({
+        address: { kind: 'session', sessionId },
+        beforeSeq,
+        maxMessages: PROCESS_DETAIL_PAGE,
+      }))
+      const records: any[] = Array.isArray(value?.records) ? value.records : []
+      const events = records.map((record: any) => record?.event).filter(Boolean)
+      if (events.length === 0) break
+      collected.unshift(...events)
+      const head = events[0]?.seq
+      if (typeof head !== 'number' || head <= 0) break
+      if (needSeq === undefined || head <= needSeq || value?.hasMore !== true) break
+      beforeSeq = head
+    }
+    return collected
+  }
+
+  /** Extract a row's expandable body from the events around it. */
+  private processBodyFrom(row: ProcessRow, events: readonly any[]): ProcessBody | null {
+    if (row.kind === 'tool') {
+      const call = events.find(event => event?.type === 'tool/call' && event.data?.callId === row.id)
+      const result = events.find(event => event?.type === 'tool/result' && event.data?.message?.toolCallId === row.id)
+      const input = call === undefined ? undefined : processCallInput(row.name, call.data?.arguments)
+      const output = result === undefined ? undefined : toolResultTextOf(result)
+      const diffs = result === undefined ? undefined : processDiffsFrom(result, call, row.name)
+      if (input === undefined && output === undefined && diffs === undefined) return null
+      return {
+        ...(input === undefined ? {} : { input }),
+        ...(output === undefined ? {} : { output }),
+        ...(diffs === undefined ? {} : { diffs }),
+      }
+    }
+    const event = events.find(candidate => candidate?.seq === row.bodySeq)
+    if (event === undefined) return null
+    if (row.body === 'reasoning') {
+      const parts = assistantPartsOf(event)
+      return parts.reasoning === '' ? null : { text: parts.reasoning }
+    }
+    if (row.body === 'context') {
+      const text = userMessageTextOf(event)
+      return text === '' ? null : { text }
+    }
+    return null
   }
 
   /** Pending interaction of one Session, when the Session UI reports one. */
@@ -4705,6 +5314,10 @@ class Board {
     this.queuePolls.clear()
     for (const timer of this.inputPolls.values()) window.clearTimeout(timer)
     this.inputPolls.clear()
+    for (const timer of this.idleTimers.values()) window.clearTimeout(timer)
+    this.idleTimers.clear()
+    this.bootActiveTurns.clear()
+    this.recoveringTurns.clear()
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
     if (this.errorTimer !== null) window.clearTimeout(this.errorTimer)
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer)
@@ -4743,11 +5356,208 @@ class Board {
       if (hasActiveTurn(thread)) this.ensureTracking(thread)
       if (thread.pendingKey !== undefined) this.pollInput(thread)
     }
+    // Recovery only covers turns this mount inherited: a turn started after the
+    // panel opened is tracked live and must not be settled by the boot guards.
+    this.bootActiveTurns.clear()
+    for (const thread of this.threads) {
+      for (const turn of thread.turns) {
+        if (turn.status === 'running' || turn.status === 'needs-input') {
+          this.bootActiveTurns.add(this.liveKey(thread, turn))
+        }
+      }
+    }
     // A stored continuation mark is only as good as the Session's own state:
     // one whose Session stopped while the page was away settles here.
     this.reconcileSessionContinues()
     this.emit()
     this.save()
+  }
+
+  /**
+   * Settle turns the previous panel left `running`, from their Session logs.
+   *
+   * Runs once per mount, for turns that were already in flight when the panel
+   * mounted. A conclusive `turn/end` closes the turn with its recorded answer;
+   * an unreadable or short log leaves it for the idle guard.
+   */
+  private async reconcileBootTurns(): Promise<void> {
+    if (this.disposed) return
+    const inherited: Array<{ thread: Thread; turn: Turn }> = []
+    for (const thread of this.threads) {
+      const turn = liveTurn(thread)
+      if (turn === undefined || !turnActive(turn)) continue
+      if (!this.bootActiveTurns.has(this.liveKey(thread, turn))) continue
+      inherited.push({ thread, turn })
+    }
+    await Promise.all(inherited.map(({ thread, turn }) => this.recoverBootTurn(thread, turn)))
+    // A scan that found no ending (or could not read the log) leaves the turn
+    // for the idle guard, which is scheduled only after the scan clears.
+    this.reconcileIdleTurns()
+  }
+
+  /**
+   * Fold one inherited turn's ending from its log, when the log holds it.
+   * @param thread - card owning the turn.
+   * @param turn - inherited turn left active by the previous panel.
+   */
+  private async recoverBootTurn(thread: Thread, turn: Turn): Promise<void> {
+    const sessionId = thread.sessionId
+    if (!sessionId || turn.promptSeq === undefined) return
+    // A turn parked on a request has not ended; its pending box owns the card.
+    if (turn.status === 'needs-input' && this.pendingOf(sessionId) !== undefined) return
+    const key = this.liveKey(thread, turn)
+    if (this.recoveringTurns.has(key)) return
+    this.recoveringTurns.add(key)
+    try {
+      const { events, complete } = await this.readTurnEvents(sessionId, turn.promptSeq, BOOT_TURN_SCAN_PAGES)
+      if (!complete || this.disposed || !turnActive(turn)) return
+      const outcome = recoverTurnOutcome(turn, events, assistantTextOf)
+      if (outcome === undefined) return
+      // A live event may have closed the turn while the log was read.
+      if (!turnActive(turn)) return
+      this.settleTurnFromOutcome(thread, turn, outcome)
+    } catch {
+      // The log is unavailable; the idle guard settles the card instead.
+    } finally {
+      this.recoveringTurns.delete(key)
+    }
+  }
+
+  /**
+   * Settle an inherited turn whose Session is idle and whose ending never
+   * arrived, so a reload cannot leave a card counting forever.
+   *
+   * Only a turn that was in flight at mount is eligible, and only after the
+   * Session has looked idle across a grace period with no pending request and
+   * no queued prompt; turns started after mount are tracked live and skipped.
+   */
+  private reconcileIdleTurns(): void {
+    if (this.disposed) return
+    for (const thread of this.threads) {
+      const turn = liveTurn(thread)
+      const sessionId = thread.sessionId
+      if (turn === undefined || turn.status !== 'running' || sessionId === undefined
+        || !this.bootActiveTurns.has(this.liveKey(thread, turn))
+        || this.recoveringTurns.has(this.liveKey(thread, turn))
+        || this.sessionRunning(sessionId)
+        || this.pendingOf(sessionId) !== undefined
+        || hasQueuedTurn(thread)) {
+        this.clearIdleTimer(thread)
+        continue
+      }
+      this.scheduleIdleSettle(thread, turn)
+    }
+  }
+
+  /** Arm one card's idle settlement, re-checking every condition when it fires. */
+  private scheduleIdleSettle(thread: Thread, turn: Turn): void {
+    if (this.idleTimers.has(thread.id)) return
+    const timer = window.setTimeout(() => {
+      this.idleTimers.delete(thread.id)
+      if (this.disposed) return
+      void this.settleIfIdle(thread, turn)
+    }, BOOT_IDLE_GRACE_MS)
+    this.idleTimers.set(thread.id, timer)
+  }
+
+  /**
+   * Settle one inherited turn once its Session is provably idle.
+   *
+   * The Session UI status table is the first read; a Session it does not know
+   * (one that was closed) is asked directly before silence is treated as idle.
+   * @param thread - card owning the turn.
+   * @param turn - inherited turn whose ending was not folded.
+   */
+  private async settleIfIdle(thread: Thread, turn: Turn): Promise<void> {
+    const sessionId = thread.sessionId
+    const current = liveTurn(thread)
+    if (this.disposed || current === undefined || current.id !== turn.id || sessionId === undefined) return
+    if (!turnActive(current) || !this.bootActiveTurns.has(this.liveKey(thread, current))) return
+    if (this.recoveringTurns.has(this.liveKey(thread, current))) return
+    if (this.sessionRunning(sessionId) || this.pendingOf(sessionId) !== undefined || hasQueuedTurn(thread)) return
+    if (!this.statusKnown(sessionId)) {
+      let running = true
+      try {
+        const state = await this.call(() => this.ctx.remote.session.state({ sessionId }))
+        running = state?.running === true
+      } catch {
+        // A Session the Host no longer serves cannot still be running here.
+        running = false
+      }
+      if (running) return
+      // The await may have let a live event close the turn or start another.
+      const latest = liveTurn(thread)
+      if (this.disposed || latest === undefined || latest.id !== turn.id || !turnActive(latest)) return
+    }
+    this.settleIdleTurn(thread, current)
+  }
+
+  private clearIdleTimer(thread: Thread): void {
+    const timer = this.idleTimers.get(thread.id)
+    if (timer === undefined) return
+    window.clearTimeout(timer)
+    this.idleTimers.delete(thread.id)
+  }
+
+  /** Whether the Session UI has a status row for this Session (unknown is not idle). */
+  private statusKnown(sessionId: string): boolean {
+    try {
+      const table = this.statusTable()?.getSnapshot?.()
+      return table?.has?.(sessionId) === true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Close an inherited turn from a conclusive log ending.
+   * @param thread - card owning the turn.
+   * @param turn - inherited turn.
+   * @param outcome - reason, answer and end time read from the log.
+   */
+  private settleTurnFromOutcome(thread: Thread, turn: Turn, outcome: RecoveredOutcome): void {
+    this.forgetLive(thread, turn)
+    turn.endReason = outcome.reason
+    turn.endedAt = outcome.endedAt
+    if (outcome.reason === 'aborted') {
+      turn.status = 'stopped'
+      if (outcome.answer.length > 0) turn.report = outcome.answer
+    } else if (outcome.reason === 'error') {
+      turn.status = 'failed'
+      if (outcome.answer.length > 0) turn.report = outcome.answer
+      turn.error = outcome.error ?? this.ctx.locale.bind(NS)('turnFailed')
+    } else {
+      turn.status = 'done'
+      turn.report = outcome.answer.length > 0 ? outcome.answer : this.ctx.locale.bind(NS)('noOutput')
+    }
+    if (turn.status !== 'stopped' && !this.panelOpen) this.unread += 1
+    this.activeTurn.delete(thread.id)
+    thread.updatedAt = Date.now()
+    this.bootActiveTurns.delete(this.liveKey(thread, turn))
+    this.emit()
+    this.save()
+    this.reconcileSessionContinues()
+    if (!hasActiveTurn(thread)) this.releaseTracking(thread)
+    else this.ensureQueuePoll(thread)
+  }
+
+  /**
+   * Settle a boot-time turn whose Session is idle and whose ending was lost.
+   * @param thread - card owning the turn.
+   * @param turn - inherited running turn.
+   */
+  private settleIdleTurn(thread: Thread, turn: Turn): void {
+    this.forgetLive(thread, turn)
+    turn.status = 'stopped'
+    turn.error = this.ctx.locale.bind(NS)('trackingLost')
+    turn.endedAt = Date.now()
+    this.activeTurn.delete(thread.id)
+    thread.updatedAt = Date.now()
+    this.bootActiveTurns.delete(this.liveKey(thread, turn))
+    this.emit()
+    this.save()
+    this.reconcileSessionContinues()
+    if (!hasActiveTurn(thread)) this.releaseTracking(thread)
   }
 
   // -- workspace/session helpers -----------------------------------------
@@ -6259,13 +7069,66 @@ class Board {
       id: callId,
       kind: 'tool',
       name,
-      summary: toolCallDetail(name, data.arguments),
+      summary: name === 'todo_write' ? this.todoCallSummary(thread, data.arguments) : toolCallDetail(name, data.arguments),
       status: 'running',
       startedAt: typeof event.time === 'number' ? event.time : Date.now(),
+      ...(typeof event.seq === 'number' ? { callSeq: event.seq } : {}),
     })
     state.activityAt = typeof event.time === 'number' ? event.time : Date.now()
     this.liveRev += 1
     this.emit()
+  }
+
+  /**
+   * Summary of one `todo_write` call: progress, the active item, and how the
+   * list changed since this card's previous write.
+   * @param thread - card owning the turn.
+   * @param raw - the call's raw arguments.
+   * @returns one bounded summary line.
+   */
+  private todoCallSummary(thread: Thread, raw: any): string {
+    let args: any
+    try {
+      args = typeof raw === 'string' ? JSON.parse(raw) : undefined
+    } catch {
+      return toolCallDetail('todo_write', raw)
+    }
+    const items = Array.isArray(args?.todos) ? args.todos.filter((item: any) => item !== null && typeof item === 'object') : []
+    if (items.length === 0) return toolCallDetail('todo_write', raw)
+    const current = items
+      .map((item: any) => ({
+        content: typeof item.content === 'string' ? item.content.trim() : '',
+        status: typeof item.status === 'string' ? item.status : 'pending',
+      }))
+      .filter((item: { content: string }) => item.content !== '')
+    if (current.length === 0) return toolCallDetail('todo_write', raw)
+    const t = this.ctx.locale.bind(NS)
+    const done = current.filter((item: { status: string }) => item.status === 'completed').length
+    const active = current.find((item: { status: string }) => item.status === 'in_progress')
+    const progress = t('processTodoProgress', { done, total: current.length })
+    const head = active === undefined ? progress : `${progress} · ${oneLineText(active.content, 60)}`
+    const previous = this.todoLists.get(thread.id)
+    const changes: string[] = []
+    if (previous !== undefined && previous.length > 0) {
+      const before = new Map(previous.map(item => [item.content, item.status]))
+      const seen = new Set<string>()
+      let added = 0
+      let updated = 0
+      for (const item of current) {
+        seen.add(item.content)
+        const old = before.get(item.content)
+        if (old === undefined) added += 1
+        else if (old !== item.status) updated += 1
+      }
+      let removed = 0
+      for (const item of previous) if (!seen.has(item.content)) removed += 1
+      if (added > 0) changes.push(t('processTodoAdded', { n: added }))
+      if (updated > 0) changes.push(t('processTodoUpdated', { n: updated }))
+      if (removed > 0) changes.push(t('processTodoRemoved', { n: removed }))
+    }
+    this.todoLists.set(thread.id, current)
+    const suffix = changes.length > 0 ? ` · ${changes.join(' · ')}` : ''
+    return oneLineText(`${head}${suffix}`, LIVE_SUMMARY_CHARS * 2)
   }
 
   /** Settle the feed row one `tool/result` answers. */
@@ -6289,6 +7152,17 @@ class Board {
     if (row === undefined) return
     row.status = data.message?.isError === true ? 'error' : 'ok'
     row.endedAt = typeof event.time === 'number' ? event.time : Date.now()
+    if (typeof event.seq === 'number') row.resultSeq = event.seq
+    // A patch or file mutation may only name its files in the result metadata;
+    // fill an empty summary from there so the row still says what it touched.
+    if (row.kind === 'tool' && row.summary === '') {
+      const diffs: any[] = Array.isArray(data.meta?.diffs) ? data.meta.diffs : []
+      const paths = [...new Set(diffs.map(diff => (typeof diff?.path === 'string' ? diff.path : '')))]
+        .filter(path => path !== '')
+      if (paths.length > 0) {
+        row.summary = oneLineText(paths.length > 1 ? `${paths[0]} +${paths.length - 1}` : paths[0], LIVE_SUMMARY_CHARS)
+      }
+    }
     state.activityAt = row.endedAt
     state.rev += 1
     this.liveRev += 1
@@ -6334,6 +7208,61 @@ class Board {
     this.emit()
   }
 
+  /** Fold one assistant message: its reasoning line, then its prose line. */
+  private foldAssistantMessage(thread: Thread, event: any): void {
+    const parts = assistantPartsOf(event)
+    if (parts.reasoning !== '') this.foldReasoning(thread, event, parts.reasoning)
+    if (parts.text !== '') this.foldAnswerText(thread, event)
+  }
+
+  /** Append the "思考" row of one assistant message, readable on demand. */
+  private foldReasoning(thread: Thread, event: any, reasoning: string): void {
+    const turn = this.turnOfLiveEvent(thread, event)
+    if (turn === undefined || !turnActive(turn)) return
+    const seq = typeof event.seq === 'number' ? event.seq : -1
+    const state = this.processOf(thread, turn)
+    const id = `note:r:${seq >= 0 ? seq : `x${state.rows.length}`}`
+    if (state.byId.has(id)) return
+    this.appendProcessRow(state, {
+      id,
+      kind: 'note',
+      name: '',
+      summary: oneLineText(reasoning, LIVE_SUMMARY_CHARS * 2),
+      status: 'ok',
+      startedAt: typeof event.time === 'number' ? event.time : Date.now(),
+      ...(seq >= 0 ? { bodySeq: seq } : {}),
+      body: 'reasoning',
+    })
+    state.activityAt = typeof event.time === 'number' ? event.time : Date.now()
+    this.liveRev += 1
+    this.emit()
+  }
+
+  /** Append one injected-context row of the running turn. */
+  private foldContextRow(thread: Thread, event: any): void {
+    const turn = liveTurn(thread)
+    const seq = typeof event.seq === 'number' ? event.seq : -1
+    if (turn === undefined || !turnActive(turn) || seq < 0) return
+    const state = this.processOf(thread, turn)
+    const id = `ctx:${seq}`
+    if (state.byId.has(id)) return
+    const text = userMessageTextOf(event)
+    const source = contextSourceSummary(event.data?.source)
+    this.appendProcessRow(state, {
+      id,
+      kind: 'context',
+      name: '',
+      summary: source !== '' ? source : oneLineText(text, LIVE_SUMMARY_CHARS * 2),
+      status: 'ok',
+      startedAt: typeof event.time === 'number' ? event.time : Date.now(),
+      bodySeq: seq,
+      body: 'context',
+    })
+    state.activityAt = typeof event.time === 'number' ? event.time : Date.now()
+    this.liveRev += 1
+    this.emit()
+  }
+
   /**
    * Answer text of one turn from its folded prose.
    *
@@ -6346,18 +7275,7 @@ class Board {
   private collectAnswer(thread: Thread, turn: Turn): string {
     const parts = this.answerText.get(this.liveKey(thread, turn))
     if (parts === undefined || parts.size === 0) return ''
-    const texts = [...parts.entries()]
-      .sort((left, right) => left[0] - right[0])
-      .map(([, text]) => text.trim())
-      .filter(text => text.length > 0)
-    const tail = texts.at(-1)
-    if (tail === undefined) return ''
-    const previous = texts.length > 1 ? texts.at(-2) : undefined
-    if (tail.length < ANSWER_TAIL_MERGE_CHARS && previous !== undefined
-      && previous.length >= ANSWER_TAIL_MERGE_MIN_PREVIOUS && previous.length > tail.length) {
-      return `${previous}\n\n${tail}`
-    }
-    return tail
+    return answerFromBlocks(parts)
   }
 
   /** Drop one turn's transient feed and answer state. */
@@ -6407,6 +7325,9 @@ class Board {
         if (source?.kind === 'user') {
           this.activeTurn.set(thread.id, null)
           if (typeof event.seq === 'number') this.foreignPrompt.set(thread.id, event.seq)
+        } else {
+          // Injected context is part of the turn's process, not a user prompt.
+          this.foldContextRow(thread, event)
         }
         return
       }
@@ -6441,7 +7362,7 @@ class Board {
       return
     }
     if (event.type === 'assistant/message') {
-      this.foldAnswerText(thread, event)
+      this.foldAssistantMessage(thread, event)
       return
     }
     if (event.type === 'workspace/changes') {
@@ -8311,22 +9232,90 @@ const CSS = `
 .db-live-dot.is-running { background: var(--dsw-alias-state-business-primary); animation: db-live-pulse 1.2s ease-in-out infinite; }
 .db-live-dot.is-ok { background: var(--dsw-alias-state-success-primary); }
 .db-live-dot.is-error { background: var(--dsw-alias-state-error-primary); }
+.db-live-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.db-live-icon.is-running { color: var(--dsw-alias-state-business-primary); }
+.db-live-icon.is-ok { color: var(--dsw-alias-state-success-primary); }
+.db-live-icon.is-error { color: var(--dsw-alias-state-error-primary); }
 @keyframes db-live-pulse { 50% { opacity: .35 } }
 @media (prefers-reduced-motion: reduce) {
   .db-live-dot.is-running { animation: none; }
 }
 .db-live-name {
   flex: none;
-  max-width: 88px;
+  max-width: 96px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--dsw-alias-label-primary);
-  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11px;
 }
 .db-live-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-live-time { flex: none; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; font-size: 10.5px; }
+.db-live-row:is(button) {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  font-family: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-live-row:is(button):hover { background: var(--dsw-alias-interactive-bg-hover); }
+.db-live-row:is(button):focus-visible { outline: 1px solid var(--dsw-alias-state-business-primary); outline-offset: -1px; }
+.db-live-chevron { flex: none; opacity: .45; transition: transform .14s ease, opacity .14s ease; }
+.db-live-row:hover .db-live-chevron { opacity: .9; }
+.db-live-chevron.is-open { transform: rotate(180deg); }
+.db-live-entry { display: flex; flex-direction: column; min-width: 0; }
+.db-live-detail {
+  margin: 2px 0 6px 13px;
+  padding: 2px 0 2px 8px;
+  border-left: 2px solid var(--dsw-alias-border-l2);
+}
+.db-live-detail-block + .db-live-detail-block { margin-top: 7px; }
+.db-live-detail-label {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10.5px;
+  line-height: 15px;
+}
+.db-live-detail-text {
+  margin: 3px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.db-live-detail-note { margin-top: 4px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-live-diff {
+  margin-top: 6px;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-2);
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.db-live-diff .db-diff-head { padding: 4px 8px; }
+.db-live-diff-rows { max-height: 220px; overflow: auto; padding: 2px 0; }
+.db-live-diff-rows .db-diff-row { padding: 0 8px; }
 .db-report {
   margin-top: 10px;
   border-top: 1px dashed var(--dsw-alias-border-l2);
@@ -10002,6 +10991,9 @@ interface QuoteChipProps {
   removal?: { label: string; onRemove: () => void } | undefined
 }
 
+/** One current-color glyph from the shell's icon sprite. */
+type PrimitiveIcon = React.ComponentType<{ size?: number; className?: string }>
+
 interface PlatformPrimitives {
   MarkdownText?: MarkdownTextComponent
   /** Scopes Markdown navigation: file paths and links reach the card's own viewer. */
@@ -10011,6 +11003,32 @@ interface PlatformPrimitives {
   languageForPath?: (path: string) => string | undefined
   QuotePreview?: React.ComponentType<QuoteChipProps>
   formatQuoteText?: (text: string) => string
+  IconApiOutlineRegular?: PrimitiveIcon
+  IconBrowseOutlineRegular?: PrimitiveIcon
+  IconEditOutlineRegular?: PrimitiveIcon
+  IconSearchOutlineRegular?: PrimitiveIcon
+  IconGlobeOutlineRegular?: PrimitiveIcon
+  IconChecklistOutlineRegular?: PrimitiveIcon
+  IconSkillOutlineRegular?: PrimitiveIcon
+  IconThinkOutlineRegular?: PrimitiveIcon
+  IconContextInjectionOutlineRegular?: PrimitiveIcon
+  IconQuestionOutlineRegular?: PrimitiveIcon
+  IconDeliverDocRegular?: PrimitiveIcon
+  IconCodeOutlineRegular?: PrimitiveIcon
+  IconAgentPresetOutlineRegular?: PrimitiveIcon
+  IconUsersOutlineRegular?: PrimitiveIcon
+  IconSendOutlineRegular?: PrimitiveIcon
+  IconPauseOutlineRegular?: PrimitiveIcon
+  IconPlayOutlineRegular?: PrimitiveIcon
+  IconQueueOutlineRegular?: PrimitiveIcon
+  IconStopFillRegular?: PrimitiveIcon
+  IconAlarmClockOutlineRegular?: PrimitiveIcon
+  IconGoalOutlineRegular?: PrimitiveIcon
+  IconPlanOutlineRegular?: PrimitiveIcon
+  IconRefreshOutlineRegular?: PrimitiveIcon
+  IconCordisPluginOutlineRegular?: PrimitiveIcon
+  IconBranchOutlineRegular?: PrimitiveIcon
+  IconSparkleRegular?: PrimitiveIcon
 }
 
 /**
@@ -10032,6 +11050,110 @@ const MarkdownText: MarkdownTextComponent | null = primitives?.MarkdownText ?? n
 const MarkdownDelegateProvider = primitives?.MarkdownDelegateProvider ?? null
 const CodeBlock = primitives?.CodeBlock ?? null
 const languageForPath = primitives?.languageForPath ?? null
+
+/**
+ * Native tool glyph of one process row.
+ *
+ * The shell's icon set ships with the platform module the card already loads;
+ * a deployment without it (or an unknown tool) falls back to the status dot.
+ * @param row - process row to label.
+ * @returns the glyph, or undefined when none is available.
+ */
+function processRowIcon(row: ProcessRow): PrimitiveIcon | undefined {
+  if (row.kind === 'tool') {
+    switch (row.name) {
+      case 'bash':
+      case 'pwsh':
+        return primitives?.IconApiOutlineRegular
+      case 'read':
+      case 'read_image':
+      case 'web_fetch':
+        return primitives?.IconBrowseOutlineRegular
+      case 'write':
+      case 'edit':
+      case 'apply_patch':
+        return primitives?.IconEditOutlineRegular
+      case 'grep':
+      case 'glob':
+        return primitives?.IconSearchOutlineRegular
+      case 'web_search':
+        return primitives?.IconGlobeOutlineRegular
+      case 'todo_write':
+        return primitives?.IconChecklistOutlineRegular
+      case 'skill':
+        return primitives?.IconSkillOutlineRegular
+      case 'ask_user_question':
+        return primitives?.IconQuestionOutlineRegular
+      case 'present':
+        return primitives?.IconDeliverDocRegular
+      case 'run_code':
+      case 'lsp':
+      case 'find_definition':
+      case 'find_references':
+      case 'find_implementation':
+        return primitives?.IconCodeOutlineRegular
+      case 'subagent':
+        return primitives?.IconAgentPresetOutlineRegular
+      case 'list_agents':
+      case 'spawn_teammate':
+      case 'team_task_create':
+      case 'team_task_get':
+      case 'team_task_update':
+      case 'team_task_list':
+        return primitives?.IconUsersOutlineRegular
+      case 'send_message':
+        return primitives?.IconSendOutlineRegular
+      case 'wait_agent':
+      case 'interrupt_agent':
+        return primitives?.IconPauseOutlineRegular
+      case 'job_list':
+        return primitives?.IconPlayOutlineRegular
+      case 'job_output':
+        return primitives?.IconQueueOutlineRegular
+      case 'job_kill':
+        return primitives?.IconStopFillRegular
+      case 'terminal_open':
+      case 'terminal_read':
+      case 'terminal_signal':
+      case 'terminal_close':
+        return primitives?.IconCodeOutlineRegular
+      case 'schedule_create':
+      case 'schedule_list':
+      case 'schedule_view':
+      case 'schedule_edit':
+      case 'schedule_delete':
+      case 'schedule_update':
+        return primitives?.IconAlarmClockOutlineRegular
+      case 'create_goal':
+      case 'get_goal':
+      case 'update_goal':
+        return primitives?.IconGoalOutlineRegular
+      case 'workflow':
+        return primitives?.IconPlanOutlineRegular
+      case 'ralph':
+        return primitives?.IconRefreshOutlineRegular
+      case 'cordis_package_inspect':
+      case 'cordis_runtime_inspect':
+      case 'cordis_run':
+      case 'cordis_stop':
+      case 'cordis_undefine':
+        return primitives?.IconCordisPluginOutlineRegular
+      case 'session_search':
+      case 'session_event_search':
+        return primitives?.IconSearchOutlineRegular
+      case 'session_trace':
+      case 'session_event_trace':
+        return primitives?.IconBranchOutlineRegular
+      case 'session_event_read':
+        return primitives?.IconBrowseOutlineRegular
+      default:
+        return primitives?.IconSparkleRegular
+    }
+  }
+  if (row.body === 'reasoning') return primitives?.IconThinkOutlineRegular
+  if (row.body === 'context') return primitives?.IconContextInjectionOutlineRegular
+  return undefined
+}
 
 /**
  * Project selected text as one Markdown blockquote, per line.
@@ -14594,6 +15716,39 @@ function preferredScrollBehavior(): ScrollBehavior {
   }
 }
 
+/** One section of an opened process row: an input, an output, or prose. */
+function ProcessDetailBlock(props: { label?: string; text: string }) {
+  const { label, text } = props
+  return (
+    <div className="db-live-detail-block">
+      {label === undefined ? null : <div className="db-live-detail-label">{label}</div>}
+      <pre className="db-live-detail-text">{text}</pre>
+    </div>
+  )
+}
+
+/** One file comparison of an opened file-mutation row. */
+function ProcessDiffBlock(props: { diff: ProcessDiff; t: Locale }) {
+  const { diff, t } = props
+  const { rows, truncated } = buildDiffRows(diff)
+  return (
+    <div className="db-live-diff">
+      <div className="db-diff-head">
+        <span title={diff.path}>{diff.path}</span>
+      </div>
+      <div className="db-live-diff-rows">
+        {rows.map((row, index) => (
+          <div className={`db-diff-row is-${row.kind}`} key={index}>
+            <span className="db-diff-mark" aria-hidden>{row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ' '}</span>
+            <span className="db-diff-text">{row.text}</span>
+          </div>
+        ))}
+      </div>
+      {truncated ? <div className="db-live-detail-note">{t('processDetailTruncated')}</div> : null}
+    </div>
+  )
+}
+
 /**
  * Live process feed of a running turn.
  *
@@ -14609,15 +15764,70 @@ function preferredScrollBehavior(): ScrollBehavior {
  * @param props.activityAt - moment the newest event landed; the thinking clock starts here.
  * @param props.anchor - turn start, used before the turn produced any event.
  * @param props.waiting - the turn is parked on a request, so the status line says so.
+ * @param props.thread - card owning the turn, used to read a row's body.
  * @param props.t - locale lookup.
  */
-function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; activityAt?: number; anchor: number; waiting: boolean; board: Board; t: Locale }) {
-  const { rows, rev, dropped, activityAt, anchor, waiting, board, t } = props
+function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; activityAt?: number; anchor: number; waiting: boolean; thread: Thread; board: Board; t: Locale }) {
+  const { rows, rev, dropped, activityAt, anchor, waiting, thread, board, t } = props
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const pinnedRef = useRef(true)
   const hoverRef = useRef(false)
   const [atTop, setAtTop] = useState(true)
   const [atBottom, setAtBottom] = useState(true)
+  const [openRows, setOpenRows] = useState<ReadonlySet<string>>(() => new Set())
+  const [bodies, setBodies] = useState<ReadonlyMap<string, ProcessBody | null>>(() => new Map())
+  const [loadingRows, setLoadingRows] = useState<ReadonlySet<string>>(() => new Set())
+  const entryRefs = useRef(new Map<string, HTMLDivElement>())
+  /** Keep one opened row visible without scrolling the card's feed. */
+  const revealEntry = (id: string): void => {
+    const entry = entryRefs.current.get(id)
+    const body = bodyRef.current
+    if (entry === undefined || body === null) return
+    const entryBox = entry.getBoundingClientRect()
+    const bodyBox = body.getBoundingClientRect()
+    if (entryBox.top < bodyBox.top) body.scrollTop += entryBox.top - bodyBox.top
+    else if (entryBox.bottom > bodyBox.bottom) body.scrollTop += entryBox.bottom - bodyBox.bottom
+  }
+  /** Open or close one row; its body is read from the log on first open. */
+  const toggleRow = (row: ProcessRow): void => {
+    const id = row.id
+    if (openRows.has(id)) {
+      setOpenRows((previous) => {
+        const next = new Set(previous)
+        next.delete(id)
+        return next
+      })
+      return
+    }
+    // Reading a body is the reader's gesture: stop following new rows.
+    pinnedRef.current = false
+    setOpenRows((previous) => new Set(previous).add(id))
+    if (bodies.has(id) || loadingRows.has(id)) {
+      window.requestAnimationFrame(() => revealEntry(id))
+      return
+    }
+    setLoadingRows((previous) => new Set(previous).add(id))
+    void board.readProcessBody(thread, row).then((body) => {
+      setBodies((previous) => {
+        const next = new Map(previous)
+        next.set(id, body)
+        if (next.size > 8) {
+          for (const key of next.keys()) {
+            if (key === id) continue
+            next.delete(key)
+            break
+          }
+        }
+        return next
+      })
+      setLoadingRows((previous) => {
+        const next = new Set(previous)
+        next.delete(id)
+        return next
+      })
+      window.requestAnimationFrame(() => revealEntry(id))
+    })
+  }
   // The box height is the user's: a drag changes this turn's viewport now and
   // is saved, so the next process box opens at the same size.
   const [height, setHeight] = useState(() => board.liveHeight())
@@ -14707,18 +15917,73 @@ function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; 
             onMouseEnter={() => { hoverRef.current = true }}
             onMouseLeave={() => { hoverRef.current = false }}
           >
-            {rows.map(row => row.kind === 'note' ? (
-              <div className="db-live-row is-note" key={row.id}>
-                <span className="db-live-note" title={row.summary}>{row.summary}</span>
-              </div>
-            ) : (
-              <div className={`db-live-row is-${row.status}`} key={row.id}>
-                <span className={`db-live-dot is-${row.status}`} aria-hidden />
-                <span className="db-live-name">{row.name}</span>
-                <span className="db-live-summary" title={row.summary}>{row.summary}</span>
-                <span className="db-live-time">{row.status === 'running' ? '' : toolDurationText(row.startedAt, row.endedAt)}</span>
-              </div>
-            ))}
+            {rows.map((row) => {
+              const title = processRowTitle(row, t)
+              const expandable = processRowExpandable(row)
+              const open = openRows.has(row.id)
+              const loading = loadingRows.has(row.id)
+              const body = bodies.get(row.id)
+              const RowIcon = processRowIcon(row)
+              const duration = row.status === 'running' ? '' : toolDurationText(row.startedAt, row.endedAt)
+              if (!expandable) {
+                return (
+                  <div className="db-live-row is-note" key={row.id}>
+                    <span className="db-live-note" title={row.summary}>{row.summary}</span>
+                  </div>
+                )
+              }
+              return (
+                <div
+                  className="db-live-entry"
+                  key={row.id}
+                  ref={(node) => {
+                    if (node === null) entryRefs.current.delete(row.id)
+                    else entryRefs.current.set(row.id, node)
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`db-live-row is-${row.status}${open ? ' is-open' : ''}`}
+                    aria-expanded={open}
+                    onClick={() => toggleRow(row)}
+                  >
+                    {RowIcon === undefined
+                      ? <span className={`db-live-dot is-${row.status}`} aria-hidden />
+                      : <span className={`db-live-icon is-${row.status}`} aria-hidden><RowIcon size={13} /></span>}
+                    {title === '' ? null : <span className="db-live-name">{title}</span>}
+                    <span className="db-live-summary" title={row.summary}>{row.summary}</span>
+                    <span className="db-live-time">{duration}</span>
+                    <svg className={`db-live-chevron${open ? ' is-open' : ''}`} width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                  {open ? (
+                    <div className="db-live-detail">
+                      {loading ? <div className="db-live-detail-note">{t('processDetailLoading')}</div>
+                        : body === null ? <div className="db-live-detail-note">{t('processDetailFailed')}</div>
+                        : (
+                          <>
+                            {body.diffs === undefined && body.input !== undefined ? (
+                              <ProcessDetailBlock
+                                label={processInputLabel(row, t)}
+                                text={body.input}
+                              />
+                            ) : null}
+                            {body.diffs === undefined ? null : body.diffs.map((diff, index) => (
+                              <ProcessDiffBlock key={`${diff.path}:${index}`} diff={diff} t={t} />
+                            ))}
+                            {body.output === undefined ? null : (
+                              <ProcessDetailBlock label={t('processDetailOutput')} text={body.output} />
+                            )}
+                            {body.text === undefined ? null : <ProcessDetailBlock text={body.text} />}
+                            {body.truncated === true ? <div className="db-live-detail-note">{t('processDetailTruncated')}</div> : null}
+                          </>
+                        )}
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })}
           </div>
           <div className="db-live-nav">
             <button
@@ -15204,7 +16469,7 @@ function TurnBlock(props: {
             readable while the question is open. Without rows the box would be a
             status line under a card that already says it waits. */}
         {turn.report === undefined && (shown === 'running' || (shown === 'needs-input' && live.rows.length > 0))
-          ? <LiveProcess waiting={shown === 'needs-input'} rows={live.rows} rev={live.rev} dropped={live.dropped} anchor={turnAnchor(turn)} {...(live.activityAt === undefined ? {} : { activityAt: live.activityAt })} board={board} t={t} />
+          ? <LiveProcess waiting={shown === 'needs-input'} rows={live.rows} rev={live.rev} dropped={live.dropped} anchor={turnAnchor(turn)} {...(live.activityAt === undefined ? {} : { activityAt: live.activityAt })} thread={thread} board={board} t={t} />
           : null}
 
         {pending !== undefined ? (

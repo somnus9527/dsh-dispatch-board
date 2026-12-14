@@ -743,6 +743,31 @@ const ctx = {
       events: async (request) => {
         calls.push(['events', request])
         const sessionId = request?.address?.sessionId
+        // A process row opened on demand reads the live log by position.
+        if (typeof request?.beforeSeq === 'number') {
+          const page = sessionLog(sessionId)
+            .filter(event => typeof event.seq === 'number' && event.seq < request.beforeSeq)
+            .slice(-120)
+          return {
+            ok: true,
+            value: { records: page.map(event => ({ type: 'event', event })), hasMore: false, cursor: request.beforeSeq - 1 },
+          }
+        }
+        // A turn the panel missed when it reloaded: the log still holds its end.
+        if (sessionId === 's-recovered') {
+          return {
+            ok: true,
+            value: {
+              records: [
+                { type: 'event', event: { type: 'user/message', seq: 10, data: { content: [{ type: 'text', text: '重载时已经结束的一轮' }] } } },
+                { type: 'event', event: { type: 'assistant/message', seq: 11, time: now - 500_000, data: { message: { content: [{ type: 'text', text: '日志里恢复的回复' }] } } } },
+                { type: 'event', event: { type: 'turn/end', seq: 12, time: now - 500_000, data: { turn: 4, reason: { kind: 'completed' } } } },
+              ],
+              hasMore: false,
+              cursor: 12,
+            },
+          }
+        }
         const records = [
           { type: 'event', event: { type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: '支付重构：把回调改成分账后再落库' }] } } },
           { type: 'event', event: { type: 'tool/call', seq: 1, data: { name: 'edit', callId: 'c1', arguments: JSON.stringify({ path: '/repo/web-architecture-skeleton/src/pay/callback.ts' }) } } },
@@ -941,6 +966,14 @@ function interpolate(key, params) {
   steerAction: '插话', steering: '插话中…', steerTag: '插话', steerHint: '插进正在跑的这一轮',
   steerUnavailable: '这一轮已经结束了，插话没送出去，仍排在队列里', steerGone: '这条排队已经不在队列里了', cancelQueued: '取消排队', turnStopped: '（本轮已停止）',
     queueLost: '排队未执行（会话已不在运行）', turnFailed: '本轮出错', queuedHint: '正在创建会话…',
+    trackingLost: '面板重载后没追上这一轮的收尾；会话已空闲，结果请打开会话查看',
+    processToolBash: '运行命令', processToolRead: '读取', processToolEdit: '编辑', processToolSkill: '加载技能',
+    processToolTodo: '更新任务清单', processToolPatch: '应用补丁', processToolGeneric: '工具调用',
+    processTodoProgress: '{done}/{total} 已完成', processTodoAdded: '新增 {n}', processTodoUpdated: '更新 {n}',
+    processTodoRemoved: '移除 {n}', processThink: '思考', processContext: '上下文注入',
+    processDetailLoading: '正在读取详情…', processDetailFailed: '详情不可用（会话日志里找不到这一步）',
+    processDetailTruncated: '内容过长，已截断', processDetailCommand: '命令参数', processDetailInput: '输入',
+    processDetailOutput: '输出', processDetailPath: '路径', processDetailUrl: 'URL', processDetailQuery: '查询',
     attachAdd: '附加', attachRemove: '移除附件', attachHint: '可粘贴截图、拖入文件',
     attachTooLarge: '「{name}」有 {size}，超过单张上限 {limit}',
     attachFailed: '读取附件失败：{message}', reply: '发送', replyPlaceholder: '回复这条任务',
@@ -1144,6 +1177,10 @@ window.__ModuleLoader__ = {
           DiffBlock: (props) => React.createElement('pre', { 'data-diff-block': '' },
             props.diffs.map(diff => `${diff.oldText ?? ''}\n${diff.newText}`).join('\n\n')),
           languageForPath: () => 'ts',
+          // Two glyphs prove the row picks the shell's icon when it exists; the
+          // other rows fall back to the status dot with this partial stub.
+          IconApiOutlineRegular: (props) => React.createElement('span', { 'data-icon': 'api', 'data-size': props.size }),
+          IconSkillOutlineRegular: (props) => React.createElement('span', { 'data-icon': 'skill', 'data-size': props.size }),
         }
       }
       throw new Error(`unexpected require: ${name}`)
@@ -2867,6 +2904,49 @@ const lost = await reseed({
 expect(lost.host.querySelector('.db-card')?.getAttribute('data-status') === 'failed',
   'a turn with neither a request id nor an agent turn must not keep running')
 
+// The same ledger shape, but the Session log still holds the ending: a reloaded
+// panel settles the turn with the answer the log recorded.
+const recoveredSeed = Date.now()
+const recovered = await reseed({
+  v: 4,
+  threads: [{
+    id: 'recovered-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '重载后补回收尾',
+    mode: 'continue', createdAt: recoveredSeed - 600_000, updatedAt: recoveredSeed, sessionId: 's-recovered',
+    turns: [{
+      id: 'recovered-1:4', task: '重载时已经结束的一轮', status: 'running',
+      createdAt: recoveredSeed - 600_000, startedAt: recoveredSeed - 600_000,
+      requestId: 'rq-recovered', promptSeq: 10, agentTurn: 4,
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+await waitFor(() => recovered.host.querySelector('.db-card')?.getAttribute('data-status') === 'done',
+  'a reloaded running turn to settle from its Session log')
+expect(recovered.host.textContent.includes('日志里恢复的回复'), 'the recovered answer should be shown')
+expect(!recovered.host.textContent.includes('已派发，等待结果'), 'a recovered turn must not keep counting')
+
+// An inherited turn whose Session is known idle and whose log has no ending
+// settles as stopped instead of counting forever.
+publishStatus('s-idle', undefined, false)
+const idleSeed = Date.now()
+const idleCase = await reseed({
+  v: 4,
+  threads: [{
+    id: 'idle-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '会话空闲但日志没有收尾',
+    mode: 'continue', createdAt: idleSeed - 600_000, updatedAt: idleSeed, sessionId: 's-idle',
+    turns: [{
+      id: 'idle-1:3', task: '日志也追不上的一轮', status: 'running',
+      createdAt: idleSeed - 600_000, startedAt: idleSeed - 600_000,
+      requestId: 'rq-idle', promptSeq: 20, agentTurn: 3,
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+await waitFor(() => idleCase.host.querySelector('.db-card')?.getAttribute('data-status') === 'stopped',
+  'an idle Session with no recoverable ending to settle as stopped', 7000)
+expect(idleCase.host.textContent.includes('面板重载后没追上'), 'the idle fallback should say why the turn was closed')
+expect(!idleCase.host.textContent.includes('已派发，等待结果'), 'the idle fallback must stop the clock')
+
 // 6h. A context message the runtime injects mid-turn keeps the turn attached to
 //     its card, so its reply and its `turn/end` still land there.
 waitScript.push('context-then-end')
@@ -3093,18 +3173,153 @@ await waitFor(
   () => hostGlobal().ui?.liveHeight === 124,
   'the dragged process height to persist',
 )
-expect(tickerFeed.textContent.includes('bash') && tickerFeed.textContent.includes('跑单测'),
+expect(tickerFeed.textContent.includes('运行命令') && tickerFeed.textContent.includes('跑单测'),
   `the feed should name the running call: ${tickerFeed.textContent}`)
+expect(tickerFeed.querySelector('.db-live-icon [data-icon="api"]') !== null,
+  'a known tool row should use the shell icon instead of the status dot')
 pushEvent('s1', 'tool/result', {
   turn: tickerTurn,
   step: 1,
-  message: { role: 'tool', isError: false, toolCallId: 'call-live-1', content: [] },
+  message: { role: 'tool', isError: false, toolCallId: 'call-live-1', content: [{ type: 'text', text: '测试通过' }] },
 })
 await flush()
 expect(tickerFeed.querySelectorAll('.db-live-row.is-ok').length === 1, 'a settled call should show as done')
 pushEvent('s1', 'tool/call', { turn: tickerTurn, step: 1, callId: 'call-live-1', name: 'bash', arguments: tickerArgs })
 await flush()
 expect(tickerFeed.querySelectorAll('.db-live-row').length === 1, 'a replayed call must not be appended twice')
+// A row opens on demand: its command and output are read from the log, not
+// kept in the feed.
+await click(tickerFeed.querySelector('.db-live-row'))
+await waitFor(() => tickerFeed.querySelector('.db-live-detail-text')?.textContent.includes('pnpm run test'),
+  'the opened row to read its command from the log')
+expect([...tickerFeed.querySelectorAll('.db-live-detail-text')].some(node => node.textContent.includes('测试通过')),
+  'the opened row should read its output from the log')
+// A file-mutation result renders its diff, not the raw argument JSON.
+pushEvent('s1', 'tool/call', {
+  turn: tickerTurn,
+  step: 1,
+  callId: 'call-edit-1',
+  name: 'edit',
+  arguments: JSON.stringify({ file_path: '/repo/src/app.ts', old_string: 'const a = 1', new_string: 'const a = 2' }),
+})
+pushEvent('s1', 'tool/result', {
+  turn: tickerTurn,
+  step: 1,
+  message: { role: 'tool', isError: false, toolCallId: 'call-edit-1', content: [{ type: 'text', text: 'edited' }] },
+  meta: { diffs: [{ path: '/repo/src/app.ts', oldText: 'const a = 1\nconst b = 2', newText: 'const a = 2\nconst b = 2' }] },
+})
+await flush()
+const editRow = [...tickerFeed.querySelectorAll('.db-live-row')].find(row => row.textContent.includes('编辑'))
+expect(Boolean(editRow), 'an edit call should show the 编辑 title')
+await click(editRow)
+await waitFor(() => tickerFeed.querySelector('.db-live-diff .db-diff-row'), 'the edit row to render its diff')
+expect(tickerFeed.querySelector('.db-diff-row.is-del')?.textContent.includes('const a = 1'),
+  'the diff should show the removed line')
+expect(tickerFeed.querySelector('.db-diff-row.is-add')?.textContent.includes('const a = 2'),
+  'the diff should show the added line')
+// Titles and summaries follow the native vocabulary: skill name, todo
+// progress, patch file, and a generic fallback for unknown tools.
+pushEvent('s1', 'tool/call', {
+  turn: tickerTurn,
+  step: 1,
+  callId: 'call-skill-1',
+  name: 'skill',
+  arguments: JSON.stringify({ name: 'ego-browser' }),
+})
+pushEvent('s1', 'tool/call', {
+  turn: tickerTurn,
+  step: 1,
+  callId: 'call-todo-1',
+  name: 'todo_write',
+  arguments: JSON.stringify({ todos: [
+    { content: '盘点现有首页视觉 token', status: 'in_progress' },
+    { content: '整理可复用交互', status: 'pending' },
+  ] }),
+})
+pushEvent('s1', 'tool/call', {
+  turn: tickerTurn,
+  step: 1,
+  callId: 'call-patch-1',
+  name: 'apply_patch',
+  arguments: JSON.stringify({ input: '*** Begin Patch\n*** Update File: src/features/landing/app.css\n@@\n-old\n+new\n*** End Patch' }),
+})
+pushEvent('s1', 'tool/call', {
+  turn: tickerTurn,
+  step: 1,
+  callId: 'call-mcp-1',
+  name: 'mcp__demo__lookup',
+  arguments: JSON.stringify({ query: 'abc' }),
+})
+await flush()
+const liveRows = () => [...tickerFeed.querySelectorAll('.db-live-row')]
+const skillRow = liveRows().find(row => row.textContent.includes('加载技能'))
+expect(skillRow?.textContent.includes('ego-browser'), 'the skill row should name the skill')
+expect(skillRow?.querySelector('[data-icon="skill"]') !== null, 'the skill row should use the skill icon')
+const todoRows = () => liveRows().filter(row => row.textContent.includes('更新任务清单'))
+expect(todoRows()[0]?.textContent.includes('0/2 已完成') && todoRows()[0].textContent.includes('盘点现有首页视觉 token'),
+  `the todo row should show progress and the active item: ${todoRows()[0]?.textContent}`)
+const patchRow = liveRows().find(row => row.textContent.includes('应用补丁'))
+expect(patchRow?.textContent.includes('src/features/landing/app.css'), 'the patch row should name its file')
+// The tool's file list may only arrive in the result metadata; the row fills
+// its empty summary from there.
+pushEvent('s1', 'tool/call', {
+  turn: tickerTurn,
+  step: 1,
+  callId: 'call-patch-2',
+  name: 'apply_patch',
+  arguments: JSON.stringify({}),
+})
+pushEvent('s1', 'tool/result', {
+  turn: tickerTurn,
+  step: 1,
+  message: { role: 'tool', isError: false, toolCallId: 'call-patch-2', content: [] },
+  meta: { diffs: [{ path: 'src/features/landing/footer.tsx', oldText: 'a', newText: 'b' }] },
+})
+await flush()
+expect(liveRows().some(row => row.textContent.includes('应用补丁') && row.textContent.includes('src/features/landing/footer.tsx')),
+  'a patch result should fill the file name when the call did not name one')
+const mcpRow = liveRows().find(row => row.textContent.includes('工具调用'))
+expect(mcpRow?.textContent.includes('abc'), 'an unknown tool should fall back to its first string argument')
+// A second write reports what changed against the first.
+pushEvent('s1', 'tool/call', {
+  turn: tickerTurn,
+  step: 1,
+  callId: 'call-todo-2',
+  name: 'todo_write',
+  arguments: JSON.stringify({ todos: [
+    { content: '盘点现有首页视觉 token', status: 'completed' },
+    { content: '整理可复用交互', status: 'pending' },
+    { content: '生成 HTML 预览', status: 'pending' },
+  ] }),
+})
+await flush()
+const changedTodo = todoRows().at(-1)
+expect(changedTodo?.textContent.includes('新增 1') && changedTodo.textContent.includes('更新 1'),
+  `the second todo row should show its changes: ${changedTodo?.textContent}`)
+// Reasoning and injected context are process rows of their own.
+pushEvent('s1', 'assistant/message', {
+  turn: tickerTurn,
+  step: 1,
+  message: { role: 'assistant', content: [{ type: 'reasoning', text: '先看看当前测试状态' }] },
+})
+await flush()
+const thinkRow = [...tickerFeed.querySelectorAll('.db-live-row')].find(row => row.textContent.includes('思考'))
+expect(Boolean(thinkRow), 'the reasoning should show as a 思考 row')
+await click(thinkRow)
+await waitFor(() => [...tickerFeed.querySelectorAll('.db-live-detail-text')].some(node => node.textContent.includes('先看看当前测试状态')),
+  'the reasoning body to load from the log')
+pushEvent('s1', 'user/message', {
+  turn: tickerTurn,
+  step: 1,
+  source: { kind: 'agent', name: 'AGENTS.md' },
+  content: [{ type: 'text', text: '项目约定：先读文档再改代码。' }],
+})
+await flush()
+const contextRow = [...tickerFeed.querySelectorAll('.db-live-row')].find(row => row.textContent.includes('上下文注入'))
+expect(Boolean(contextRow), 'an injected message should show as a 上下文注入 row')
+await click(contextRow)
+await waitFor(() => [...tickerFeed.querySelectorAll('.db-live-detail-text')].some(node => node.textContent.includes('先读文档再改代码')),
+  'the context body to load from the log')
 releaseOpenTurns()
 await waitFor(() => tickerCard.querySelector('.db-live') === null,
   'the process feed should be gone once the answer lands')
