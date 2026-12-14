@@ -273,6 +273,8 @@ function makeQuestion(sessionId, batch) {
 
 // -- Remote doubles ----------------------------------------------------------
 const calls = []
+/** Path the next directory-picker call returns; null is a cancelled pick. */
+let nextPickedPath = null
 const uploads = []
 const report = '结论：完成\n改动：支付回调\n交接：已完成支付回调'
 /**
@@ -456,6 +458,7 @@ const ctx = {
   // Cordis reads optional services through ctx.get; fileUpload is one of them.
   get(name) {
     if (name === 'fileUpload') return ctx.fileUpload
+    if (name === 'remote.workspace') return ctx.remote.workspace
     if (name === 'layout') return ctx.layout
     if (name === 'remote.agentPresets') return ctx.remote.agentPresets
     if (name === 'jobs') return ctx.jobs
@@ -500,7 +503,39 @@ const ctx = {
       return await callback({ binding: { session: { getSnapshot: () => ({ openState: 'open' }) } } })
     },
   },
-  workspaces: { list: { getSnapshot: () => ({ items: workspaces }), subscribe: () => () => {} } },
+  workspaces: {
+    list: { getSnapshot: () => ({ items: workspaces }), subscribe: () => () => {} },
+    async create(input) {
+      const existing = workspaces.find(item => item.path === input.path)
+      if (existing) return existing
+      const view = {
+        workspaceId: `w-new-${workspaces.length + 1}`,
+        title: input.path.split('/').filter(Boolean).pop() ?? input.path,
+        path: input.path,
+        sessionIds: [],
+        createdAt: '',
+        updatedAt: '',
+      }
+      workspaces.push(view)
+      calls.push(['workspace.create', view.workspaceId])
+      return view
+    },
+    async rename(workspaceId, title) {
+      const row = workspaces.find(item => item.workspaceId === workspaceId)
+      if (!row) throw new Error('workspace rename failed: workspace/not-found: missing')
+      if (workspaces.some(item => item.workspaceId !== workspaceId && item.title === title)) {
+        throw new Error('workspace rename failed: workspace/name-conflict: taken')
+      }
+      row.title = title
+      calls.push(['workspace.rename', workspaceId, title])
+      return row
+    },
+    async delete(workspaceId) {
+      const index = workspaces.findIndex(item => item.workspaceId === workspaceId)
+      if (index >= 0) workspaces.splice(index, 1)
+      calls.push(['workspace.delete', workspaceId])
+    },
+  },
   // dsh 0.3 Cordis refuses `ctx.uiSession.sessionStatus` without an inject
   // entry, so the property throws exactly as it does in the deployed app.
   uiSession: Object.defineProperty({}, 'sessionStatus', {
@@ -516,6 +551,28 @@ const ctx = {
   remote: {
     workspaceFiles,
     agentPresets: agentPresetsRemote,
+    // The Workspace controller's remote namespace, as `ctx.get('remote.workspace')` returns it.
+    workspace: {
+      async create({ path }) {
+        const existing = workspaces.find(item => item.path === path)
+        if (existing) return { ok: true, value: { workspace: existing, created: false } }
+        const view = await ctx.workspaces.create({ path })
+        return { ok: true, value: { workspace: view, created: true } }
+      },
+      async rename({ workspaceId, title }) {
+        try {
+          const view = await ctx.workspaces.rename(workspaceId, title)
+          return { ok: true, value: { workspace: view } }
+        } catch (error) {
+          const code = String(error.message).includes('name-conflict') ? 'workspace/name-conflict' : 'workspace/not-found'
+          return { ok: false, error: { code, message: String(error.message) } }
+        }
+      },
+      async delete({ workspaceId }) {
+        await ctx.workspaces.delete(workspaceId)
+        return { ok: true, value: { deleted: true } }
+      },
+    },
     // dsh 0.3 moved the model catalog from the Session namespace to `models`,
     // and desktop file opening to `desktopFiles`.
     models: {
@@ -781,7 +838,16 @@ const ctx = {
       ] },
     }),
   },
-  uiWorkspace: { openSession(id) { calls.push(['open', id]) } },
+  uiWorkspace: {
+    openSession(id) { calls.push(['open', id]) },
+    /** Path the next picker call returns; null simulates a cancelled dialog. */
+    pickDirectory: async () => {
+      const picked = nextPickedPath
+      nextPickedPath = null
+      calls.push(['pickDirectory', picked])
+      return picked
+    },
+  },
   // The shell's optional-injection hook: a scope carrying the named remotes.
   inject(deps, callback) {
     const names = Array.isArray(deps) ? deps : [deps]
@@ -866,7 +932,8 @@ function interpolate(key, params) {
     noTarget: '没有可续接的会话', runningCount: '{n} 个在跑', timeMinutes: '{n} 分钟前', timeHours: '{n} 小时前', timeDays: '{n} 天前',
     stepPrev: '上一题', stepNext: '下一题', stepProgress: '{index} / {total}', answerCustom: '输入你的答案',
     pendingElsewhere: '这个会话的确认在「{title}」卡片上', attachmentsLabel: '{n} 个附件',
-    noOutput: '（本轮完成，没有文本输出）', turnNo: '第 {n} 轮', expandTurns: '展开全部 {n} 轮',
+    noOutput: '（本轮完成，没有文本输出）', turnNo: '第 {n} 轮', turnRail: '轮次导航', turnRailJump: '跳到第 {n} 轮',
+    expandTurns: '展开全部 {n} 轮',
     collapseTurns: '收起较早的 {n} 轮', turnsTrimmed: '更早的 {n} 轮未保留',
     turnQueuedHint: '已排队，等当前回合结束', queueTitle: '排队 {n} 条', queueHint: '等当前回合结束',
     sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
@@ -939,7 +1006,15 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
 // The panel persists through the Host's sqlite-backed domain now, so this
 // double answers the same routes in memory. It also lets the one-shot legacy
 // import run for real, which is what the old-ledger cases below exercise.
-const boardHost = { rev: 0, importedAt: null, threads: new Map(), turns: new Map(), global: { rev: 0 } }
+const boardHost = {
+  rev: 0,
+  importedAt: null,
+  threads: new Map(),
+  turns: new Map(),
+  global: { rev: 0 },
+  /** Attached directories per workspace main path; the panel reads this through `/roots`. */
+  roots: {},
+}
 const hostThreads = () => [...boardHost.threads.values()]
 const hostTurns = () => [...boardHost.turns.values()]
 const hostGlobal = () => boardHost.global
@@ -970,6 +1045,13 @@ const boardFetch = async (input, init = {}) => {
   const method = String(init.method ?? 'GET').toUpperCase()
   const body = typeof init.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : undefined
   if (route === 'health') return boardHostReply({ ok: true, api: 1 })
+  if (route === 'roots' && method === 'GET') {
+    return boardHostReply({ ok: true, api: 1, supported: true, roots: boardHost.roots })
+  }
+  if (route === 'roots' && method === 'POST') {
+    boardHost.roots[body.path] = body.roots
+    return boardHostReply({ ok: true, api: 1, supported: true, roots: boardHost.roots })
+  }
   if (route === 'state' || route === 'export') return boardHostReply(boardHostState())
   if (route === 'import' && method === 'POST') {
     if (boardHost.importedAt) return boardHostReply({ ok: false, error: 'already-imported' }, 409)
@@ -2416,6 +2498,41 @@ expect(allTurns[2].textContent.includes('本轮回声：改一下支付回调'),
 await click(turnCard.querySelector('.db-turns-toggle'))
 expect(turnsOf().length === 1, 'collapsing should go back to the latest turn')
 
+// 6b2. The rail marks every turn in card order and stays usable while folded:
+// a mark for a folded turn expands the card onto that turn, and the rail's own
+// toggle folds the list without scrolling to the footer button.
+const turnRail = () => turnCard.querySelector('.db-turn-rail')
+const railMarks = () => [...turnCard.querySelectorAll('.db-turn-mark')]
+expect(Boolean(turnRail()), 'a card with several turns should carry a rail')
+expect(railMarks().length === 3, `the rail should mark every turn, saw ${railMarks().length}`)
+expect(railMarks()[0].getAttribute('aria-label') === '跳到第 3 轮', 'the newest mark should lead')
+expect(railMarks()[2].getAttribute('aria-label') === '跳到第 1 轮', 'the oldest mark should trail')
+expect(railMarks().filter(mark => mark.classList.contains('is-hidden')).length === 2,
+  'a folded card should dim the marks it does not render')
+const scrolledBeforeMark = scrolledIntoView.length
+await click(railMarks()[2])
+const afterJump = turnsOf()
+expect(afterJump.length === 3, `a folded-mark click should expand every turn, saw ${afterJump.length}`)
+expect(scrolledIntoView.length > scrolledBeforeMark, 'the click should scroll to its turn')
+expect(scrolledIntoView.at(-1).element.dataset.turnId === afterJump[2].dataset.turnId,
+  'the click should land on the marked turn')
+expect(!afterJump[2].querySelector('.db-report').classList.contains('is-collapsed'),
+  'the marked turn should open its answer')
+await click(turnCard.querySelector('.db-turn-rail-toggle'))
+expect(turnsOf().length === 1, 'the rail toggle should fold the turns')
+expect(railMarks().filter(mark => mark.classList.contains('is-hidden')).length === 2,
+  'the folded rail should keep every mark')
+await click(turnCard.querySelector('.db-turn-rail-toggle'))
+expect(turnsOf().length === 3, 'the rail toggle should unfold the turns')
+expect(turnsToggle().textContent === '收起较早的 2 轮',
+  `the footer button should follow the rail, saw ${turnsToggle().textContent}`)
+// Leave the card folded, the state the later scenarios assume.
+await click(turnCard.querySelector('.db-turn-rail-toggle'))
+expect(turnsOf().length === 1, 'the rail toggle should fold the turns again')
+const singleTurnCard = cards().find(card => card !== turnCard && card.querySelectorAll('.db-turn').length === 1)
+expect(Boolean(singleTurnCard), 'another card should hold a single turn')
+expect(!singleTurnCard.querySelector('.db-turn-rail'), 'a one-turn card should carry no rail')
+
 // 6c. A reply sent while the card works waits in its own queue strip, not as a
 //     turn card; withdrawing it removes the row instead of leaving a tombstone.
 const replyInto = async (prompt) => {
@@ -3624,6 +3741,78 @@ expect(foldCards().every(card => !isFolded(card)), 'expand-all should open both 
 await foldRemount()
 expect(foldCards().every(card => !isFolded(card)),
   'returning to the board must keep the answers the user opened')
+
+// --- workspace management --------------------------------------------------
+// The board owns creation, naming, attached directories, and removal; the Host
+// owns the canonical paths, so the panel must echo whatever the routes returned.
+const mgmtCards = () => [...document.querySelectorAll('.db-ws-card')]
+const mgmtDialog = () => document.querySelector('.db-ws-modal')
+const mgmtButtons = () => [...(mgmtDialog()?.querySelectorAll('.db-modal-foot button') ?? [])]
+const mgmtPrimary = () => mgmtButtons().find(node => node.classList.contains('is-primary'))
+const mgmtSecondary = () => mgmtButtons().find(node => !node.classList.contains('is-primary'))
+const mgmtAddDir = () => mgmtDialog()?.querySelector('.db-dir-add button')
+const mgmtMenuRows = () => [...(document.querySelector('.db-wsmenu')?.querySelectorAll('.db-openmenu-row') ?? [])]
+
+expect(mgmtCards().length === 3, 'three workspaces should be set up')
+expect(document.querySelector('[data-db="workspace-create"]') !== null, 'the zone header should offer a create control')
+
+// Create one workspace with a display name and two attached directories.
+await click(document.querySelector('[data-db="workspace-create"]'))
+expect(mgmtDialog() !== null, 'the create dialog should open')
+const createInputs = mgmtDialog().querySelectorAll('.db-text-input')
+await typeInto(createInputs[0], '/repo/new-app')
+await typeInto(createInputs[1], '新项目')
+nextPickedPath = '/repo/new-app-web'
+await click(mgmtAddDir())
+nextPickedPath = '/repo/new-app-server'
+await click(mgmtAddDir())
+expect(mgmtDialog().querySelectorAll('.db-dir-row').length === 2, 'two attached directories should be listed')
+await click(mgmtPrimary())
+expect(mgmtCards().length === 4, 'creating a workspace should add a card')
+expect(boardHost.roots['/repo/new-app']?.length === 2, 'both attached directories should be saved')
+expect(mgmtCards().some(card => card.textContent.includes('新项目')), 'the display name should apply')
+expect(document.querySelector('.db-ws-card.is-selected')?.textContent.includes('新项目') === true,
+  'the new workspace should be selected')
+expect(document.querySelector('.db-ws-dirs') !== null, 'the card should mark attached directories')
+
+// The card menu renames the workspace and keeps the dialog open on conflict.
+await click([...document.querySelectorAll('.db-ws-cell')].at(-1).querySelector('.db-ws-more'))
+expect(mgmtMenuRows().length >= 2, 'the card menu should offer its actions')
+await click(mgmtMenuRows()[0])
+expect(mgmtDialog() !== null, 'rename should open a dialog')
+await typeInto(mgmtDialog().querySelector('.db-text-input'), 'b2b-web')
+await click(mgmtPrimary())
+expect(mgmtDialog() !== null && mgmtDialog().querySelector('.db-ws-form-error').textContent.length > 0,
+  'a taken name should stay in the dialog with a message')
+await typeInto(mgmtDialog().querySelector('.db-text-input'), '新项目二')
+await click(mgmtPrimary())
+expect(mgmtCards().some(card => card.textContent.includes('新项目二')), 'the renamed workspace should be in the list')
+
+// Read-only is a real choice: the Host stores it, and it is never granted.
+await click([...document.querySelectorAll('.db-ws-cell')].at(-1).querySelector('.db-ws-more'))
+await click(mgmtMenuRows()[1])
+expect(mgmtDialog() !== null && mgmtDialog().querySelectorAll('.db-dir-row').length === 2,
+  'the directory dialog should list the attached directories')
+const firstRowModes = mgmtDialog().querySelectorAll('.db-dir-row')[0].querySelectorAll('.db-dir-mode')
+await click(firstRowModes[1])
+await click(mgmtPrimary())
+expect(boardHost.roots['/repo/new-app']?.[0]?.mode === 'ro', 'the read-only choice should reach the Host')
+
+// Removing the workspace keeps the folder and clears the selection.
+await click([...document.querySelectorAll('.db-ws-cell')].at(-1).querySelector('.db-ws-more'))
+await click(mgmtMenuRows().at(-1))
+expect(mgmtDialog() !== null, 'remove should ask for confirmation')
+await click(mgmtPrimary())
+expect(mgmtCards().length === 3, 'removing the workspace should drop its card')
+expect(document.querySelector('.db-ws-card.is-selected') === null, 'removing the selected workspace should clear the selection')
+expect(boardHost.roots['/repo/new-app'] !== undefined, 'removing a workspace should keep its directory list')
+
+// The management list offers the same actions in one place.
+await click(document.querySelector('.db-ws-manage'))
+expect(mgmtDialog() !== null && mgmtDialog().querySelectorAll('.db-manage-row').length === 3,
+  'the management dialog should list every workspace')
+await click(mgmtButtons().at(-1))
+expect(mgmtDialog() === null, 'closing the management dialog should unmount it')
 
 // The built-in browser is desktop-only: the entry must be visible, disabled,
 // and it must not mount a carrier or create a guest on the Web shell.

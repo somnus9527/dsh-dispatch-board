@@ -24,6 +24,7 @@ import { createBrowser, browserStyles } from './browser/index.ts'
 import type { Browser } from './browser/index.ts'
 import { BrowserSlot, leaseWorkspace, useBrowserState, wantsSplit } from './browser/panel.tsx'
 import { CODE_BLOCKS, findRanges, paintMatches, revealRange } from './find.ts'
+import { pickActiveTurn } from './turn-rail.ts'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -162,6 +163,8 @@ const LEDGER_TIMEOUT_MS = 4_000
 const LEDGER_WRITE_TIMEOUT_MS = 15_000
 /** Rows per write request; the Host refuses larger batches. */
 const LEDGER_MAX_OPS = 400
+/** Back-off before each Host ledger connection retry, in milliseconds. */
+const LEDGER_BOOT_RETRY_MS = [0, 300, 900]
 
 type Mode = 'new' | 'continue' | 'fork'
 type Status = 'queued' | 'running' | 'needs-input' | 'done' | 'failed' | 'stopped'
@@ -495,6 +498,10 @@ interface Snapshot {
   replyFold?: number
   /** Whether the last zone-wide fold closed every reply body. */
   repliesFolded?: boolean
+  /** Attached directories per workspace main path, read from the Host. */
+  roots: Record<string, WorkspaceRoot[]>
+  /** Whether this Host and DSH can grant a Session extra writable directories. */
+  rootsSupported: boolean
 }
 
 /**
@@ -576,6 +583,17 @@ interface WorkspaceRow {
   title: string
   path: string
   sessionIds: string[]
+}
+
+/**
+ * One directory attached to a workspace beyond its main directory.
+ *
+ * `rw` is granted to the Sessions of that workspace; `ro` is recorded for
+ * display and deliberately never granted, so writes there stay denied.
+ */
+interface WorkspaceRoot {
+  path: string
+  mode: 'rw' | 'ro'
 }
 
 interface SessionRow {
@@ -861,7 +879,56 @@ const ZH: Dict = {
   emptyFiledTitle: '任务都收纳好了',
   emptyFiledBody: '已收纳的任务在上面的工作区文件夹里；派发新任务会出现在这里。',
   emptyBody: '点上方工作区卡片或输入 # 选中工作区/会话，再写任务；完成后点卡片右上角「收纳」归进工作区文件夹。',
-  emptyWorkspaces: '还没有工作区。先在左侧「工作区」里登记一个目录。',
+  emptyWorkspaces: '还没有工作区。点「新建工作区」选一个目录开始。',
+  wsNew: '新建工作区',
+  wsNewHint: '主目录是任务的工作目录；附加目录里的文件也能改',
+  wsManage: '管理',
+  wsManageTitle: '管理工作区',
+  wsManageOne: '管理 {name}',
+  wsMainDir: '主目录',
+  wsMainDirHint: '这个目录就是任务的工作目录',
+  wsDisplayName: '显示名称（可选）',
+  wsExtraDirs: '附加目录（可选）',
+  wsExtraDirHint: '可写：任务能改这里的文件；只读：只登记、不授权写入',
+  wsScopeHint: '这个工作区里打开的所有会话都会生效，包括侧边栏打开的会话',
+  wsAddDir: '添加目录',
+  wsPickDir: '选择…',
+  wsCreate: '创建',
+  wsCreated: '已添加工作区 {name}',
+  wsExisted: '这个目录已经登记过了，已选中',
+  wsDirs: '目录',
+  wsDirsTitle: '{name} 的目录',
+  wsDirsCount: '{n} 个目录',
+  wsDirsSaved: '已更新 {n} 个目录',
+  wsDirsTakeEffectHint: '保存后，之后再发起的读写就能落到这些目录；已经在跑的命令不受影响',
+  wsRetryDirs: '重试保存目录',
+  wsRename: '改名',
+  wsRenameTitle: '修改显示名称',
+  wsRenameHint: '只改显示名，目录不会移动',
+  wsRenamed: '已改名为 {name}',
+  wsRemove: '移除',
+  wsRemoveTitle: '移除工作区 {name}？',
+  wsRemoveDesc: '只从列表移除，文件夹和会话记录都保留；任务会归到「已移除的工作区」。',
+  wsRemoveKeep: '附加目录的配置会保留，重新登记同一个目录时自动恢复。',
+  wsRemoveRisk: '还有 {tasks} 个任务在跑、{cards} 张卡片。',
+  wsEmptyCta: '新建工作区',
+  wsRootRw: '可写',
+  wsRootRo: '只读',
+  wsRootMode: '目录权限',
+  wsRootRwHint: '任务可以修改这个目录里的文件',
+  wsRootRoHint: '不授权写入；任务只能看，不能改',
+  wsRemoveDir: '移除这个目录',
+  wsUnsupported: '当前版本不支持在调度台里管理工作区',
+  wsHostUnavailable: 'Host 半边不可用，目录没能保存',
+  wsNameRequired: '名称不能为空',
+  errNameConflict: '这个名称已被占用',
+  errInvalidPath: '目录不存在，或不能作为工作区',
+  errNotFound: '这个工作区已经被删除了',
+  errBadRoot: '目录不可用（不存在、是软链，或只读目录落在可写范围内）',
+  errPickerUnavailable: '当前环境打不开系统选择器，请手动粘贴绝对路径',
+  errRootSame: '不能把主目录自己加成附加目录',
+  cancel: '取消',
+  save: '保存',
   composerPlaceholder: '输入 # 选工作区（新开）或会话（续接），再写任务；⌘/Ctrl + Enter 发送',
   noWorkspace: '先选一个工作区',
   modeNew: '新开',
@@ -912,6 +979,8 @@ const ZH: Dict = {
   pendingContext: '上文',
   noOutput: '（本轮完成，没有文本输出）',
   turnNo: '第 {n} 轮',
+  turnRail: '轮次导航',
+  turnRailJump: '跳到第 {n} 轮',
   quoteAdd: '引用文本',
   quoteRemove: '移除引用',
   expandTurns: '展开全部 {n} 轮',
@@ -1278,7 +1347,56 @@ const EN: Dict = {
   emptyFiledTitle: 'Everything is filed away',
   emptyFiledBody: 'Filed tasks live in the workspace folders above. A new dispatch shows up here.',
   emptyBody: 'Click a workspace card or type # to pick a workspace or session, then write the task. File a finished card away and it moves into that workspace folder.',
-  emptyWorkspaces: 'No workspaces yet. Register a directory under Workspaces in the sidebar first.',
+  emptyWorkspaces: 'No workspaces yet. Choose a directory with “New workspace”.',
+  wsNew: 'New workspace',
+  wsNewHint: 'The main directory is the task working directory; attached directories are writable too',
+  wsManage: 'Manage',
+  wsManageTitle: 'Manage workspaces',
+  wsManageOne: 'Manage {name}',
+  wsMainDir: 'Main directory',
+  wsMainDirHint: 'This directory is the task working directory',
+  wsDisplayName: 'Display name (optional)',
+  wsExtraDirs: 'Attached directories (optional)',
+  wsExtraDirHint: 'Writable: tasks may change files here; Read-only: listed but never granted',
+  wsScopeHint: 'Applies to every session opened in this workspace, including from the sidebar',
+  wsAddDir: 'Add directory',
+  wsPickDir: 'Choose…',
+  wsCreate: 'Create',
+  wsCreated: 'Added workspace {name}',
+  wsExisted: 'That directory is already registered; selected it',
+  wsDirs: 'Directories',
+  wsDirsTitle: 'Directories of {name}',
+  wsDirsCount: '{n} dirs',
+  wsDirsSaved: 'Updated {n} directories',
+  wsDirsTakeEffectHint: 'After saving, later reads and writes reach these directories; running commands keep their current grants',
+  wsRetryDirs: 'Retry saving directories',
+  wsRename: 'Rename',
+  wsRenameTitle: 'Change display name',
+  wsRenameHint: 'Only the display name changes; the directory never moves',
+  wsRenamed: 'Renamed to {name}',
+  wsRemove: 'Remove',
+  wsRemoveTitle: 'Remove workspace {name}?',
+  wsRemoveDesc: 'Removed from the list only; the folder and its sessions stay. Its tasks move to “removed workspaces”.',
+  wsRemoveKeep: 'Attached directories are kept and come back when the same directory is registered again.',
+  wsRemoveRisk: '{tasks} tasks still running, {cards} cards.',
+  wsEmptyCta: 'New workspace',
+  wsRootRw: 'Writable',
+  wsRootRo: 'Read-only',
+  wsRootMode: 'Directory permission',
+  wsRootRwHint: 'Tasks may modify files here',
+  wsRootRoHint: 'No write grant; tasks can read but not change it',
+  wsRemoveDir: 'Remove this directory',
+  wsUnsupported: 'This version cannot manage workspaces from the board',
+  wsHostUnavailable: 'The Host half is unavailable; the directories were not saved',
+  wsNameRequired: 'The name cannot be empty',
+  errNameConflict: 'That name is already taken',
+  errInvalidPath: 'That directory does not exist or cannot back a workspace',
+  errNotFound: 'That workspace was already removed',
+  errBadRoot: 'That directory is unusable (missing, a symlink, or read-only inside a writable range)',
+  errPickerUnavailable: 'This environment cannot open the system picker; paste an absolute path',
+  errRootSame: 'The main directory cannot also be an attached directory',
+  cancel: 'Cancel',
+  save: 'Save',
   composerPlaceholder: 'Type # to pick a workspace (new session) or a session (continue it), then write the task. ⌘/Ctrl + Enter sends',
   noWorkspace: 'Pick a workspace first',
   modeNew: 'New',
@@ -1329,6 +1447,8 @@ const EN: Dict = {
   pendingContext: 'Context',
   noOutput: '(this turn finished with no text output)',
   turnNo: 'Turn {n}',
+  turnRail: 'Turn navigation',
+  turnRailJump: 'Jump to turn {n}',
   quoteAdd: 'Quote text',
   quoteRemove: 'Remove quote',
   expandTurns: 'Show all {n} turns',
@@ -2750,6 +2870,32 @@ async function makeThumbnail(file: File): Promise<string | undefined> {
 // Board engine
 // ---------------------------------------------------------------------------
 
+/**
+ * Normalize one Host `roots` map into entries the panel can render.
+ * @param raw - decoded `roots` object from the Host, or anything else.
+ * @returns attached directories per main path; unreadable entries are dropped.
+ */
+function normalizeWorkspaceRoots(raw: unknown): Record<string, WorkspaceRoot[]> {
+  const out: Record<string, WorkspaceRoot[]> = {}
+  if (raw === null || typeof raw !== 'object') return out
+  for (const [path, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue
+    const rows: WorkspaceRoot[] = []
+    for (const entry of list) {
+      const value = entry as { path?: unknown; mode?: unknown }
+      if (typeof value?.path !== 'string' || value.path.length === 0) continue
+      rows.push({ path: value.path, mode: value.mode === 'ro' ? 'ro' : 'rw' })
+    }
+    if (rows.length > 0) out[path] = rows
+  }
+  return out
+}
+
+/** Outcome of one workspace registry action, already localized for its dialog. */
+type WorkspaceActionResult =
+  | { ok: true; workspaceId?: string; path?: string; created?: boolean }
+  | { ok: false; code: string; message: string; workspaceId?: string; workspacePath?: string }
+
 class Board {
   readonly ctx: any
   private readonly listeners = new Set<() => void>()
@@ -2776,8 +2922,20 @@ class Board {
   private readonly allTurnsOpen = new Map<string, boolean>()
   /** When the board panel left the screen; a turn finished after it opens on return. */
   private awaySince: number | null = null
-  private snapshot: Snapshot = { threads: [], unread: 0, error: null, ready: false, toast: null }
+  private snapshot: Snapshot = {
+    threads: [],
+    unread: 0,
+    error: null,
+    ready: false,
+    toast: null,
+    roots: {},
+    rootsSupported: false,
+  }
   private threads: Thread[] = []
+  /** Attached directories per workspace main path; Host-owned and reloadable. */
+  private roots: Record<string, WorkspaceRoot[]> = {}
+  /** Whether the Host reported per-Session grants; hides the directory controls when false. */
+  private rootsSupported = false
   private settings: Settings = { ...DEFAULT_SETTINGS }
   private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list' }
   /** Unsent input per composer; in-memory, so a panel switch keeps it. */
@@ -2794,6 +2952,8 @@ class Board {
   private storageMode: 'pending' | 'host' | 'offline' = 'pending'
   /** Persistent notice shown while the durable ledger is unavailable. */
   private storageNotice: string | null = null
+  /** Why the last ledger connection failed; shown inside the notice. */
+  private ledgerFailure: string | null = null
   /** Revision of the last acknowledged Host write, for conflict detection. */
   private ledgerRev = 0
   /** Signature of every row the Host acknowledged, keyed by `<table>:<key>`. */
@@ -3199,7 +3359,15 @@ class Board {
       this.settings = { ...DEFAULT_SETTINGS }
       this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list' }
     }
-    this.snapshot = { threads: this.threads.slice(), unread: 0, error: null, ready: true, toast: null }
+    this.snapshot = {
+      threads: this.threads.slice(),
+      unread: 0,
+      error: null,
+      ready: true,
+      toast: null,
+      roots: this.roots,
+      rootsSupported: this.rootsSupported,
+    }
   }
 
   /**
@@ -3250,10 +3418,19 @@ class Board {
         headers: { accept: 'application/json' },
         signal: AbortSignal.timeout(LEDGER_TIMEOUT_MS),
       })
-      if (!response.ok) return null
+      if (!response.ok) {
+        this.ledgerFailure = `HTTP ${response.status}`
+        return null
+      }
       const body = await response.json()
-      return body?.ok === true ? body : null
-    } catch {
+      if (body?.ok !== true) {
+        this.ledgerFailure = typeof body?.error === 'string' ? body.error : 'state rejected'
+        return null
+      }
+      this.ledgerFailure = null
+      return body
+    } catch (error) {
+      this.ledgerFailure = error instanceof Error ? error.message : String(error)
       return null
     }
   }
@@ -3288,7 +3465,16 @@ class Board {
    * @returns nothing; the board ends in host mode or in the visible offline mode.
    */
   private async bootLedger(): Promise<void> {
-    let state = await this.fetchLedgerState()
+    // The desktop Host may still be releasing the previous process's database
+    // handle when the first panel paints; a couple of backed-off retries turn
+    // that transient lock into a normal boot instead of a permanent offline
+    // notice (the notice is only dismissed by a reload).
+    let state: any = null
+    for (const wait of LEDGER_BOOT_RETRY_MS) {
+      if (wait > 0) await new Promise(resolve => window.setTimeout(resolve, wait))
+      state = await this.fetchLedgerState()
+      if (state !== null) break
+    }
     if (state === null) {
       this.setLedgerOffline(this.t('storageOffline'))
       return
@@ -3355,7 +3541,7 @@ class Board {
   /** Leave the board usable but explicit about the missing durable store. */
   private setLedgerOffline(message: string): void {
     this.storageMode = 'offline'
-    this.storageNotice = message
+    this.storageNotice = this.ledgerFailure === null ? message : `${message}（${this.ledgerFailure}）`
     this.emit()
   }
 
@@ -3475,7 +3661,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
@@ -3497,6 +3683,8 @@ class Board {
       ...(this.focus === null ? {} : { focus: this.focus }),
       ...(this.replyFold === 0 ? {} : { replyFold: this.replyFold }),
       ...(this.repliesFolded ? { repliesFolded: true } : {}),
+      roots: this.roots,
+      rootsSupported: this.rootsSupported,
     }
     for (const listener of this.listeners) {
       try {
@@ -4568,6 +4756,213 @@ class Board {
     if (!workspaceId) return undefined
     const items: WorkspaceRow[] = this.ctx.workspaces.list.getSnapshot()?.items ?? []
     return items.find((item: WorkspaceRow) => item.workspaceId === workspaceId)
+  }
+
+  /** Attached directories of one workspace, in the Host's stored order. */
+  workspaceRoots(path: string): readonly WorkspaceRoot[] {
+    return this.roots[path] ?? []
+  }
+
+  /** Registry identity of the workspace registered at one canonical path. */
+  workspaceIdByPath(path: string): string | null {
+    const items: WorkspaceRow[] = this.ctx.workspaces.list.getSnapshot()?.items ?? []
+    return items.find((item: WorkspaceRow) => item.path === path)?.workspaceId ?? null
+  }
+
+  /** Whether this Host can grant attached directories; hides the controls when false. */
+  grantsSupported(): boolean {
+    return this.rootsSupported
+  }
+
+  /**
+   * Read every workspace's attached directories from the Host.
+   *
+   * A missing Host half, or one older than this feature, leaves the panel on
+   * its single-directory behavior instead of failing.
+   * @returns nothing.
+   */
+  async loadWorkspaceRoots(): Promise<void> {
+    const reply = await this.ledgerRequest('roots')
+    if (reply === null || reply.ok !== true) {
+      if (this.rootsSupported) {
+        this.rootsSupported = false
+        this.emit()
+      }
+      return
+    }
+    this.roots = normalizeWorkspaceRoots(reply.roots)
+    this.rootsSupported = reply.supported === true
+    this.emit()
+  }
+
+  /**
+   * Ask the Host's directory picker for one absolute path.
+   * @returns the picked path, or why the picker produced none.
+   */
+  async pickDirectory(): Promise<{ ok: true; path: string } | { ok: false; reason: 'cancelled' | 'unavailable' }> {
+    try {
+      const picked = await this.ctx.uiWorkspace.pickDirectory()
+      return typeof picked === 'string' && picked.length > 0
+        ? { ok: true, path: picked }
+        : { ok: false, reason: 'cancelled' }
+    } catch {
+      return { ok: false, reason: 'unavailable' }
+    }
+  }
+
+  /**
+   * Register one directory as a workspace, name it, and attach its directories.
+   *
+   * The three steps run in order and do not roll back: a Workspace that exists
+   * with unnamed directories is a valid state the dialog can retry.
+   * @param input - main directory, optional display title, and attached directories.
+   * @returns the created Workspace, or a localized failure.
+   */
+  async createWorkspace(input: { path: string; title: string; roots: WorkspaceRoot[] }): Promise<WorkspaceActionResult> {
+    const path = input.path.trim()
+    if (path.length === 0) return { ok: false, code: 'invalid-path', message: this.t('errInvalidPath') }
+    let view: any
+    let created = true
+    try {
+      const remote = this.workspaceRemote()
+      if (remote !== undefined && typeof remote.create === 'function') {
+        const reply = await remote.create({ path })
+        if (reply?.ok !== true) return this.workspaceFailure(reply?.error)
+        view = reply.value?.workspace
+        created = reply.value?.created === true
+      } else if (typeof this.ctx.workspaces?.create === 'function') {
+        view = await this.ctx.workspaces.create({ path })
+      } else {
+        return { ok: false, code: 'unsupported', message: this.t('wsUnsupported') }
+      }
+    } catch (error) {
+      return this.workspaceFailure(error)
+    }
+    if (view === undefined || typeof view.path !== 'string') {
+      return { ok: false, code: 'invalid-path', message: this.t('errInvalidPath') }
+    }
+    const title = input.title.trim()
+    if (title.length > 0 && title !== view.title) {
+      const renamed = await this.renameWorkspace(view.workspaceId, title)
+      if (!renamed.ok) return renamed
+    }
+    if (input.roots.length > 0) {
+      const saved = await this.saveWorkspaceRoots(view.path, input.roots)
+      if (!saved.ok) {
+        return {
+          ok: false,
+          code: 'roots',
+          message: saved.message,
+          workspaceId: view.workspaceId,
+          workspacePath: view.path,
+        }
+      }
+    }
+    return { ok: true, workspaceId: view.workspaceId, path: view.path, created }
+  }
+
+  /**
+   * Rename one workspace; the directory never moves.
+   * @param workspaceId - workspace to rename.
+   * @param title - new display title.
+   * @returns success, or the Host's failure mapped to a message.
+   */
+  async renameWorkspace(workspaceId: string, title: string): Promise<WorkspaceActionResult> {
+    const trimmed = title.trim()
+    if (trimmed.length === 0) return { ok: false, code: 'empty-title', message: this.t('wsNameRequired') }
+    try {
+      const remote = this.workspaceRemote()
+      if (remote !== undefined && typeof remote.rename === 'function') {
+        const reply = await remote.rename({ workspaceId, title: trimmed })
+        if (reply?.ok !== true) return this.workspaceFailure(reply?.error)
+      } else if (typeof this.ctx.workspaces?.rename === 'function') {
+        await this.ctx.workspaces.rename(workspaceId, trimmed)
+      } else {
+        return { ok: false, code: 'unsupported', message: this.t('wsUnsupported') }
+      }
+      return { ok: true }
+    } catch (error) {
+      return this.workspaceFailure(error)
+    }
+  }
+
+  /**
+   * Remove one workspace from the list without touching its directory or Sessions.
+   *
+   * The Host does not check running work, so the caller confirms that first.
+   * Local state that pointed at the removed Workspace is cleared here.
+   * @param workspaceId - workspace to remove.
+   * @returns success, or a localized failure.
+   */
+  async removeWorkspace(workspaceId: string): Promise<WorkspaceActionResult> {
+    try {
+      const remote = this.workspaceRemote()
+      if (remote !== undefined && typeof remote.delete === 'function') {
+        const reply = await remote.delete({ workspaceId })
+        if (reply?.ok !== true) return this.workspaceFailure(reply?.error)
+      } else if (typeof this.ctx.workspaces?.delete === 'function') {
+        await this.ctx.workspaces.delete(workspaceId)
+      } else {
+        return { ok: false, code: 'unsupported', message: this.t('wsUnsupported') }
+      }
+    } catch (error) {
+      return this.workspaceFailure(error)
+    }
+    this.draftSessions.delete(workspaceId)
+    this.draftCreating.delete(workspaceId)
+    if (this.ui.selectedWorkspaceId === workspaceId) {
+      this.ui = { ...this.ui, selectedWorkspaceId: null }
+      this.save()
+    }
+    this.emit()
+    return { ok: true }
+  }
+
+  /**
+   * Replace one workspace's attached directories.
+   *
+   * The Host canonicalizes every path, so the returned map replaces the local
+   * cache instead of echoing what was sent.
+   * @param path - workspace main directory as the Host reported it.
+   * @param roots - directories to attach; an empty list clears them.
+   * @returns success, or a localized failure.
+   */
+  async saveWorkspaceRoots(path: string, roots: WorkspaceRoot[]): Promise<WorkspaceActionResult> {
+    const reply = await this.ledgerRequest('roots', {
+      path,
+      roots: roots.map(entry => ({ path: entry.path, mode: entry.mode })),
+    })
+    if (reply === null) return { ok: false, code: 'host-unavailable', message: this.t('wsHostUnavailable') }
+    if (reply.ok !== true) {
+      const detail = typeof reply.detail === 'string' && reply.detail.length > 0 ? `：${reply.detail}` : ''
+      return { ok: false, code: String(reply.error ?? 'bad-root'), message: `${this.t('errBadRoot')}${detail}` }
+    }
+    this.roots = normalizeWorkspaceRoots(reply.roots)
+    this.rootsSupported = reply.supported === true
+    this.emit()
+    return { ok: true }
+  }
+
+  /** The Workspace remote namespace, when this client composes it. */
+  private workspaceRemote(): any {
+    try {
+      return this.ctx.get?.('remote.workspace')
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Map one Host or carrier failure onto a sentence the dialog can show. */
+  private workspaceFailure(error: any): { ok: false; code: string; message: string } {
+    const code = typeof error?.rpcError?.code === 'string'
+      ? error.rpcError.code
+      : typeof error?.code === 'string'
+        ? error.code
+        : String(error?.message ?? error)
+    if (code.includes('name-conflict')) return { ok: false, code, message: this.t('errNameConflict') }
+    if (code.includes('invalid-path')) return { ok: false, code, message: this.t('errInvalidPath') }
+    if (code.includes('not-found')) return { ok: false, code, message: this.t('errNotFound') }
+    return { ok: false, code, message: String(error?.message ?? error) }
   }
 
   private sessionList(): SessionList {
@@ -6651,6 +7046,198 @@ const CSS = `
 .db-ws-foot { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
 .db-ws-wait { color: var(--dsw-alias-state-warn-label); }
 .db-ws-empty { padding: 0 0 11px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.db-ws-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.db-ws-cell { position: relative; display: flex; min-width: 0; }
+.db-ws-cell .db-ws-card { flex: 1; min-width: 0; }
+.db-ws-add, .db-ws-manage {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-ws-add { width: 22px; padding: 0; }
+.db-ws-manage { padding: 0 7px; }
+.db-ws-add:hover, .db-ws-manage:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-color: var(--dsw-alias-border-l4);
+  color: var(--dsw-alias-label-primary);
+}
+.db-ws-more {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .12s ease;
+}
+.db-ws-cell:hover .db-ws-more, .db-ws-cell:focus-within .db-ws-more { opacity: 1; pointer-events: auto; }
+.db-ws-more:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-ws-cell:hover .db-ws-check { opacity: 0; }
+@media (hover: none) {
+  .db-ws-more { opacity: 1; pointer-events: auto; }
+  /* Touch has no hover to reveal the corner control, so the selection cue
+     (border, background, aria-pressed) carries the state instead of the glyph. */
+  .db-ws-check { display: none; }
+}
+.db-ws-dirs { color: var(--dsw-alias-state-business-primary); }
+.db-ws-modal { max-width: min(560px, calc(100vw - 24px)); }
+.db-ws-form { display: flex; flex-direction: column; gap: 14px; padding: 14px 16px 16px; max-height: min(70vh, 560px); overflow: auto; }
+.db-field-row { display: flex; align-items: center; gap: 6px; }
+.db-field-row .db-text-input { flex: 1; min-width: 0; }
+.db-text-input {
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.db-text-input:focus { border-color: var(--dsw-alias-state-business-primary); }
+.db-field-hint { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 1.5; }
+.db-field-hints { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+.db-dir-list { display: flex; flex-direction: column; gap: 6px; }
+.db-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md, 6px);
+  background: var(--dsw-alias-bg-layer-2);
+}
+.db-dir-row:hover { border-color: var(--dsw-alias-border-l3); }
+.db-dir-glyph { flex: none; display: inline-flex; color: var(--dsw-alias-label-tertiary); }
+.db-dir-row:hover .db-dir-glyph { color: var(--dsw-alias-label-secondary); }
+.db-dir-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.db-dir-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--dsw-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.db-dir-path {
+  direction: rtl;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--dsw-font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.db-dir-modes {
+  flex: none;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+}
+.db-dir-mode {
+  min-width: 30px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.db-dir-mode:hover { color: var(--dsw-alias-label-primary); }
+.db-dir-mode.is-active {
+  background: var(--dsw-alias-interactive-bg-active);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+.db-dir-mode:focus-visible, .db-dir-add-btn:focus-visible, .db-dir-remove:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+}
+.db-dir-remove {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.db-dir-remove:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-state-error-primary); }
+.db-dir-add { display: flex; }
+.db-dir-add-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px dashed var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md, 6px);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-dir-add-btn:hover {
+  border-color: var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.db-ws-form-error { color: var(--dsw-alias-state-error-primary); font-size: 11.5px; line-height: 1.5; }
+.db-ws-confirm-text { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.6; }
+.db-ws-confirm-risk { margin: 8px 0 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; font-weight: 600; }
+.db-ws-confirm-note { margin: 8px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-manage-list { display: flex; flex-direction: column; }
+.db-manage-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.db-manage-row:last-child { border-bottom: 0; }
+.db-manage-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.db-manage-name { font-size: 12.5px; font-weight: 600; }
+.db-manage-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
+.db-manage-actions { flex: none; display: flex; align-items: center; gap: 2px; }
+.db-wsmenu .db-openmenu-row { flex: none; width: 100%; }
+.db-wsmenu .db-openmenu-row.is-danger:hover { color: var(--dsw-alias-state-error-primary); }
+.db-btn.is-danger-solid { background: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); color: #fff; }
 .db-folders .db-zone-inner { padding-bottom: 1px; }
 .db-folder-row { display: flex; gap: 8px; padding: 0 0 10px; overflow-x: auto; }
 .db-folder {
@@ -6767,6 +7354,7 @@ const CSS = `
   font-size: 12px;
 }
 .db-card {
+  position: relative;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-layer-1);
@@ -7200,7 +7788,95 @@ const CSS = `
   cursor: pointer;
 }
 /* One card holds its turns; only the latest shows until the card is expanded. */
-.db-turns { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin-top: 10px; }
+.db-turns { position: relative; display: flex; flex-direction: column; gap: 8px; min-width: 0; margin-top: 10px; padding-left: 8px; }
+/* The card's own left margin holds a fixed-pitch rail of its turns. It is
+   placed absolutely inside the card so it cannot be mistaken for a board-wide
+   rail, and the sticky inner follows the turns while the feed scrolls, so a
+   folded or very tall card keeps its controls in reach. Marks for turns the
+   folded card does not render stay clickable and open the card on that turn. */
+.db-turn-rail {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -12px;
+  width: 14px;
+  pointer-events: none;
+}
+.db-turn-rail-inner {
+  position: sticky;
+  top: 8px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  max-height: min(100%, 420px, calc(100dvh - 96px));
+  padding-top: 2px;
+  pointer-events: auto;
+}
+.db-turn-rail-toggle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary));
+  cursor: pointer;
+  opacity: .6;
+  transition: opacity .14s ease, background .14s ease, color .14s ease;
+}
+.db-turn-rail-toggle:hover { opacity: 1; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-turn-rail-toggle:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; opacity: 1; }
+.db-turn-rail-marks {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.db-turn-rail-marks::-webkit-scrollbar { display: none; }
+.db-turn-mark {
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  cursor: pointer;
+}
+.db-turn-mark::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 12px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--dsw-alias-border-l3, var(--dsw-alias-border-l2));
+  content: '';
+  transform: translateY(-50%) scaleX(.6);
+  transform-origin: left center;
+  transition: transform .14s ease, background-color .14s ease, opacity .14s ease;
+}
+.db-turn-mark.is-hidden::before { opacity: .4; transform: translateY(-50%) scaleX(.4); }
+.db-turn-mark:hover::before { background: var(--dsw-alias-label-secondary); transform: translateY(-50%) scaleX(1); }
+.db-turn-mark.is-active::before { opacity: 1; background: var(--dsw-alias-label-primary); transform: translateY(-50%) scaleX(1); }
+.db-turn-mark.is-busy::before { animation: db-turn-mark-busy 1s ease-in-out infinite; }
+.db-turn-mark:focus-visible { outline: 1px solid var(--dsw-alias-state-business-primary); outline-offset: -1px; }
+.db-turn-mark:focus-visible::before { background: var(--dsw-alias-label-primary); transform: translateY(-50%) scaleX(1); }
+@keyframes db-turn-mark-busy { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) {
+  .db-turn-mark::before { transition: none; }
+  .db-turn-mark.is-busy::before { animation: none; }
+}
 /* Each turn is its own surface, so a card reads as a stack of rounds. */
 .db-turn {
   display: flex;
@@ -11200,8 +11876,19 @@ function WorkspaceZone(props: {
   onQuery: (value: string) => void
   onToggle: () => void
   onSelect: (workspaceId: string | null) => void
+  /** Attached directories per workspace main path. */
+  roots: Record<string, WorkspaceRoot[]>
+  /** Whether the directory controls may show at all. */
+  rootsSupported: boolean
+  onCreate: () => void
+  onManage: () => void
+  onAction: (kind: 'rename' | 'roots' | 'remove', workspace: WorkspaceRow) => void
 }) {
-  const { t, workspaces, sessions, statuses, collapsed, selectedId, query, onQuery, onToggle, onSelect } = props
+  const {
+    t, workspaces, sessions, statuses, collapsed, selectedId, query, onQuery, onToggle, onSelect,
+    roots, rootsSupported, onCreate, onManage, onAction,
+  } = props
+  const [menu, setMenu] = useState<{ workspace: WorkspaceRow; left: number; top: number } | null>(null)
   const folded = query.trim()
   const visible = useMemo(() => {
     if (folded.length === 0) return workspaces
@@ -11225,11 +11912,29 @@ function WorkspaceZone(props: {
         note={t('workspacePickHint')}
       >
         <SearchBox value={query} placeholder={t('workspaceSearch')} clearLabel={t('searchClear')} onChange={onQuery} />
+        <button
+          type="button"
+          className="db-ws-add"
+          data-db="workspace-create"
+          title={t('wsNew')}
+          aria-label={t('wsNew')}
+          onClick={onCreate}
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden>
+            <path d="M8 2v12M2 8h12" />
+          </svg>
+        </button>
+        {workspaces.length === 0 ? null : (
+          <button type="button" className="db-ws-manage" onClick={onManage}>{t('wsManage')}</button>
+        )}
       </ZoneHead>
       <div className="db-zone-body">
         <div className="db-zone-inner">
           {workspaces.length === 0 ? (
-            <div className="db-ws-empty">{t('emptyWorkspaces')}</div>
+            <div className="db-ws-empty">
+              <span>{t('emptyWorkspaces')}</span>
+              <button type="button" className="db-btn is-primary" onClick={onCreate}>{t('wsEmptyCta')}</button>
+            </div>
           ) : visible.length === 0 ? (
             <div className="db-ws-empty">{t('searchEmptyWorkspaces')}</div>
           ) : (
@@ -11244,42 +11949,136 @@ function WorkspaceZone(props: {
                 }, 0)
                 const label = workspaceLabel(workspace)
                 const selected = workspace.workspaceId === selectedId
+                const dirs = roots[workspace.path] ?? []
+                const dirTitle = dirs
+                  .map(entry => `${entry.path}${entry.mode === 'ro' ? t('wsRootRo') : ''}`)
+                  .join('\n')
                 return (
-                  <button
-                    key={workspace.workspaceId}
-                    type="button"
-                    className={`db-ws-card${selected ? ' is-selected' : ''}${running > 0 ? ' is-busy' : ''}`}
-                    aria-pressed={selected}
-                    title={workspace.path}
-                    onClick={() => onSelect(selected ? null : workspace.workspaceId)}
-                  >
-                    <span className="db-ws-head">
-                      <span className="db-ws-avatar" aria-hidden>{workspaceInitial(label)}</span>
-                      <span className="db-ws-name">{label}</span>
-                      <span className="db-spacer" />
-                      {running > 0 ? (
-                        <span className="db-ws-live"><span className="db-dot is-running" />{running}</span>
-                      ) : null}
-                      {selected ? <span className="db-ws-check" aria-hidden>✓</span> : null}
-                    </span>
-                    <span className="db-ws-path">{workspace.path}</span>
-                    <span className="db-ws-foot">
-                      <span>{t('workspaceSessions', { n: rows.length })}</span>
-                      {waiting > 0 ? <span className="db-ws-wait">{t('railPending', { n: waiting })}</span> : null}
-                      <span className="db-spacer" />
-                      <span className="db-ctx-mini" aria-hidden>
-                        <span className="db-ctxfill" style={{ width: `${maxPercent}%`, background: contextTone(maxPercent) }} />
+                  <div key={workspace.workspaceId} className={`db-ws-cell${selected ? ' is-selected' : ''}`}>
+                    <button
+                      type="button"
+                      className={`db-ws-card${selected ? ' is-selected' : ''}${running > 0 ? ' is-busy' : ''}`}
+                      aria-pressed={selected}
+                      title={workspace.path}
+                      onClick={() => onSelect(selected ? null : workspace.workspaceId)}
+                    >
+                      <span className="db-ws-head">
+                        <span className="db-ws-avatar" aria-hidden>{workspaceInitial(label)}</span>
+                        <span className="db-ws-name">{label}</span>
+                        <span className="db-spacer" />
+                        {running > 0 ? (
+                          <span className="db-ws-live"><span className="db-dot is-running" />{running}</span>
+                        ) : null}
+                        {selected ? <span className="db-ws-check" aria-hidden>✓</span> : null}
                       </span>
-                      <span>{maxPercent > 0 ? `${maxPercent}%` : '—'}</span>
-                    </span>
-                  </button>
+                      <span className="db-ws-path">{workspace.path}</span>
+                      <span className="db-ws-foot">
+                        {dirs.length > 0 ? (
+                          <span className="db-ws-dirs" title={dirTitle}>{t('wsDirsCount', { n: dirs.length })}</span>
+                        ) : null}
+                        <span>{t('workspaceSessions', { n: rows.length })}</span>
+                        {waiting > 0 ? <span className="db-ws-wait">{t('railPending', { n: waiting })}</span> : null}
+                        <span className="db-spacer" />
+                        <span className="db-ctx-mini" aria-hidden>
+                          <span className="db-ctxfill" style={{ width: `${maxPercent}%`, background: contextTone(maxPercent) }} />
+                        </span>
+                        <span>{maxPercent > 0 ? `${maxPercent}%` : '—'}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="db-ws-more"
+                      aria-haspopup="menu"
+                      aria-label={t('wsManageOne', { name: label })}
+                      title={t('wsManageOne', { name: label })}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        const rect = event.currentTarget.getBoundingClientRect()
+                        setMenu({ workspace, left: rect.right, top: rect.bottom + 4 })
+                      }}
+                    >⋯</button>
+                  </div>
                 )
               })}
             </div>
           )}
         </div>
       </div>
+      {menu === null ? null : (
+        <WorkspaceCardMenu
+          t={t}
+          workspace={menu.workspace}
+          left={menu.left}
+          top={menu.top}
+          rootsSupported={rootsSupported}
+          onClose={() => setMenu(null)}
+          onAction={(kind) => {
+            const workspace = menu.workspace
+            setMenu(null)
+            onAction(kind, workspace)
+          }}
+        />
+      )}
     </section>
+  )
+}
+
+/** Actions for one workspace card, anchored at the button that opened them. */
+function WorkspaceCardMenu(props: {
+  t: Locale
+  workspace: WorkspaceRow
+  left: number
+  top: number
+  rootsSupported: boolean
+  onClose: () => void
+  onAction: (kind: 'rename' | 'roots' | 'remove') => void
+}) {
+  const { t, workspace, left, top, rootsSupported, onClose, onAction } = props
+  const ref = useRef<HTMLDivElement | null>(null)
+  const width = 168
+  const view = viewportSize()
+  const x = Math.min(Math.max(8, left - width), Math.max(8, view.width - width - 8))
+  const y = Math.min(Math.max(8, top), Math.max(8, view.height - 132))
+
+  useEffect(() => {
+    const onDown = (event: MouseEvent): void => {
+      const node = event.target
+      if (node instanceof Node && ref.current?.contains(node)) return
+      onClose()
+    }
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') onClose() }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  if (runtimeCreatePortal === null) return null
+  return runtimeCreatePortal(
+    <div
+      className="db-openmenu db-wsmenu"
+      role="menu"
+      ref={ref}
+      style={{ left: x, top: y, width }}
+      onMouseDown={event => event.stopPropagation()}
+    >
+      <div className="db-openmenu-head" title={workspace.path}>{workspaceLabel(workspace)}</div>
+      <button type="button" role="menuitem" className="db-openmenu-row" onClick={() => onAction('rename')}>
+        {t('wsRename')}
+      </button>
+      {rootsSupported ? (
+        <button type="button" role="menuitem" className="db-openmenu-row" onClick={() => onAction('roots')}>
+          {t('wsDirs')}
+        </button>
+      ) : null}
+      <div className="db-openmenu-sep" />
+      <button type="button" role="menuitem" className="db-openmenu-row is-danger" onClick={() => onAction('remove')}>
+        {t('wsRemove')}
+      </button>
+    </div>,
+    document.body,
   )
 }
 
@@ -13156,6 +13955,89 @@ function ThreadCard(props: {
     ? orderTurns(turns)
     : orderTurns(turns.filter(candidate => shownTurns.has(candidate)))
 
+  // The rail mirrors the card's turns in its left gutter, newest first like the
+  // turns themselves. Its quick toggle is the footer's text button made
+  // reachable: a card taller than the viewport no longer has to be scrolled to
+  // its end to be folded.
+  const railTurns = orderTurns(turns)
+  const showRail = turns.length >= 2
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(() => railTurns[0]?.id ?? null)
+  const [jump, setJump] = useState<{ id: string; nonce: number } | null>(null)
+  const appliedJump = useRef<{ id: string; nonce: number } | null>(null)
+
+  /** Show one turn from the rail: a folded card opens first, then scrolls. */
+  const jumpToTurn = (turnId: string): void => {
+    if (!visible.some(candidate => candidate.id === turnId)) setAllTurns(true)
+    setJump(current => ({ id: turnId, nonce: (current?.nonce ?? 0) + 1 }))
+  }
+
+  // A click can ask for a turn a folded card renders only after the expansion
+  // commits, so the scroll waits for the node instead of guessing a position.
+  useEffect(() => {
+    if (jump === null || appliedJump.current === jump) return
+    const node = cardRef.current?.querySelector<HTMLElement>(`[data-turn-id="${jump.id}"]`)
+    if (node === null || node === undefined) return
+    appliedJump.current = jump
+    node.scrollIntoView({ block: 'center', behavior: preferredScrollBehavior() })
+    return flashFocus(node)
+  }, [jump, visible.length])
+
+  // The mark under the reading line is the active one. This is a visual cue
+  // only: every mark is a button, and a click decides what happens.
+  useEffect(() => {
+    if (!showRail) return undefined
+    const card = cardRef.current
+    const feed = card?.closest<HTMLElement>('.db-feed')
+    if (card === null || card === undefined || feed === null || feed === undefined) return undefined
+    let frame = 0
+    const read = (): void => {
+      frame = 0
+      const box = feed.getBoundingClientRect()
+      if (box.height <= 0) return
+      // A card scrolled out of the feed cannot own the reading line; skipping
+      // it keeps the scroll handler off every turn of a long board.
+      const cardBox = card.getBoundingClientRect()
+      if (cardBox.bottom < box.top || cardBox.top > box.bottom) return
+      const extents = [...card.querySelectorAll<HTMLElement>('[data-turn-id]')].map(node => ({
+        id: node.dataset.turnId ?? '',
+        bottom: node.getBoundingClientRect().bottom - box.top,
+      }))
+      // The same reading line the Session view uses: near the top of the
+      // scrollport, so the mark names the turn being read, not one guessed
+      // from a proportion of a tall card.
+      setActiveTurnId(pickActiveTurn(extents, Math.min(96, box.height * 0.2)))
+    }
+    const schedule = (): void => {
+      if (frame === 0) frame = window.requestAnimationFrame(read)
+    }
+    read()
+    feed.addEventListener('scroll', schedule, { passive: true })
+    return () => {
+      feed.removeEventListener('scroll', schedule)
+      if (frame !== 0) window.cancelAnimationFrame(frame)
+    }
+  }, [showRail, visible.length])
+
+  // Folding from inside a tall card shrinks it under the reader; if the head
+  // ended up above the feed's edge, bring it back into view. Dragging folds
+  // cards too, and a drag must not scroll.
+  const shownAllTurns = useRef(allTurns)
+  useEffect(() => {
+    if (shownAllTurns.current === allTurns) return
+    shownAllTurns.current = allTurns
+    if (allTurns || dragged) return
+    const card = cardRef.current
+    const feed = card?.closest<HTMLElement>('.db-feed')
+    if (card === null || card === undefined || feed === null || feed === undefined) return
+    const frame = window.requestAnimationFrame(() => {
+      const cardBox = card.getBoundingClientRect()
+      const feedBox = feed.getBoundingClientRect()
+      if (cardBox.top >= feedBox.top || cardBox.bottom <= feedBox.top) return
+      card.scrollIntoView({ block: 'start' })
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [allTurns, dragged])
+
   // The reply box names the Session's own model; load its fold when the list
   // summary has not carried it yet, so the control does not fall back to the
   // deployment default for a Session that chose another route.
@@ -13355,6 +14237,46 @@ function ThreadCard(props: {
       </div>
 
       <div className="db-turns">
+        {showRail ? (
+          <aside className="db-turn-rail">
+            <div className="db-turn-rail-inner">
+              <button
+                type="button"
+                className="db-turn-rail-toggle"
+                title={allTurns ? t('collapseTurns', { n: earlier }) : t('expandTurns', { n: turns.length })}
+                aria-label={allTurns ? t('collapseTurns', { n: earlier }) : t('expandTurns', { n: turns.length })}
+                aria-expanded={allTurns}
+                onClick={() => setAllTurns(value => !value)}
+              >
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  {allTurns
+                    ? <path d="m7 15 5-5 5 5 M 7 20 l 5-5 5 5" />
+                    : <path d="m7 9 5 5 5-5 M 7 4 l 5 5 5-5" />}
+                </svg>
+              </button>
+              <nav className="db-turn-rail-marks" aria-label={t('turnRail')}>
+                {railTurns.map((candidate) => {
+                  const index = turns.indexOf(candidate) + 1
+                  const classes = ['db-turn-mark']
+                  if (!visible.some(item => item.id === candidate.id)) classes.push('is-hidden')
+                  if (activeTurnId === candidate.id) classes.push('is-active')
+                  if (turnLive(candidate)) classes.push('is-busy')
+                  return (
+                    <button
+                      key={candidate.id}
+                      type="button"
+                      className={classes.join(' ')}
+                      title={`${t('turnNo', { n: index })} · ${firstLine(candidate.task, 60)}`}
+                      aria-label={t('turnRailJump', { n: index })}
+                      aria-current={activeTurnId === candidate.id ? 'true' : undefined}
+                      onClick={() => jumpToTurn(candidate.id)}
+                    />
+                  )
+                })}
+              </nav>
+            </div>
+          </aside>
+        ) : null}
         {visible.map(candidate => (
           <TurnBlock
             key={candidate.id}
@@ -13370,6 +14292,7 @@ function ThreadCard(props: {
             fold={foldAnswers}
             foldOpen={foldOpen}
             dragged={dragged}
+            reveal={jump !== null && jump.id === candidate.id ? jump.nonce : 0}
             onPreviewFile={(path, line, changes) => onPreviewFile(thread, candidate, path, line, changes)}
             onFileMenu={(path, line, changes, point) => onFileMenu(thread, candidate, path, line, changes, point)}
             onOpenLink={onOpenLink}
@@ -13663,7 +14586,7 @@ function clampLiveHeight(height: number): number {
 }
 
 /** Scroll behavior that honors the reader's reduced-motion choice. */
-function liveScrollBehavior(): ScrollBehavior {
+function preferredScrollBehavior(): ScrollBehavior {
   try {
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
   } catch {
@@ -13727,13 +14650,13 @@ function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; 
   }
   const scrollTop = (): void => {
     pinnedRef.current = false
-    bodyRef.current?.scrollTo({ top: 0, behavior: liveScrollBehavior() })
+    bodyRef.current?.scrollTo({ top: 0, behavior: preferredScrollBehavior() })
   }
   const page = (direction: 1 | -1): void => {
     const body = bodyRef.current
     if (body === null) return
     pinnedRef.current = false
-    body.scrollBy({ top: direction * Math.max(38, body.clientHeight - 19), behavior: liveScrollBehavior() })
+    body.scrollBy({ top: direction * Math.max(38, body.clientHeight - 19), behavior: preferredScrollBehavior() })
   }
   const beginResize = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return
@@ -14145,6 +15068,8 @@ function TurnBlock(props: {
   foldOpen: boolean
   /** Whether this card is being dragged right now; a drag folds its answers. */
   dragged?: boolean
+  /** Non-zero when the rail asked for this turn; opens its answer. */
+  reveal?: number
   /** Open one file this turn's answer names. */
   onPreviewFile: (path: string, line?: number, changes?: TurnChanges) => void
   /** Open the "open with" menu for one of this turn's files. */
@@ -14154,7 +15079,7 @@ function TurnBlock(props: {
   /** Card-level quote handoff for the pending question box. */
   quoteSink: React.MutableRefObject<((text: string) => boolean) | null>
 }) {
-  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, dragged = false, onPreviewFile, onFileMenu, onOpenLink, quoteSink } = props
+  const { thread, turn, index, latest, pending, elsewhere, elsewhereOwner, board, t, fold, foldOpen, dragged = false, reveal = 0, onPreviewFile, onFileMenu, onOpenLink, quoteSink } = props
   const [open, setOpen] = useState(false)
   // Older turns open with their answer folded: the card stays scannable while
   // the whole history is in reach. A state the board already kept wins, because
@@ -14164,6 +15089,11 @@ function TurnBlock(props: {
   useEffect(() => {
     board.setReplyOpen(thread, turn, reportOpen)
   }, [board, thread, turn, reportOpen])
+  // Reaching a turn from the rail is a request to read it, so its answer opens
+  // even when the turn was folded. A newer jump re-opens it the same way.
+  useEffect(() => {
+    if (reveal > 0) setReportOpen(true)
+  }, [reveal])
   const long = turn.task.length > 260 || turn.task.split('\n').length > 4
   // A dispatch elsewhere folds this answer; the user can open it again. Only a
   // change of the signal counts: a turn that mounts after the dispatch (the
@@ -16458,6 +17388,511 @@ function StatusFilterPicker(props: { t: Locale; value: StatusFilter; onChange: (
   )
 }
 
+// ---------------------------------------------------------------------------
+// Workspace management (create, rename, attached directories, remove)
+// ---------------------------------------------------------------------------
+
+/** Which workspace dialog is open, and the row it acts on. */
+type WorkspaceDialogState =
+  | { kind: 'create' }
+  | { kind: 'rename'; workspaceId: string; title: string }
+  | { kind: 'roots'; workspaceId: string; title: string; path: string }
+  | { kind: 'remove'; workspaceId: string; title: string; path: string; running: number; cards: number }
+
+/** Last path segment of an absolute path, for a default display name. */
+function mainNameOf(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(part => part.length > 0)
+  return parts.length === 0 ? path : parts[parts.length - 1]
+}
+
+/** Shared modal chassis for the workspace dialogs. */
+function BoardModal(props: {
+  t: Locale
+  title: string
+  subtitle?: string
+  width?: number
+  children: React.ReactNode
+  footer: React.ReactNode
+  onClose: () => void
+}) {
+  const { t, title, subtitle, width, children, footer, onClose } = props
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') onClose() }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose])
+  return (
+    <div className="db-modal-mask" onMouseDown={onClose}>
+      <div
+        className="db-modal db-ws-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        style={width === undefined ? undefined : { width }}
+        onMouseDown={event => event.stopPropagation()}
+      >
+        <header className="db-modal-head">
+          <span className="db-modal-titles">
+            <strong>{title}</strong>
+            {subtitle === undefined ? null : <span>{subtitle}</span>}
+          </span>
+          <span className="db-spacer" />
+          <button type="button" className="db-modal-close" aria-label={t('close')} onClick={onClose}>×</button>
+        </header>
+        <div className="db-ws-form">{children}</div>
+        <footer className="db-modal-foot">{footer}</footer>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Split an absolute path into the directory it names and the path above it.
+ *
+ * The row shows them on separate lines: the last segment identifies the
+ * directory, while the parent keeps two directories with the same name apart.
+ * @param path - absolute directory path as the Host stored it.
+ * @returns the final segment and its parent; the parent is empty for a bare name.
+ */
+function splitDirectoryPath(path: string): { name: string; parent: string } {
+  const trimmed = path.replace(/[\\/]+$/, '')
+  const at = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  if (at < 0) return { name: path, parent: '' }
+  const separator = trimmed[at]
+  const name = trimmed.slice(at + 1)
+  if (name.length === 0) return { name: trimmed, parent: '' }
+  const above = trimmed.slice(0, at)
+  return { name, parent: /^[A-Za-z]:$/.test(above) ? `${above}${separator}` : above }
+}
+
+/** Attached-directory editor shared by the create and directory dialogs. */
+function RootsField(props: {
+  t: Locale
+  value: WorkspaceRoot[]
+  onChange: (next: WorkspaceRoot[]) => void
+  onAdd: () => void
+  hint?: string
+}) {
+  const { t, value, onChange, onAdd, hint } = props
+  const setMode = (index: number, mode: 'rw' | 'ro'): void => {
+    onChange(value.map((entry, at) => (at === index ? { ...entry, mode } : entry)))
+  }
+  const remove = (index: number): void => {
+    onChange(value.filter((_, at) => at !== index))
+  }
+  return (
+    <div className="db-field">
+      <span className="db-field-label">{t('wsExtraDirs')}</span>
+      {value.length === 0 ? null : (
+        <div className="db-dir-list">
+          {value.map((entry, index) => {
+            const { name, parent } = splitDirectoryPath(entry.path)
+            return (
+              <div className="db-dir-row" key={`${entry.path}:${index}`}>
+                <span className="db-dir-glyph" aria-hidden><FolderGlyph size={13} /></span>
+                <span className="db-dir-text">
+                  <span className="db-dir-name" title={entry.path}>{name}</span>
+                  {parent.length === 0 ? null : (
+                    <span className="db-dir-path" title={entry.path}><bdi dir="ltr">{parent}</bdi></span>
+                  )}
+                </span>
+                <span className="db-dir-modes" role="group" aria-label={t('wsRootMode')}>
+                  <button
+                    type="button"
+                    className={`db-dir-mode${entry.mode === 'rw' ? ' is-active' : ''}`}
+                    aria-pressed={entry.mode === 'rw'}
+                    title={t('wsRootRwHint')}
+                    onClick={() => setMode(index, 'rw')}
+                  >{t('wsRootRw')}</button>
+                  <button
+                    type="button"
+                    className={`db-dir-mode${entry.mode === 'ro' ? ' is-active' : ''}`}
+                    aria-pressed={entry.mode === 'ro'}
+                    title={t('wsRootRoHint')}
+                    onClick={() => setMode(index, 'ro')}
+                  >{t('wsRootRo')}</button>
+                </span>
+                <button
+                  type="button"
+                  className="db-dir-remove"
+                  aria-label={t('wsRemoveDir')}
+                  title={t('wsRemoveDir')}
+                  onClick={() => remove(index)}
+                >×</button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      <div className="db-dir-add">
+        <button type="button" className="db-dir-add-btn" onClick={onAdd}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+          {t('wsAddDir')}
+        </button>
+      </div>
+      <span className="db-field-hints">
+        <span className="db-field-hint">{hint ?? t('wsExtraDirHint')}</span>
+        <span className="db-field-hint">{t('wsScopeHint')}</span>
+      </span>
+    </div>
+  )
+}
+
+/** Create one workspace: main directory, optional name, optional attached directories. */
+function WorkspaceCreateDialog(props: { t: Locale; board: Board; onClose: () => void }) {
+  const { t, board, onClose } = props
+  const [path, setPath] = useState('')
+  const [title, setTitle] = useState('')
+  const [roots, setRoots] = useState<WorkspaceRoot[]>([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  /** Set when the Workspace exists but its directories failed to save. */
+  const [retryPath, setRetryPath] = useState<string | null>(null)
+  const mainRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => { mainRef.current?.focus() }, [])
+
+  const pickMain = async (): Promise<void> => {
+    const picked = await board.pickDirectory()
+    if (!picked.ok) {
+      if (picked.reason === 'unavailable') setError(t('errPickerUnavailable'))
+      return
+    }
+    setPath(picked.path)
+    setError('')
+  }
+
+  const addRoot = async (): Promise<void> => {
+    const picked = await board.pickDirectory()
+    if (!picked.ok) {
+      if (picked.reason === 'unavailable') setError(t('errPickerUnavailable'))
+      return
+    }
+    if (picked.path === path.trim()) {
+      setError(t('errRootSame'))
+      return
+    }
+    if (roots.some(entry => entry.path === picked.path)) return
+    setRoots([...roots, { path: picked.path, mode: 'rw' }])
+    setError('')
+  }
+
+  const submit = async (): Promise<void> => {
+    if (busy) return
+    if (retryPath !== null) {
+      setBusy(true)
+      const saved = await board.saveWorkspaceRoots(retryPath, roots)
+      setBusy(false)
+      if (!saved.ok) {
+        setError(saved.message)
+        return
+      }
+      board.selectWorkspace(board.workspaceIdByPath(retryPath))
+      board.notify(t('wsDirsSaved', { n: roots.length }))
+      onClose()
+      return
+    }
+    if (path.trim().length === 0) {
+      setError(t('errInvalidPath'))
+      return
+    }
+    setBusy(true)
+    const result = await board.createWorkspace({ path, title, roots })
+    setBusy(false)
+    if (result.ok) {
+      board.selectWorkspace(result.workspaceId ?? null)
+      board.notify(result.created === false
+        ? t('wsExisted')
+        : t('wsCreated', { name: title.trim().length > 0 ? title.trim() : mainNameOf(path) }))
+      onClose()
+      return
+    }
+    if (result.workspacePath !== undefined) setRetryPath(result.workspacePath)
+    setError(result.message)
+  }
+
+  return (
+    <BoardModal
+      t={t}
+      title={t('wsNew')}
+      subtitle={t('wsNewHint')}
+      width={520}
+      onClose={onClose}
+      footer={(
+        <>
+          <span className="db-ws-form-error" role="status">{error}</span>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" onClick={onClose}>{t('cancel')}</button>
+          <button type="button" className="db-btn is-primary" disabled={busy} onClick={() => { void submit() }}>
+            {retryPath === null ? t('wsCreate') : t('wsRetryDirs')}
+          </button>
+        </>
+      )}
+    >
+      <div className="db-field">
+        <span className="db-field-label">{t('wsMainDir')}</span>
+        <div className="db-field-row">
+          <input
+            ref={mainRef}
+            className="db-text-input"
+            value={path}
+            placeholder="/absolute/path/to/project"
+            spellCheck={false}
+            onChange={(event) => { setPath(event.target.value); setError('') }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                void submit()
+              }
+            }}
+          />
+          <button type="button" className="db-btn" onClick={() => { void pickMain() }}>{t('wsPickDir')}</button>
+        </div>
+        <span className="db-field-hint">{t('wsMainDirHint')}</span>
+      </div>
+      <div className="db-field">
+        <span className="db-field-label">{t('wsDisplayName')}</span>
+        <input
+          className="db-text-input"
+          value={title}
+          placeholder={mainNameOf(path)}
+          onChange={event => setTitle(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void submit()
+            }
+          }}
+        />
+      </div>
+      <RootsField t={t} value={roots} onChange={setRoots} onAdd={() => { void addRoot() }} />
+    </BoardModal>
+  )
+}
+
+/** Rename one workspace; the directory never moves. */
+function WorkspaceRenameDialog(props: { t: Locale; board: Board; workspaceId: string; title: string; onClose: () => void }) {
+  const { t, board, workspaceId, title, onClose } = props
+  const [value, setValue] = useState(title)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    inputRef.current?.focus()
+    inputRef.current?.select()
+  }, [])
+
+  const submit = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    const result = await board.renameWorkspace(workspaceId, value)
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.message)
+      return
+    }
+    board.notify(t('wsRenamed', { name: value.trim() }))
+    onClose()
+  }
+
+  return (
+    <BoardModal
+      t={t}
+      title={t('wsRenameTitle')}
+      onClose={onClose}
+      footer={(
+        <>
+          <span className="db-ws-form-error" role="status">{error}</span>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" onClick={onClose}>{t('cancel')}</button>
+          <button type="button" className="db-btn is-primary" disabled={busy} onClick={() => { void submit() }}>{t('save')}</button>
+        </>
+      )}
+    >
+      <div className="db-field">
+        <span className="db-field-label">{t('wsDisplayName')}</span>
+        <input
+          ref={inputRef}
+          className="db-text-input"
+          value={value}
+          onChange={(event) => { setValue(event.target.value); setError('') }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void submit()
+            }
+          }}
+        />
+        <span className="db-field-hint">{t('wsRenameHint')}</span>
+      </div>
+    </BoardModal>
+  )
+}
+
+/** Edit the directories attached to one existing workspace. */
+function WorkspaceRootsDialog(props: { t: Locale; board: Board; path: string; title: string; onClose: () => void }) {
+  const { t, board, path, title, onClose } = props
+  const [roots, setRoots] = useState<WorkspaceRoot[]>(() => board.workspaceRoots(path).map(entry => ({ ...entry })))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const addRoot = async (): Promise<void> => {
+    const picked = await board.pickDirectory()
+    if (!picked.ok) {
+      if (picked.reason === 'unavailable') setError(t('errPickerUnavailable'))
+      return
+    }
+    if (picked.path === path) {
+      setError(t('errRootSame'))
+      return
+    }
+    if (roots.some(entry => entry.path === picked.path)) return
+    setRoots([...roots, { path: picked.path, mode: 'rw' }])
+    setError('')
+  }
+
+  const submit = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    const result = await board.saveWorkspaceRoots(path, roots)
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.message)
+      return
+    }
+    board.notify(t('wsDirsSaved', { n: roots.length }))
+    onClose()
+  }
+
+  return (
+    <BoardModal
+      t={t}
+      title={t('wsDirsTitle', { name: title })}
+      subtitle={path}
+      width={520}
+      onClose={onClose}
+      footer={(
+        <>
+          <span className="db-ws-form-error" role="status">{error}</span>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" onClick={onClose}>{t('cancel')}</button>
+          <button type="button" className="db-btn is-primary" disabled={busy} onClick={() => { void submit() }}>{t('save')}</button>
+        </>
+      )}
+    >
+      <RootsField t={t} value={roots} onChange={setRoots} onAdd={() => { void addRoot() }} hint={t('wsDirsTakeEffectHint')} />
+    </BoardModal>
+  )
+}
+
+/** Confirm removing one workspace from the list. */
+function WorkspaceRemoveDialog(props: {
+  t: Locale
+  board: Board
+  workspaceId: string
+  title: string
+  running: number
+  cards: number
+  onClose: () => void
+}) {
+  const { t, board, workspaceId, title, running, cards, onClose } = props
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const submit = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    const result = await board.removeWorkspace(workspaceId)
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.message)
+      return
+    }
+    board.notify(t('wsRemoved', { name: title }))
+    onClose()
+  }
+
+  return (
+    <BoardModal
+      t={t}
+      title={t('wsRemoveTitle', { name: title })}
+      onClose={onClose}
+      footer={(
+        <>
+          <span className="db-ws-form-error" role="status">{error}</span>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" onClick={onClose}>{t('cancel')}</button>
+          <button type="button" className="db-btn is-primary is-danger-solid" disabled={busy} onClick={() => { void submit() }}>
+            {t('wsRemove')}
+          </button>
+        </>
+      )}
+    >
+      <p className="db-ws-confirm-text">{t('wsRemoveDesc')}</p>
+      {running > 0 || cards > 0 ? (
+        <p className="db-ws-confirm-risk">{t('wsRemoveRisk', { tasks: running, cards })}</p>
+      ) : null}
+      <p className="db-ws-confirm-note">{t('wsRemoveKeep')}</p>
+    </BoardModal>
+  )
+}
+
+/** One list of every workspace with its management actions. */
+function WorkspaceManageDialog(props: {
+  t: Locale
+  workspaces: WorkspaceRow[]
+  sessions: SessionList
+  roots: Record<string, WorkspaceRoot[]>
+  onCreate: () => void
+  onAction: (kind: 'rename' | 'roots' | 'remove', workspace: WorkspaceRow) => void
+  onClose: () => void
+}) {
+  const { t, workspaces, sessions, roots, onCreate, onAction, onClose } = props
+  return (
+    <BoardModal
+      t={t}
+      title={t('wsManageTitle')}
+      width={560}
+      onClose={onClose}
+      footer={(
+        <>
+          <button type="button" className="db-btn" onClick={onCreate}>{t('wsNew')}</button>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" onClick={onClose}>{t('close')}</button>
+        </>
+      )}
+    >
+      <div className="db-manage-list">
+        {workspaces.map((workspace) => {
+          const rows = workspace.sessionIds.map(id => sessions.byId[id]).filter(row => row && !row.blank)
+          const dirs = roots[workspace.path] ?? []
+          return (
+            <div className="db-manage-row" key={workspace.workspaceId}>
+              <div className="db-manage-info">
+                <span className="db-manage-name">{workspaceLabel(workspace)}</span>
+                <span className="db-manage-meta">
+                  {workspace.path}
+                  {' · '}
+                  {t('workspaceSessions', { n: rows.length })}
+                  {dirs.length > 0 ? ` · ${t('wsDirsCount', { n: dirs.length })}` : ''}
+                </span>
+              </div>
+              <div className="db-manage-actions">
+                <button type="button" className="db-btn" onClick={() => onAction('rename', workspace)}>{t('wsRename')}</button>
+                <button type="button" className="db-btn" onClick={() => onAction('roots', workspace)}>{t('wsDirs')}</button>
+                <button type="button" className="db-btn is-danger" onClick={() => onAction('remove', workspace)}>{t('wsRemove')}</button>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </BoardModal>
+  )
+}
+
 function Panel(props: any) {
   const { t, runtime } = props
   const board: Board = runtime.board
@@ -16475,6 +17910,10 @@ function Panel(props: any) {
   const [folderId, setFolderId] = useState<string | null>(null)
   const [folderClosing, setFolderClosing] = useState(false)
   const [prefill, setPrefill] = useState<ComposerPrefill | null>(null)
+  /** Workspace dialog currently open, if any. */
+  const [wsDialog, setWsDialog] = useState<WorkspaceDialogState | null>(null)
+  /** Whether the workspace management list is open. */
+  const [wsManageOpen, setWsManageOpen] = useState(false)
   /** File the panel is previewing, with the turn whose recorded diffs it offers. */
   const [preview, setPreview] = useState<{
     sessionId: string
@@ -16593,6 +18032,8 @@ function Panel(props: any) {
 
   useEffect(() => {
     board.enterBoard()
+    // Attached directories live in the Host ledger, not this panel's store.
+    void board.loadWorkspaceRoots()
     // Heartbeat while the board is the active panel: a client-plugin reload
     // makes the layout drop its selected panel, and this marker is how the
     // plugin knows to select the board again instead of leaving the user in
@@ -16652,6 +18093,28 @@ function Panel(props: any) {
     else if (status === 'stopped') tally.stopped += 1
   }
   const settings = board.getSettings()
+
+  /** Open the dialog for one workspace action, with the counts its confirmation needs. */
+  const openWorkspaceAction = (kind: 'rename' | 'roots' | 'remove', workspace: WorkspaceRow): void => {
+    if (kind === 'rename') {
+      setWsDialog({ kind: 'rename', workspaceId: workspace.workspaceId, title: workspace.title })
+      return
+    }
+    if (kind === 'roots') {
+      setWsDialog({ kind: 'roots', workspaceId: workspace.workspaceId, title: workspace.title, path: workspace.path })
+      return
+    }
+    const running = workspace.sessionIds.filter(id => sessions.byId[id]?.running).length
+    const cards = threads.filter(thread => thread.workspaceId === workspace.workspaceId && !thread.filed).length
+    setWsDialog({
+      kind: 'remove',
+      workspaceId: workspace.workspaceId,
+      title: workspace.title,
+      path: workspace.path,
+      running,
+      cards,
+    })
+  }
 
   /** Cards the task header's search box and status filter leave visible. */
   const visibleThreads = (() => {
@@ -17049,6 +18512,11 @@ function Panel(props: any) {
             onQuery={setWorkspaceQuery}
             onToggle={() => board.setWorkspaceCollapsed(!ui.workspaceCollapsed)}
             onSelect={workspaceId => board.selectWorkspace(workspaceId)}
+            roots={snapshot.roots}
+            rootsSupported={snapshot.rootsSupported}
+            onCreate={() => setWsDialog({ kind: 'create' })}
+            onManage={() => setWsManageOpen(true)}
+            onAction={openWorkspaceAction}
           />
 
           {folders.length > 0 ? (
@@ -17220,6 +18688,59 @@ function Panel(props: any) {
             />
           ) : null}
 
+          {wsManageOpen ? (
+            <WorkspaceManageDialog
+              t={t}
+              workspaces={workspaces}
+              sessions={sessions}
+              roots={snapshot.roots}
+              onCreate={() => {
+                setWsManageOpen(false)
+                setWsDialog({ kind: 'create' })
+              }}
+              onAction={(kind, workspace) => {
+                setWsManageOpen(false)
+                openWorkspaceAction(kind, workspace)
+              }}
+              onClose={() => setWsManageOpen(false)}
+            />
+          ) : null}
+          {wsDialog?.kind === 'create' ? (
+            <WorkspaceCreateDialog t={t} board={board} onClose={() => setWsDialog(null)} />
+          ) : null}
+          {wsDialog?.kind === 'rename' ? (
+            <WorkspaceRenameDialog
+              key={`ws-rename-${wsDialog.workspaceId}`}
+              t={t}
+              board={board}
+              workspaceId={wsDialog.workspaceId}
+              title={wsDialog.title}
+              onClose={() => setWsDialog(null)}
+            />
+          ) : null}
+          {wsDialog?.kind === 'roots' ? (
+            <WorkspaceRootsDialog
+              key={`ws-roots-${wsDialog.workspaceId}`}
+              t={t}
+              board={board}
+              path={wsDialog.path}
+              title={wsDialog.title}
+              onClose={() => setWsDialog(null)}
+            />
+          ) : null}
+          {wsDialog?.kind === 'remove' ? (
+            <WorkspaceRemoveDialog
+              key={`ws-remove-${wsDialog.workspaceId}`}
+              t={t}
+              board={board}
+              workspaceId={wsDialog.workspaceId}
+              title={wsDialog.title}
+              running={wsDialog.running}
+              cards={wsDialog.cards}
+              onClose={() => setWsDialog(null)}
+            />
+          ) : null}
+
           {shownFolder ? (
             <FolderDialog
               key={shownFolder.workspaceId}
@@ -17295,7 +18816,7 @@ function PanelIcon(props: any) {
 
 // `layout` selects main panels; the Session view's return control needs it to
 // put the board back on screen.
-export const inject = ['slots', 'locale', 'layout', 'uiWorkspace', 'workspaces', 'sessions', 'uiSession', 'remote', 'remote.session']
+export const inject = ['slots', 'locale', 'layout', 'uiWorkspace', 'workspaces', 'sessions', 'uiSession', 'remote', 'remote.workspace', 'remote.session']
 
 /**
  * Re-select the board when a client-plugin reload dropped the layout's panel.
