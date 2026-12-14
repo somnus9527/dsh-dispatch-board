@@ -8557,9 +8557,7 @@ const CSS = `
 }
 .db-context-head { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
 .db-context-title { font-weight: 600; letter-spacing: .02em; }
-.db-context-head .db-task-toggle { margin: 0; align-self: center; }
 .db-context-body { margin-top: 4px; min-width: 0; }
-.db-context-body.is-clamped { max-height: 140px; overflow: hidden; }
 .db-context-body .db-report-body { margin-top: 0; font-size: 12.5px; }
 .db-context-body .db-report-md > div { font-size: 12.5px; }
 .db-pending {
@@ -9816,8 +9814,9 @@ function QuestionSteps(props: {
  * text — what it searched, which file it means, which clause it is asking
  * about. That text is in the Session above the question card; here it sits
  * above the card's own question, so the board can be answered without leaving
- * it. Long blocks start folded and open on demand; the body is a quote source,
- * so an excerpt can be carried into the answer.
+ * it. The block is shown in full: the options refer to it, so a fold would hide
+ * the reason for the question. The body is a quote source, so an excerpt can be
+ * carried into the answer.
  * @param props.text - the turn's prose as written.
  * @param props.t - locale lookup.
  * @param props.onOpenFile - opens one file the prose names.
@@ -9832,20 +9831,12 @@ function TurnContext(props: {
   onOpenLink: (href: string) => void
 }) {
   const { text, t, onOpenFile, onFileMenu, onOpenLink } = props
-  const [open, setOpen] = useState(false)
-  const long = text.length > 260 || text.split('\n').length > 5
   return (
     <div className="db-context">
       <div className="db-context-head">
         <span className="db-context-title">{t('pendingContext')}</span>
-        <span className="db-spacer" />
-        {long ? (
-          <button type="button" className="db-task-toggle" onClick={() => setOpen(value => !value)}>
-            {open ? t('collapse') : t('expand')}
-          </button>
-        ) : null}
       </div>
-      <div className={`db-context-body${long && !open ? ' is-clamped' : ''}`}>
+      <div className="db-context-body">
         <ReportBody text={text} t={t} onOpenFile={onOpenFile} onFileMenu={onFileMenu} onOpenLink={onOpenLink} />
       </div>
     </div>

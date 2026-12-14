@@ -1659,11 +1659,10 @@ expect(contextBlock().textContent.includes('所以先确认口径再动手'),
   'the context should carry the whole block, past the one-line summary the feed keeps')
 expect(contextBlock().textContent.includes('唯一文档是 12-07 的鉴权加固方案'),
   'the middle of the prose must survive, not just its opening')
-expect(contextBlock().querySelector('.db-context-body').classList.contains('is-clamped'),
-  'a long block should start folded')
-await click([...contextBlock().querySelectorAll('button')].find(node => node.textContent === '展开'))
 expect(!contextBlock().querySelector('.db-context-body').classList.contains('is-clamped'),
-  '展开 should reveal the whole block')
+  'the prose should show in full while the question waits, with no fold to miss')
+expect(![...contextBlock().querySelectorAll('button')].some(node => node.textContent === '展开'),
+  'a waiting turn should not offer to fold its prose away')
 // The rows of the same turn stay readable while the question waits.
 expect(Boolean(proseCard.querySelector('.db-live-row')), 'the process feed should stay while the turn waits')
 expect(proseCard.querySelector('.db-live-now')?.textContent.includes('等你回答'),
