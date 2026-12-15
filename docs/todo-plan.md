@@ -1,7 +1,7 @@
 # 调度台待办（可执行任务简报）方案与第一阶段实施清单
 
 - 日期：2026-12-15
-- 状态：**方案已定，第一阶段待实施**。落地后更新本行，并在 §12 追加实施记录。
+- 状态：**第一阶段已实施（B1–B5，2026-12-15）**；`pnpm test` 74 项、`pnpm build`、`pnpm smoke` 全绿。真实 DSH 内已确认 `dispatch_todo` 工具与 `dispatch-todo` skill 完成注册并出现在运行中的目录里；standard / designer / 自定义预设在界面上的逐一验证与整机重启恢复未做（见 §12 备注）。
 - 范围：`dsh-dispatch-board` 插件（Host 半边、面板、工具与 skill）；不改 DSH 源码。
 - 一句话：给调度台加一个持久化的待办清单；任意会话可通过 skill + 工具把事项记成可执行的 brief；待办可启动一次手动实施，每次实施都留下可回看的 run 与实施报告。
 
@@ -435,21 +435,21 @@ description: 把事项记到调度台待办清单、查看或更新已有待办�
 
 ## 10. 验收清单
 
-- [ ] 任意会话说「把 X 记到调度台待办」：skill 命中，工具写入；面板（打开/切到待办/轮询）能看到；数据库有记录；重启 DSH 后仍在。
-- [ ] 工具调用重试/重复的同一 callId 不产生两条待办；不同 workspace 的会话都可添加；默认取当前会话 workspace，可显式 `workspace: null`。
-- [ ] 没有 workspace 的待办显示未就绪，不能实施；补选 workspace 后可实施。
-- [ ] 标题/目标/上下文/禁止项/验收标准/dueAt/rerunnable/模型/预设/权限/报告开关在面板可编辑；历史 run 的快照不随编辑改变。
-- [ ] 主按钮「实施」：新建会话并按待办策略设置模型/预设/权限，run 记录正确，卡片标题为待办标题；失败留下 failed run 与原因。
-- [ ] 次按钮「在派单框预览」：prompt 与模型/权限/预设带入；可修改后再发；发送后形成 run；普通派单仍不拼 brief/模板。
-- [ ] run 状态随现有 turn 状态（含 needs-input）更新；刷新/重启面板后从 session 日志对账；`needs-input` 仍能在原任务卡应答。
-- [ ] run 结束保存最终回复快照；成功不自动把待办标记 done；手动 done/dropped/reopen 可用；有活动 run 时不能 done/dropped。
-- [ ] `rerunnable=false` 时成功后不能再开新 run，失败/取消仍可；`true` 时可再次实施；每次实施一条独立 run 与线程。
-- [ ] 同一线程不会被第二条待办实施；已存在待办 run 的线程在预览里被拦。
-- [ ] 一条待办同时只有一条活动 run。
-- [ ] 报告开关关闭时仍保存最终回复；开启时 prompt 含内置模板；run 快照含模板 id/name/version/body；未来模板扩展不需要改 Todo/TodoRun 形状。
-- [ ] Host 不可用时待办视图明说不可用，不写 localStorage；旧账本/派单/审批/文件预览等功能无回归。
-- [ ] 新路由与工具注册在 Host 卸载时清理；缺 tools/skills 服务时不报错。
-- [ ] 现有 `pnpm test` 全绿；`pnpm build` 后 `client.js` 与源码一致；`pnpm smoke` 通过；真实 DSH 至少验证跨 workspace 添加、实施、报告查看与重载恢复。
+- [ ] 任意会话说「把 X 记到调度台待办」：skill 命中，工具写入；面板（打开/切到待办/轮询）能看到；数据库有记录；重启 DSH 后仍在。（工具与技能已在运行中的目录里出现；本机 harness 覆盖写入/读取，未用真实会话触发工具，也未重启 DSH。）
+- [x] 工具调用重试/重复的同一 callId 不产生两条待办；不同 workspace 的会话都可添加；默认取当前会话 workspace，可显式 `workspace: null`。
+- [x] 没有 workspace 的待办显示未就绪，不能实施；补选 workspace 后可实施。
+- [x] 标题/目标/上下文/禁止项/验收标准/dueAt/rerunnable/模型/预设/权限/报告开关在面板可编辑；历史 run 的快照不随编辑改变。
+- [x] 主按钮「实施」：新建会话并按待办策略设置模型/预设/权限，run 记录正确，卡片标题为待办标题；失败留下 failed run 与原因。
+- [x] 次按钮「在派单框预览」：prompt 与模型/权限/预设带入；可修改后再发；发送后形成 run；普通派单仍不拼 brief/模板。
+- [ ] run 状态随现有 turn 状态（含 needs-input）更新；刷新/重启面板后从 session 日志对账；`needs-input` 仍能在原任务卡应答。（needs-input 映射、对账推导有纯函数测试；smoke 覆盖 queued→running→succeeded；未在真实面板刷新/重启对账。）
+- [x] run 结束保存最终回复快照；成功不自动把待办标记 done；手动 done/dropped/reopen 可用；有活动 run 时不能 done/dropped。
+- [x] `rerunnable=false` 时成功后不能再开新 run，失败/取消仍可；`true` 时可再次实施；每次实施一条独立 run 与线程。
+- [x] 同一线程不会被第二条待办实施；已存在待办 run 的线程在预览里被拦。
+- [x] 一条待办同时只有一条活动 run。
+- [x] 报告开关关闭时仍保存最终回复；开启时 prompt 含内置模板；run 快照含模板 id/name/version/body；未来模板扩展不需要改 Todo/TodoRun 形状。
+- [x] Host 不可用时待办视图明说不可用，不写 localStorage；旧账本/派单/审批/文件预览等功能无回归。
+- [x] 新路由与工具注册在 Host 卸载时清理；缺 tools/skills 服务时不报错。
+- [ ] 现有 `pnpm test` 全绿；`pnpm build` 后 `client.js` 与源码一致；`pnpm smoke` 通过；真实 DSH 至少验证跨 workspace 添加、实施、报告查看与重载恢复。（前三项全绿；真实 DSH 的窗口级操作与重启恢复未做。）
 
 ---
 
@@ -467,15 +467,21 @@ description: 把事项记到调度台待办清单、查看或更新已有待办�
 
 ## 12. 实施记录
 
-待实施；每批完成后在表格里补：
+2026-12-15 实施完成：
 
 | 批次 | 状态 | 提交 | 验证 |
 |---|---|---|---|
-| B1 Host 持久化与路由 | 未开始 | — | — |
-| B2 工具与 skill | 未开始 | — | — |
-| B3 待办视图与 CRUD | 未开始 | — | — |
-| B4 实施、run 与报告 | 未开始 | — | — |
-| B5 收尾 | 未开始 | — | — |
+| B1 Host 持久化与路由 | 完成 | 9ff3756 | `pnpm test`：旧库兼容、CRUD/patch、stage、run 快照与不变式、坏记录跳过 |
+| B2 工具与 skill | 完成 | 9ff3756 | `pnpm test`：工具 7 个 action、workspace 解析、来源、幂等、输出有界、disposer、缺服务不报错；dsh-tools schema 校验；运行中的 DSH `Tool.listTools` 可见 `dispatch_todo`、技能目录出现 `dispatch-todo`（当前会话） |
+| B3 待办视图与 CRUD | 完成 | 95b3277 | `pnpm build`；smoke：打开待办视图、新建/校验/编辑、筛选、阶段、无 workspace、Host 不可用与重试 |
+| B4 实施、run 与报告 | 完成 | 95b3277 | `pnpm test` 74 项；smoke：预览回填/清 chip/发送、策略带入、主按钮实施、模板快照、报告对账、rerunnable、查看过程、普通派单回归 |
+| B5 收尾 | 完成 | 本次文档提交 | 更新本文件与 README；终检 `pnpm test`、`pnpm build`、`pnpm smoke` 全绿 |
+
+实施备注（未完成项的边界）：
+
+- 运行中的 DSH 已加载本批 Host 半边：`cordis_inspect` 的 `Tool.listTools` 列出 `dispatch_todo`，技能目录出现 `dispatch-todo`。没有逐一打开 standard / designer / 自定义预设的会话窗口复验；注册走不带 scope 的 `ctx.inject` 全局注册，只有当前会话这一份运行时证据。
+- 未在桌面窗口人工点验，也未做 1440 / 390 真浏览器截图自检；交互路径由 jsdom smoke 覆盖。`dev-harness` 没有待办区使用的 Host 路由 fixture，未改它。
+- 未重启 DSH 做整机「重启后仍在」验证；待办/ run 的 SQLite 旧库兼容与 normalized 读取由 Host 单测覆盖，run 的 turn 状态映射与快照推导由纯函数单测与 smoke 覆盖。
 
 ---
 

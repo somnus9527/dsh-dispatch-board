@@ -4520,6 +4520,22 @@ await flush()
 await click(todoSendButton())
 await waitFor(() => lastPrompt() === '普通派单提示词逐字发送', 'an ordinary dispatch keeps its prompt verbatim')
 
+// A dispatch that the Host refuses leaves a failed run and its reason; the
+// todo itself stays open and usable for another try.
+await flush()
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo card should be back for the failure path')
+const runsBeforeFailure = boardHost.todoRuns.length
+waitScript.push('reject')
+await click(todoAction(todoCard(createdTodo.id), 'todo-launch'))
+await waitFor(() => boardHost.todoRuns.length === runsBeforeFailure + 1, 'the refused dispatch should still create its run')
+await waitFor(() => boardHost.todoRuns[0].status === 'failed', 'the refused dispatch should end as a failed run')
+expect(boardHost.todoRuns[0].failure?.message.length > 0, 'the failed run should carry the dispatch error')
+expect(boardHost.todos.find(todo => todo.id === createdTodo.id).stage === 'open',
+  'a failed dispatch leaves the todo open')
+await waitFor(() => todoCard(createdTodo.id)?.getAttribute('data-todo-state') === 'failed',
+  'the card should derive the failed run state')
+
 console.log(JSON.stringify({
   ok: true,
   calls: calls.map(([name]) => name),
