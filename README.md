@@ -191,6 +191,21 @@
 11. 派发前可以在「模型 · 推理强度」和「权限」两枚胶囊里改这条派单的目标设置；卡片上的同一对胶囊改的是那个会话本身，随时可改、改完重试就按新配置跑。新开时还能选「Agent 模式」。
 9. 点卡片标题会打开那个会话；会话输入框上方有「‹ 返回调度台」，一键回到面板（切不回去时按钮会留在原处并写明原因，而不是悄悄消失）。
 
+## 待办（dispatch-todo）
+
+调度台顶部有「派单 / 待办」两个视图，上次选的那个会记住。待办是跨会话持久保存、之后可以点「实施」交给会话处理的任务简报，不是当前会话的 `todo_write` 计划。
+
+- 任意会话里说「把 X 记到调度台待办」会用到 `dispatch-todo` skill 和 `dispatch_todo` 工具：`add` / `list` / `get` / `update` / `complete` / `drop` / `reopen`。`add` 默认记录当前会话的 workspace（没有 agent 的调用不带）；同一个 `sessionId + callId` 重试 `add` 不会产生第二条待办（`todo_idempotency`）。工具不接收来源、时间、阶段（add）、模型/预设/权限——那些由系统记录或在面板里设置。
+- 面板「待办」视图：默认只看未完成（可切已完成 / 已放弃 / 全部）。卡片展示标题、目标摘要、阶段与推导状态（未实施 / 实施中 / 待确认 / 实施失败 / 已实施 / 已完成 / 已放弃）、workspace（缺失标「未就绪」）、来源、创建时间、`dueAt`（有则显示）、`rerunnable`、策略摘要和 run 历史。
+- 新建 / 编辑：目标必填；标题留空由目标首行派生；上下文、禁止项、验收标准、workspace（从已注册工作区选，可空）、计划完成时间、`rerunnable`、模型 / 推理强度、Agent 预设、权限档、报告开关。权限是 DSH 原生 preset key；留空表示沿用派单时的默认。
+- 主按钮「实施」：按待办策略新建会话并发送由 `composeTodoPrompt` 拼出的 prompt；卡片标题用待办标题。前置条件不满足（没有 workspace、模型/预设/权限不在目录里、已有活动 run、成功后 `rerunnable=false`）会禁用按钮并在卡片上写明原因。
+- 次按钮「在派单框预览」：同一份 prompt 回填输入框，并带入 workspace、模型/强度、权限、Agent 预设（仅新开）和目标模式；输入框上方出现可移除的待办 chip。发送时用实际值创建 run（`launch: composer`）；移除 chip 就是普通派单。待办本身不会因预览编辑自动改变。续接/分叉到一个已承载待办 run 的线程会被拦住。
+- 一次实施 = 一条派单线程 + 一条 run：`launch: direct|composer`、`trigger: manual`、状态 `queued/running/needs-input/succeeded/failed/cancelled` 由该线程的轮次状态推导并以补丁写回；线程后续继续也属于同一次实施，报告快照取最新回复。run 保存启动时的 brief / policy / prompt / 模板快照，随后编辑待办不改历史。同一条待办同一时间只允许一条活动 run；一条线程只属于一条待办。
+- 实施成功不会自动把待办标成 done；完成 / 放弃 / 重新打开都由人操作（有活动 run 时不能完成/放弃）。`rerunnable` 默认 false，成功过就要在编辑里显式开启才能再次实施；失败/取消后可以直接重试。
+- 报告：每次 run 都保存最终回复快照；报告开关只控制是否在 prompt 末尾要求按内置「标准实施报告」模板（`builtin:standard`，v1）输出。run 存完整模板快照 `{id,name,version,body}`；Todo 只存 `templateId`，以后加自定义模板不需要改 Todo/TodoRun 的数据形状，也不会改写已存的 run。
+- 存储：待办只走 Host 的 `/api/dispatch-board/todos` 与 `/todo-runs`，面板不存 localStorage。待办视图可见时每 5 秒轮询并在窗口/页面可见时补拉；Host 待办接口不可用时显示「调度台待办存储不可用」并提供重试，不假装保存。
+- 已知限制：面板关闭期间 run 状态和报告快照不实时落库，下次打开时按现有线程/会话日志对账补写；线程被账本上限挤掉后运行仍保留 `sessionId`，「查看过程」退回打开会话；会话没了只剩报告快照。没有硬删除、没有自定义模板编辑、没有定时/重试/IM/审批桥；`schedule/retry/notify/approval` 只预留字段。
+
 ## 设置
 
 面板右上角「设置」：点击面板空白处或按 Esc 关闭。
@@ -205,7 +220,7 @@
 
 ## 实现
 
-- 纯客户端插件：Host 半是空入口，只为了让客户端 row 能被组合。
+- Host 半边负责 SQLite 账本、路由、工具与 skill 注册；客户端半边是面板。
 - 回复渲染复用 shell 的 `@deepseek-ai/dsh-client-ui-primitives` 平台模块（`MarkdownText`），和原生会话同一套 GFM、代码块和链接规则；绝对路径图片按 `api/file` 路由内联。拿不到这个模块时退回纯文本 + 围栏代码块，插件照常可用。
 - `@`/`/` 的候选查询走可选注入的 `remote.fileReferences`、`remote.commands`、`remote.skills`，用 `sessions.using` retain/open 草稿会话；命名空间缺失时只让对应菜单为空，不影响派发。
 - 业务调用全部走公开接口：`ctx.sessions.create/fork/list`、`ctx.remote.session.state/prompt/wait/cancel/events`、`ctx.uiWorkspace.openSession`。
@@ -246,8 +261,9 @@
 ## 存储
 
 - 账本存在 **Host 半边自己的 SQLite** 里：`$DSH_HOME/storages/dispatch-board.db`（`node:sqlite`，WAL，文件权限 0600）。数据库由 host 半边直接打开，**不走** DSH 的 storage 域：线上桌面应用只组合了 `json` 后端，没有 `storage-sqlite`，走域路由会在真实安装上解析失败。
-- 四张表：`threads`（一卡一行）、`turns`（一轮一行）、`meta`（设置、面板状态、写入版本、导入标记）、`roots`（工作区主目录 → 附加目录清单）。每次写入是一个 SQLite 事务；流式回合只改写自己那一轮的行，不再整包重写账本。
-- 面板与 Host 之间走 DSH 自带认证的 exact Fetch 路由：`GET api/dispatch-board/state`、`POST …/write`、`POST …/import`、`GET …/export`、`GET …/roots`、`POST …/roots`。鉴权与同源判定由 DSH 的连接层负责，插件不自造 token。
+- 七张表：`threads`（一卡一行）、`turns`（一轮一行）、`meta`（设置、面板状态、写入版本、导入标记）、`roots`（工作区主目录 → 附加目录清单）、`todos`（待办 brief + 策略默认值）、`todo_runs`（一次实施的快照与结果）、`todo_idempotency`（工具 `add` 的 callId → todo id）。每次写入是一个 SQLite 事务；流式回合只改写自己那一轮的行，不再整包重写账本。
+- 面板与 Host 之间走 DSH 自带认证的 exact Fetch 路由：`GET api/dispatch-board/state`、`POST …/write`、`POST …/import`、`GET …/export`、`GET …/roots`、`POST …/roots`、`GET …/todos`、`POST …/todos`、`POST …/todo-runs`。鉴权与同源判定由 DSH 的连接层负责，插件不自造 token。
+- 待办与 run 走 `createTodoStore` 一份 store（路由和 `dispatch_todo` 工具共用），读时 normalize 缺省字段、保留未知字段，坏记录跳过并写 Host 诊断日志；旧库只追加三张新表，不改旧表，也不迁移旧数据。
 - 附加目录在 Host 半边落库前会做 `realpath`（软链接目录存真实路径）并校验存在、是目录、不与主目录或其它可写目录冲突；授权本身是运行时的，进程启动或会话恢复时按清单重新挂。
 - 从旧版升级时，面板在第一次连接成功后把 `localStorage` 里的 `dsh.dispatch-board.v1` **一次性导入**并校验条数；校验失败就不覆盖、下次再试。导入之后那份 `localStorage` 不再被写入，也不再被读取（除非 Host 不可用，见下）。
 - **Host 半边在 DSH 进程启动时加载**，所以装完这个版本要重启一次 DSH；只刷新页面不会拿到存储能力。

@@ -27,6 +27,25 @@ import { CODE_BLOCKS, findRanges, paintMatches, revealRange } from './find.ts'
 import { pickActiveTurn } from './turn-rail.ts'
 import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
 import type { RecoveredOutcome } from './turn-recovery.ts'
+import {
+  ACTIVE_TODO_RUN_STATUSES,
+  briefFromTodo,
+  composeTodoPrompt,
+  deriveTodoRunPatch,
+  deriveTodoState,
+  findTodoReportTemplate,
+  normalizeTodo,
+  normalizeTodoRun,
+  resolveTodoPolicy,
+  todoReady,
+} from './todo.ts'
+import type {
+  Todo,
+  TodoBriefSnapshot,
+  TodoRun,
+  TodoRunStatus,
+  TodoStage,
+} from './todo.ts'
 
 /**
  * The module-table `require` the shell's client-module factory binds around
@@ -194,13 +213,25 @@ type Status = 'queued' | 'running' | 'needs-input' | 'done' | 'failed' | 'stoppe
  * setup is rebuilt without pretending the card's own turn is a template.
  */
 interface ComposerPrefill {
-  kind: 'continue' | 'reuse'
+  kind: 'continue' | 'reuse' | 'todo'
   workspaceId: string
   sessionId: string
   /** Agent preset the card's dispatch named; absent when it named none. */
   agentPreset?: string
+  /** A todo preview: the prompt to backfill and the todo this dispatch is linked to. */
+  todo?: TodoPrefill
   /** Fresh value per request: the same card may be picked twice in a row. */
   nonce: number
+}
+
+/** The payload of a "在派单框预览" request for one todo. */
+interface TodoPrefill {
+  id: string
+  prompt: string
+  model: string
+  effort: string
+  permission: string
+  agentPreset: string
 }
 
 /** One quote a card hands to the panel composer, with a fresh nonce per quote. */
@@ -433,7 +464,15 @@ interface BoardUi {
   liveHeight?: number
   /** File viewer geometry the user last dragged to; absent until they drag. */
   viewer?: ViewerPrefs
+  /** Whether the board shows the dispatch feed or the todo list. */
+  view: BoardView
 }
+
+/** The two top-level views of the board panel. */
+type BoardView = 'dispatch' | 'todo'
+
+/** How the todo list last loaded from the Host. */
+type TodoStorageState = 'idle' | 'loading' | 'ready' | 'unavailable'
 
 /** Geometry of the file viewer the user resized. */
 interface ViewerPrefs {
@@ -491,6 +530,8 @@ interface DraftState {
   agent?: string
   /** A generated handoff brief the composer would attach on send. */
   handoff?: { source: HandoffSource; text: string }
+  /** A todo this dispatch is linked to (the pending todo chip in the composer). */
+  todoId?: string
 }
 
 /** One attachment staged in a composer, ready to travel with the next prompt. */
@@ -544,6 +585,11 @@ interface Snapshot {
   roots: Record<string, WorkspaceRoot[]>
   /** Whether this Host and DSH can grant a Session extra writable directories. */
   rootsSupported: boolean
+  /** Durable todos and their implementation runs, read from the Host. */
+  todos: Todo[]
+  todoRuns: TodoRun[]
+  todoStorage: TodoStorageState
+  todoError?: string | null
 }
 
 /**
@@ -1497,6 +1543,129 @@ const ZH: Dict = {
   viewFindClose: '关闭查找',
   turnChangesTitle: '本轮改动 {n} 个文件',
   turnChangesTally: '+{added} −{deleted}',
+  viewSwitch: '视图',
+  viewDispatch: '派单',
+  viewTodo: '待办',
+  todoTitle: '待办',
+  todoRefresh: '刷新',
+  todoNew: '新建待办',
+  todoRetry: '重试',
+  todoLoading: '正在读取待办…',
+  todoEmptyTitle: '还没有待办',
+  todoEmptyBody: '在任意会话里说「把 X 记到调度台待办」，或点右上角「新建待办」记下第一件事。',
+  todoFilterEmpty: '这个筛选下没有待办',
+  todoFilterAll: '全部',
+  todoStageOpen: '未完成',
+  todoStageDone: '已完成',
+  todoStageDropped: '已放弃',
+  todoStateIdle: '未实施',
+  todoStateRunning: '实施中',
+  todoStateWaiting: '待确认',
+  todoStateFailed: '实施失败',
+  todoStateImplemented: '已实施',
+  todoStateCancelled: '已取消',
+  todoStateDone: '已完成',
+  todoStateDropped: '已放弃',
+  todoRunQueued: '排队中',
+  todoRunRunning: '运行中',
+  todoRunNeedsInput: '待确认',
+  todoRunSucceeded: '成功',
+  todoRunFailed: '失败',
+  todoRunCancelled: '已取消',
+  todoSourceSession: '会话',
+  todoSourceManual: '手动',
+  todoSourceIm: 'IM',
+  todoNotReady: '未就绪',
+  todoDefault: '沿用默认',
+  todoDefaultWith: '沿用默认（{name}）',
+  todoDefaultMark: '默认',
+  todoStageMeta: '阶段：{stage}',
+  todoSourceMeta: '来源：{source}',
+  todoCreatedMeta: '创建：{time}',
+  todoDueMeta: '截止：{time}',
+  todoRerunnable: '可重复实施',
+  todoOnce: '成功后不重复',
+  todoEdit: '编辑',
+  todoLaunch: '实施',
+  todoLaunching: '正在实施…',
+  todoLaunchHint: '用待办的策略新建会话并开始实施',
+  todoPreview: '在派单框预览',
+  todoPreviewHint: '把拼好的 prompt 和策略带回派单输入框，可改后再发',
+  todoReopen: '重新打开',
+  todoComplete: '标记完成',
+  todoCompleteHint: '由人标记完成，实施成功不会自动完成',
+  todoDrop: '放弃',
+  todoDropHint: '放弃后保留历史，可重新打开',
+  todoBriefDetails: '查看完整简报',
+  todoContextLabel: '上下文',
+  todoProhibitionsLabel: '禁止项',
+  todoAcceptanceLabel: '验收标准',
+  todoWorkspacePathLabel: '工作区路径',
+  todoNone: '（未填写）',
+  todoPolicyModel: '模型：{value}',
+  todoPolicyAgent: 'Agent 预设：{value}',
+  todoPolicyPermission: '权限：{value}',
+  todoReportOn: '报告：开启（{name}）',
+  todoReportOff: '报告：关闭（{name}）',
+  todoRunsTitle: '实施记录 {n} 次',
+  todoRunTriggerManual: '手动',
+  todoRunLaunchDirect: '一键实施',
+  todoRunLaunchComposer: '派单框预览',
+  todoViewProcess: '查看过程',
+  todoRunReport: '展开报告快照',
+  todoRunNoReport: '还没有最终回复快照',
+  todoLinkPrefix: '待办：',
+  todoUnlink: '移除待办关联',
+  todoLinkMissing: '草稿关联的待办已不存在，请移除待办关联后再发送',
+  todoNoProcess: '找不到这条实施记录的线程或会话',
+  todoStorageUnavailable: '调度台待办存储不可用（Host 待办接口未就绪或不可达）。待办不会退回本地存储，请重启 DSH 或稍后重试。',
+  todoErrGeneric: '请求失败',
+  todoErrNotFound: '待办或实施记录不存在（可能已被移除）',
+  todoErrActiveRun: '这条待办有进行中的实施，先等待结束或停止后再操作。',
+  todoErrNotRerunnable: '这条待办成功实施过且未开启「可重复执行」；进编辑打开它后才能再次实施。',
+  todoErrThreadTaken: '这条线程已经承载了一条待办的实施。一条线程只能属于一条待办；请改为新开会话。',
+  todoErrNotOpen: '先重新打开这条待办，才能再次实施。',
+  todoErrNoWorkspace: '没有工作区，未就绪：先在编辑里选择工作区。',
+  todoErrWorkspaceGone: '所选工作区已不在注册表里，请重新编辑工作区后再实施。',
+  todoErrModelMissing: '模型「{name}」不在当前模型目录里，请重新选择。',
+  todoErrEffortMissing: '推理强度「{name}」不可用，请重新选择。',
+  todoErrPermissionMissing: '权限档「{name}」不可用，请重新选择。',
+  todoErrAgentMissing: 'Agent 预设「{name}」不可用，请重新选择。',
+  todoErrGoalRequired: '目标不能为空。',
+  todoErrDueInvalid: '计划完成时间格式不对。',
+  todoDialogNew: '新建待办',
+  todoDialogEdit: '编辑待办',
+  todoDialogHint: '目标必填；标题留空时从目标首行派生',
+  todoCreate: '创建',
+  todoSave: '保存',
+  todoCreated: '已添加待办',
+  todoSaved: '待办已保存',
+  todoFieldTitle: '标题',
+  todoFieldTitlePlaceholder: '留空时从目标首行派生',
+  todoFieldWorkspace: '工作区',
+  todoWorkspaceNone: '未选择（未就绪）',
+  todoWorkspaceUnavailable: '已不在注册表',
+  todoFieldWorkspaceHint: '没有工作区的待办不能实施；从会话里建的默认取当前会话工作区',
+  todoFieldGoal: '目标',
+  todoRequired: '必填',
+  todoFieldGoalPlaceholder: '一句话说清要达成什么',
+  todoFieldContext: '上下文',
+  todoFieldContextPlaceholder: '实施者需要知道的关键背景、文件或约束（只写确定的事实）',
+  todoFieldProhibitions: '禁止项',
+  todoFieldProhibitionsPlaceholder: '明确不能做的事',
+  todoFieldAcceptance: '验收标准',
+  todoFieldAcceptancePlaceholder: '怎样算做完',
+  todoFieldDueAt: '计划完成时间',
+  todoFieldDueHint: '仅用于显示和排序，不会自动触发',
+  todoFieldFlags: '实施开关',
+  todoFieldRerunnable: '允许成功后再次实施',
+  todoFieldReport: '要求按报告模板输出（{name}）',
+  todoFieldModel: '模型',
+  todoFieldEffort: '推理强度',
+  todoFieldAgent: 'Agent 预设',
+  todoFieldPermission: '权限档',
+  todoOptionUnavailable: '不可用',
+  todoFormNote: '模型、预设、权限留空表示沿用派单时的默认；权限沿用 DSH 原生四档，手动实施仍走原生审批。',
 }
 
 const EN: Dict = {
@@ -2037,6 +2206,129 @@ const EN: Dict = {
   viewFindClose: 'Close find',
   turnChangesTitle: 'This turn: {n} files',
   turnChangesTally: '+{added} −{deleted}',
+  viewSwitch: 'Views',
+  viewDispatch: 'Dispatch',
+  viewTodo: 'Todos',
+  todoTitle: 'Todos',
+  todoRefresh: 'Refresh',
+  todoNew: 'New todo',
+  todoRetry: 'Retry',
+  todoLoading: 'Loading todos…',
+  todoEmptyTitle: 'No todos yet',
+  todoEmptyBody: 'In any session, say “add X to the dispatch board todos”, or use “New todo” to capture the first one.',
+  todoFilterEmpty: 'No todos in this filter',
+  todoFilterAll: 'All',
+  todoStageOpen: 'Open',
+  todoStageDone: 'Done',
+  todoStageDropped: 'Dropped',
+  todoStateIdle: 'Not started',
+  todoStateRunning: 'Implementing',
+  todoStateWaiting: 'Needs input',
+  todoStateFailed: 'Failed',
+  todoStateImplemented: 'Implemented',
+  todoStateCancelled: 'Cancelled',
+  todoStateDone: 'Done',
+  todoStateDropped: 'Dropped',
+  todoRunQueued: 'Queued',
+  todoRunRunning: 'Running',
+  todoRunNeedsInput: 'Needs input',
+  todoRunSucceeded: 'Succeeded',
+  todoRunFailed: 'Failed',
+  todoRunCancelled: 'Cancelled',
+  todoSourceSession: 'Session',
+  todoSourceManual: 'Manual',
+  todoSourceIm: 'IM',
+  todoNotReady: 'Not ready',
+  todoDefault: 'Default',
+  todoDefaultWith: 'Default ({name})',
+  todoDefaultMark: 'default',
+  todoStageMeta: 'Stage: {stage}',
+  todoSourceMeta: 'Source: {source}',
+  todoCreatedMeta: 'Created {time}',
+  todoDueMeta: 'Due {time}',
+  todoRerunnable: 'Rerunnable',
+  todoOnce: 'Not rerunnable',
+  todoEdit: 'Edit',
+  todoLaunch: 'Implement',
+  todoLaunching: 'Starting…',
+  todoLaunchHint: 'Start a new Session with the todo policy and implementation prompt',
+  todoPreview: 'Preview in composer',
+  todoPreviewHint: 'Load the composed prompt and policy into the dispatch composer to edit before sending',
+  todoReopen: 'Reopen',
+  todoComplete: 'Mark complete',
+  todoCompleteHint: 'Only you mark a todo complete; a successful run does not',
+  todoDrop: 'Drop',
+  todoDropHint: 'Keep the history and reopen later',
+  todoBriefDetails: 'Show the full brief',
+  todoContextLabel: 'Context',
+  todoProhibitionsLabel: 'Prohibitions',
+  todoAcceptanceLabel: 'Acceptance',
+  todoWorkspacePathLabel: 'Workspace path',
+  todoNone: '(not set)',
+  todoPolicyModel: 'Model: {value}',
+  todoPolicyAgent: 'Agent preset: {value}',
+  todoPolicyPermission: 'Permission: {value}',
+  todoReportOn: 'Report: on ({name})',
+  todoReportOff: 'Report: off ({name})',
+  todoRunsTitle: 'Runs: {n}',
+  todoRunTriggerManual: 'Manual',
+  todoRunLaunchDirect: 'Direct',
+  todoRunLaunchComposer: 'Composer preview',
+  todoViewProcess: 'View process',
+  todoRunReport: 'Show report snapshot',
+  todoRunNoReport: 'No final reply snapshot yet',
+  todoLinkPrefix: 'Todo: ',
+  todoUnlink: 'Remove todo link',
+  todoLinkMissing: 'The todo linked to this draft no longer exists; remove the todo link before sending.',
+  todoNoProcess: 'No thread or Session is available for this run',
+  todoStorageUnavailable: 'The dispatch board todo store is unavailable (the Host todo routes are not ready or unreachable). Todos never fall back to local storage; restart DSH or retry shortly.',
+  todoErrGeneric: 'Request failed',
+  todoErrNotFound: 'Todo or run not found (it may have been removed)',
+  todoErrActiveRun: 'This todo has an active run. Wait for it to finish or stop it first.',
+  todoErrNotRerunnable: 'This todo already ran successfully and is not rerunnable; edit it to allow another run.',
+  todoErrThreadTaken: 'This thread already carries a todo run. A thread belongs to one todo only; start a new Session instead.',
+  todoErrNotOpen: 'Reopen this todo before implementing it again.',
+  todoErrNoWorkspace: 'No workspace selected, so the todo is not ready: pick one in Edit.',
+  todoErrWorkspaceGone: 'The selected workspace is no longer registered; pick another one in Edit.',
+  todoErrModelMissing: 'Model “{name}” is not in the current catalog; pick another one.',
+  todoErrEffortMissing: 'Reasoning effort “{name}” is unavailable; pick another one.',
+  todoErrPermissionMissing: 'Permission “{name}” is unavailable; pick another one.',
+  todoErrAgentMissing: 'Agent preset “{name}” is unavailable; pick another one.',
+  todoErrGoalRequired: 'A goal is required.',
+  todoErrDueInvalid: 'The due date format is invalid.',
+  todoDialogNew: 'New todo',
+  todoDialogEdit: 'Edit todo',
+  todoDialogHint: 'Goal is required; an empty title is derived from its first line',
+  todoCreate: 'Create',
+  todoSave: 'Save',
+  todoCreated: 'Todo added',
+  todoSaved: 'Todo saved',
+  todoFieldTitle: 'Title',
+  todoFieldTitlePlaceholder: 'Leave empty to derive from the goal',
+  todoFieldWorkspace: 'Workspace',
+  todoWorkspaceNone: 'None (not ready)',
+  todoWorkspaceUnavailable: 'no longer registered',
+  todoFieldWorkspaceHint: 'A todo without a workspace cannot run; one created in a Session defaults to that workspace',
+  todoFieldGoal: 'Goal',
+  todoRequired: 'required',
+  todoFieldGoalPlaceholder: 'One sentence on what should be achieved',
+  todoFieldContext: 'Context',
+  todoFieldContextPlaceholder: 'Key background, files, or constraints the implementer needs (only known facts)',
+  todoFieldProhibitions: 'Prohibitions',
+  todoFieldProhibitionsPlaceholder: 'Things that must not be done',
+  todoFieldAcceptance: 'Acceptance',
+  todoFieldAcceptancePlaceholder: 'What counts as done',
+  todoFieldDueAt: 'Due at',
+  todoFieldDueHint: 'Shown and sorted only; it never triggers a run',
+  todoFieldFlags: 'Switches',
+  todoFieldRerunnable: 'Allow another run after success',
+  todoFieldReport: 'Ask for the report template ({name})',
+  todoFieldModel: 'Model',
+  todoFieldEffort: 'Reasoning effort',
+  todoFieldAgent: 'Agent preset',
+  todoFieldPermission: 'Permission',
+  todoOptionUnavailable: 'unavailable',
+  todoFormNote: 'Empty model, preset, and permission fields keep the dispatch defaults; permission uses the native DSH presets and manual runs keep native approvals.',
 }
 
 const DICTS: Record<string, Dict> = {
@@ -3524,14 +3816,31 @@ class Board {
     toast: null,
     roots: {},
     rootsSupported: false,
+    todos: [],
+    todoRuns: [],
+    todoStorage: 'idle',
   }
   private threads: Thread[] = []
   /** Attached directories per workspace main path; Host-owned and reloadable. */
   private roots: Record<string, WorkspaceRoot[]> = {}
   /** Whether the Host reported per-Session grants; hides the directory controls when false. */
   private rootsSupported = false
+  /** Durable todos and their runs, read from the Host while the panel is visible. */
+  private todos: Todo[] = []
+  private todoRuns: TodoRun[] = []
+  private todoStorage: TodoStorageState = 'idle'
+  private todoError: string | null = null
+  /** Bumped on every todo-state change so the snapshot subscriber repaints. */
+  private todoRev = 0
+  /** Latest todo snapshot request; an older reply never overwrites a newer one. */
+  private todoRequestSeq = 0
+  private todoReconcileTimer: number | null = null
+  private todoReconciling = false
+  private todoReconcilePending = false
+  /** Back-off while a run patch write fails, so the loop cannot spin. */
+  private todoReconcileBlockedUntil = 0
   private settings: Settings = { ...DEFAULT_SETTINGS }
-  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list' }
+  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list', view: 'dispatch' }
   /** Unsent input per composer; in-memory, so a panel switch keeps it. */
   private readonly drafts = new Map<string, DraftState>()
   private unread = 0
@@ -3951,7 +4260,7 @@ class Board {
     } catch {
       this.threads = []
       this.settings = { ...DEFAULT_SETTINGS }
-      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list' }
+      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list', view: 'dispatch' }
     }
     this.snapshot = {
       threads: this.threads.slice(),
@@ -3961,6 +4270,9 @@ class Board {
       toast: null,
       roots: this.roots,
       rootsSupported: this.rootsSupported,
+      todos: [],
+      todoRuns: [],
+      todoStorage: 'idle',
     }
   }
 
@@ -4228,6 +4540,7 @@ class Board {
         ? patch.selectedWorkspaceId
         : null,
       feedLayout: patch?.feedLayout === 'grid' ? 'grid' : 'list',
+      view: patch?.view === 'todo' ? 'todo' : 'dispatch',
       ...(typeof patch?.liveHeight === 'number'
         ? { liveHeight: clampNumber(patch.liveHeight, MIN_LIVE_HEIGHT, MAX_LIVE_HEIGHT, DEFAULT_LIVE_HEIGHT) }
         : {}),
@@ -4255,7 +4568,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
@@ -4279,6 +4592,10 @@ class Board {
       ...(this.repliesFolded ? { repliesFolded: true } : {}),
       roots: this.roots,
       rootsSupported: this.rootsSupported,
+      todos: this.todos,
+      todoRuns: this.todoRuns,
+      todoStorage: this.todoStorage,
+      ...(this.todoError === null ? {} : { todoError: this.todoError }),
     }
     for (const listener of this.listeners) {
       try {
@@ -4287,6 +4604,7 @@ class Board {
         // One broken subscriber must not stop the rest of the board.
       }
     }
+    if (this.todoStorage === 'ready' && this.todoRuns.length > 0) this.scheduleTodoReconcile()
   }
 
   setError(message: string): void {
@@ -4402,12 +4720,256 @@ class Board {
     this.emit()
   }
 
+  // -- todos --------------------------------------------------------------
+
+  /** Switch the board between the dispatch feed and the todo list; the choice persists. */
+  setView(view: BoardView): void {
+    if (this.ui.view === view) return
+    this.ui = { ...this.ui, view }
+    this.emit()
+    this.save()
+    if (view === 'todo') void this.loadTodos()
+  }
+
+  /** Bump the snapshot revision and publish a todo-state change. */
+  private bumpTodo(): void {
+    this.todoRev += 1
+    this.emit()
+  }
+
+  /** Record the todo store's availability without touching the dispatch ledger mode. */
+  private setTodoStorage(state: TodoStorageState, error: string | null = null): void {
+    if (this.todoStorage === state && this.todoError === error) return
+    this.todoStorage = state
+    this.todoError = error
+    this.bumpTodo()
+  }
+
+  /**
+   * Read every todo and run from the Host.
+   *
+   * The todo list is never kept in localStorage: when the Host route is
+   * missing or unreachable the view says so and offers a retry.
+   */
+  async loadTodos(): Promise<void> {
+    if (this.disposed) return
+    const seq = ++this.todoRequestSeq
+    if (this.todoStorage === 'idle') this.setTodoStorage('loading')
+    const reply = await this.ledgerRequest('todos')
+    if (this.disposed || seq !== this.todoRequestSeq) return
+    if (reply === null || reply.ok !== true || !Array.isArray(reply.todos) || !Array.isArray(reply.runs)) {
+      const detail = reply === null
+        ? null
+        : (typeof reply.detail === 'string' ? reply.detail : (typeof reply.error === 'string' ? reply.error : null))
+      this.setTodoStorage('unavailable', detail)
+      return
+    }
+    this.todos = (reply.todos as any[]).map(normalizeTodo).filter((todo): todo is Todo => todo !== undefined)
+    this.todoRuns = (reply.runs as any[]).map(normalizeTodoRun).filter((run): run is TodoRun => run !== undefined)
+    this.todoStorage = 'ready'
+    this.todoError = null
+    this.todoRev += 1
+    this.emit()
+  }
+
+  /** Turn a Host todo-route failure into the message the panel shows. */
+  private todoErrorText(reply: any): string {
+    switch (reply?.error) {
+      case 'active-run': return this.t('todoErrActiveRun')
+      case 'not-rerunnable': return this.t('todoErrNotRerunnable')
+      case 'thread-taken': return this.t('todoErrThreadTaken')
+      case 'not-found': return this.t('todoErrNotFound')
+      case 'storage-unavailable': return this.t('todoStorageUnavailable')
+      default:
+        if (typeof reply?.detail === 'string' && reply.detail.length > 0) return reply.detail
+        if (typeof reply?.error === 'string' && reply.error.length > 0) return reply.error
+        return this.t('todoErrGeneric')
+    }
+  }
+
+  /** One write against the todo routes; success re-marks the store ready. */
+  private async todoCall(path: string, body: any): Promise<any> {
+    const reply = await this.ledgerRequest(path, body)
+    if (reply === null) {
+      this.setTodoStorage('unavailable', null)
+      throw new Error(this.t('todoStorageUnavailable'))
+    }
+    if (reply.ok !== true) {
+      if (reply.status === 503) this.setTodoStorage('unavailable', typeof reply.error === 'string' ? reply.error : null)
+      throw new Error(this.todoErrorText(reply))
+    }
+    if (this.todoStorage !== 'ready' || this.todoError !== null) this.setTodoStorage('ready')
+    return reply
+  }
+
+  /** Insert or replace one todo in the local snapshot. */
+  private applyTodo(todo: Todo): Todo {
+    const index = this.todos.findIndex(item => item.id === todo.id)
+    if (index < 0) this.todos = [todo, ...this.todos]
+    else {
+      const next = this.todos.slice()
+      next[index] = todo
+      this.todos = next
+    }
+    this.todoRev += 1
+    this.emit()
+    return todo
+  }
+
+  /** Insert or replace one run in the local snapshot. */
+  private applyTodoRun(run: TodoRun): TodoRun {
+    const index = this.todoRuns.findIndex(item => item.id === run.id)
+    if (index < 0) this.todoRuns = [run, ...this.todoRuns]
+    else {
+      const next = this.todoRuns.slice()
+      next[index] = run
+      this.todoRuns = next
+    }
+    this.todoRev += 1
+    this.emit()
+    return run
+  }
+
+  async addTodo(input: any): Promise<Todo> {
+    const reply = await this.todoCall('todos', { op: 'add', ...input })
+    const todo = normalizeTodo(reply.todo)
+    if (todo === undefined) throw new Error(this.t('todoErrGeneric'))
+    return this.applyTodo(todo)
+  }
+
+  async updateTodo(id: string, patch: any): Promise<Todo> {
+    const reply = await this.todoCall('todos', { op: 'update', id, patch })
+    const todo = normalizeTodo(reply.todo)
+    if (todo === undefined) throw new Error(this.t('todoErrGeneric'))
+    return this.applyTodo(todo)
+  }
+
+  async stageTodo(id: string, stage: TodoStage): Promise<Todo> {
+    const reply = await this.todoCall('todos', { op: 'stage', id, stage })
+    const todo = normalizeTodo(reply.todo)
+    if (todo === undefined) throw new Error(this.t('todoErrGeneric'))
+    return this.applyTodo(todo)
+  }
+
+  async createTodoRun(input: any): Promise<TodoRun> {
+    const reply = await this.todoCall('todo-runs', { op: 'create', ...input })
+    const run = normalizeTodoRun(reply.run)
+    if (run === undefined) throw new Error(this.t('todoErrGeneric'))
+    return this.applyTodoRun(run)
+  }
+
+  async updateTodoRun(id: string, patch: any): Promise<TodoRun> {
+    const reply = await this.todoCall('todo-runs', { op: 'update', id, patch })
+    const run = normalizeTodoRun(reply.run)
+    if (run === undefined) throw new Error(this.t('todoErrGeneric'))
+    return this.applyTodoRun(run)
+  }
+
+  /** The current todo record, for the composer's pending chip. */
+  todoById(id: string): Todo | undefined {
+    return this.todos.find(todo => todo.id === id)
+  }
+
+  /** Runs belonging to one todo, newest first. */
+  todoRunsOf(id: string): TodoRun[] {
+    return this.todoRuns.filter(run => run.todoId === id).slice().sort((left, right) => right.createdAt - left.createdAt)
+  }
+
+  /** Whether a thread already carries a todo run (the one-thread-one-todo invariant). */
+  threadHasTodoRun(threadId: string | undefined, sessionId?: string): boolean {
+    return this.todoRuns.some(run => (
+      (threadId !== undefined && run.threadId === threadId)
+      || (sessionId !== undefined && run.sessionId === sessionId)
+    ))
+  }
+
+  /**
+   * Derive run state from the live thread and write only what changed.
+   *
+   * This is the panel-side reconciliation the plan accepts: while the panel is
+   * closed nothing is written, and the next open reads the session log the
+   * ordinary way before this fills the run snapshot back in.
+   */
+  private scheduleTodoReconcile(): void {
+    if (this.disposed || this.todoReconcileTimer !== null) return
+    if (Date.now() < this.todoReconcileBlockedUntil) return
+    this.todoReconcileTimer = window.setTimeout(() => {
+      this.todoReconcileTimer = null
+      void this.reconcileTodoRuns()
+    }, 0)
+  }
+
+  private async reconcileTodoRuns(): Promise<void> {
+    if (this.disposed || this.todoStorage !== 'ready') return
+    if (this.todoReconciling) {
+      this.todoReconcilePending = true
+      return
+    }
+    this.todoReconciling = true
+    try {
+      for (const run of this.todoRuns.slice()) {
+        if (run.threadId === undefined) continue
+        const thread = this.threads.find(item => item.id === run.threadId)
+        if (thread === undefined) continue
+        const patch = deriveTodoRunPatch(run, {
+          status: threadStatus(thread),
+          ...(thread.sessionId === undefined ? {} : { sessionId: thread.sessionId }),
+          turns: thread.turns,
+        })
+        if (patch === null) continue
+        try {
+          await this.updateTodoRun(run.id, patch)
+        } catch {
+          this.todoReconcileBlockedUntil = Date.now() + 5000
+          return
+        }
+      }
+    } finally {
+      this.todoReconciling = false
+      if (this.todoReconcilePending) {
+        this.todoReconcilePending = false
+        this.scheduleTodoReconcile()
+      }
+    }
+  }
+
+  /**
+   * Open the task card behind one run, or its Session when the card is gone.
+   * The pending-question UI stays in the card/session, never copied here.
+   */
+  showTodoRunProcess(run: TodoRun): void {
+    const thread = run.threadId === undefined ? undefined : this.threads.find(item => item.id === run.threadId)
+    if (this.ui.view !== 'dispatch') {
+      this.ui = { ...this.ui, view: 'dispatch' }
+      this.save()
+    }
+    if (thread !== undefined && !thread.filed) {
+      const turnId = run.startTurnId !== undefined && thread.turns.some(turn => turn.id === run.startTurnId)
+        ? run.startTurnId
+        : undefined
+      this.focus = {
+        threadId: thread.id,
+        nonce: this.focusNonce += 1,
+        ...(turnId === undefined ? {} : { turnId }),
+      }
+      this.emit()
+      return
+    }
+    const sessionId = run.sessionId ?? thread?.sessionId
+    if (sessionId !== undefined && sessionId.length > 0) {
+      this.openSessionFromBoard(sessionId)
+      return
+    }
+    this.notify(this.t('todoNoProcess'))
+  }
+
   // -- lifecycle ----------------------------------------------------------
 
   start(): void {
     // The ledger connection is not delayed with the Session work: the panel
     // should know within one round trip whether writes are durable at all.
     void this.bootLedger().catch(() => undefined)
+    void this.loadTodos().catch(() => undefined)
     window.setTimeout(() => {
       if (this.disposed) return
       try {
@@ -6152,7 +6714,7 @@ class Board {
    * Session exists and the prompt was accepted, or when the dispatch failed.
    * @param options - target workspace and Session, task text, mode, and the
    * model, reasoning effort, and permission to install before prompting.
-   * @returns the ledger entry for the new card.
+   * @returns the ledger entry for the new card and the turn that was admitted.
    */
   async dispatch(options: {
     workspaceId: string
@@ -6169,19 +6731,32 @@ class Board {
     attachments?: readonly OutgoingAttachment[]
     /** Model, reasoning effort, and permission to install on the target Session before prompting. */
     controls?: DispatchControls
-  }): Promise<Thread> {
+    /** Card title to use instead of the task's first line (todo runs pass the todo title). */
+    displayTitle?: string
+    /**
+     * Observe the thread/turn as soon as they exist, before the Session work
+     * settles. A todo launch uses this to bind its queued run even when the
+     * dispatch later fails.
+     */
+    onThread?: (thread: Thread, turn: Turn) => void | Promise<void>
+  }): Promise<{ thread: Thread; turnId?: string }> {
     const now = Date.now()
     // Continuing a Session is the same act as the card's own 继续, so it lands
     // on the card that already owns that Session instead of opening another.
     if (options.mode === 'continue' && options.sessionId !== undefined) {
       const existing = this.cardForSession(options.sessionId)
-      if (existing) return this.appendTurn(existing, options)
+      if (existing) {
+        const appended = await this.appendTurn(existing, options)
+        return { thread: appended.thread, turnId: appended.turn.id }
+      }
     }
     const thread: Thread = {
       id: newId(),
       workspaceId: options.workspaceId,
       workspaceTitle: options.workspaceTitle,
-      title: firstLine(options.task, 72),
+      title: options.displayTitle !== undefined && options.displayTitle.trim().length > 0
+        ? options.displayTitle.trim()
+        : firstLine(options.task, 72),
       mode: options.mode,
       sessionId: options.mode === 'new' ? undefined : options.sessionId,
       ...(options.agentPreset === undefined || options.agentPreset.length === 0 ? {} : { agentPreset: options.agentPreset }),
@@ -6195,10 +6770,18 @@ class Board {
     this.focusThread(thread, first === undefined ? undefined : { turnId: first.id })
     this.emit()
     this.save()
+    if (first !== undefined && options.onThread !== undefined) {
+      try {
+        await options.onThread(thread, first)
+      } catch (error: any) {
+        this.failTurn(thread, first, error)
+        throw error
+      }
+    }
     // Resolves once the Session exists and the prompt is accepted; a rejected
     // model or permission reaches the composer before it forgets the task.
     await this.run(thread, options)
-    return thread
+    return { thread, turnId: first?.id }
   }
 
   /** One queued turn carrying a dispatch's text and attachments. */
@@ -6315,7 +6898,8 @@ class Board {
     agentPreset?: string
     attachments?: readonly OutgoingAttachment[]
     controls?: DispatchControls
-  }): Promise<Thread> {
+    onThread?: (thread: Thread, turn: Turn) => void | Promise<void>
+  }): Promise<{ thread: Thread; turn: Turn }> {
     const turn = this.createTurn(options.task, options)
     thread.turns.push(turn)
     trimTurns(thread)
@@ -6326,12 +6910,13 @@ class Board {
     this.save()
     try {
       if (!thread.sessionId) throw new Error('没有可用的会话')
+      if (options.onThread !== undefined) await options.onThread(thread, turn)
       await this.startTurn(thread, turn, options)
     } catch (error: any) {
       this.failTurn(thread, turn, error)
       throw error
     }
-    return thread
+    return { thread, turn }
   }
 
   private async run(thread: Thread, options: {
@@ -10988,6 +11573,191 @@ const CSS = `
   .db-modal-mask { padding: 12px; }
   .db-modal { max-height: 86vh; }
   .db-modal-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+}
+/* -- todo view --------------------------------------------------------------- */
+/* Two top-level views share one underline tab strip below the board header. */
+.db-viewtabs { display: flex; align-items: center; gap: 18px; flex: none; padding: 0 28px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.db-viewtab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 1px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.db-viewtab:hover { color: var(--dsw-alias-label-primary); }
+.db-viewtab.is-active { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.db-viewtab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--dsw-alias-state-business-primary);
+}
+.db-viewtab:focus-visible, .db-todo-filter:focus-visible, .db-todo-card button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.db-viewtab-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-overlay);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+.db-dispatch-pane { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+.db-dispatch-pane[hidden] { display: none; }
+.db-todo-view { position: relative; display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; border-top: 1px solid var(--dsw-alias-border-l1); }
+.db-todo-toolbar { display: flex; align-items: center; flex: none; gap: 8px; padding: 12px 28px 8px; }
+.db-todo-heading { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.db-todo-heading-title { margin: 0; font-size: 13px; font-weight: 600; }
+.db-todo-filters { display: flex; flex: none; flex-wrap: wrap; gap: 4px; padding: 0 28px 10px; }
+.db-todo-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.db-todo-filter:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l3); }
+.db-todo-filter.is-active { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-state-business-tertiary, var(--dsw-alias-interactive-bg-hover)); color: var(--dsw-alias-state-business-primary); }
+.db-todo-filter-count { font-size: 10.5px; opacity: .78; font-variant-numeric: tabular-nums; }
+.db-todo-unavailable {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: none;
+  margin: 0 28px 10px;
+  padding: 8px 11px;
+  border: 1px solid var(--dsw-alias-state-error-primary);
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.db-todo-unavailable span { min-width: 0; overflow-wrap: anywhere; }
+.db-todo-scroll { display: flex; flex: 1 1 auto; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 2px 28px 24px; }
+.db-todo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.db-todo-card.is-done, .db-todo-card.is-dropped { opacity: .76; }
+.db-todo-card-head { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.db-todo-card-titles { display: flex; flex: 1 1 auto; flex-direction: column; gap: 5px; min-width: 0; }
+.db-todo-card-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.db-todo-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-todo-meta-item { white-space: nowrap; }
+.db-todo-workspace { color: var(--dsw-alias-label-secondary); }
+.db-todo-workspace.is-not-ready { color: var(--dsw-alias-state-warn-primary); font-weight: 600; }
+.db-todo-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+.db-todo-state.is-running { color: var(--dsw-alias-state-business-primary); }
+.db-todo-state.is-waiting { color: var(--dsw-alias-state-warn-primary); }
+.db-todo-state.is-failed { color: var(--dsw-alias-state-error-primary); }
+.db-todo-state.is-implemented, .db-todo-state.is-done { color: var(--dsw-alias-state-success-primary); }
+.db-todo-state.is-dropped, .db-todo-state.is-cancelled, .db-todo-state.is-idle { color: var(--dsw-alias-label-tertiary); }
+.db-todo-card-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; max-width: 60%; }
+.db-todo-blocked { color: var(--dsw-alias-state-warn-primary); font-size: 11.5px; line-height: 1.5; }
+.db-todo-action-error { color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.db-todo-goal {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.db-todo-policy { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 5px 8px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-overlay); color: var(--dsw-alias-label-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.db-todo-policy-item { white-space: nowrap; }
+.db-todo-brief > summary, .db-todo-report > summary { cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 11.5px; }
+.db-todo-brief > summary:hover, .db-todo-report > summary:hover { color: var(--dsw-alias-label-primary); }
+.db-todo-brief > summary:focus-visible, .db-todo-report > summary:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.db-todo-brief-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 10px; margin: 8px 0 0; font-size: 12px; line-height: 1.55; }
+.db-todo-brief-list dt { color: var(--dsw-alias-label-tertiary); }
+.db-todo-brief-list dd { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.db-todo-runs { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--dsw-alias-border-l1); }
+.db-todo-runs-title { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 11.5px; font-weight: 600; }
+.db-todo-run { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm); }
+.db-todo-run-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: 11px; }
+.db-todo-run-state { font-weight: 600; }
+.db-todo-run-state.is-queued, .db-todo-run-state.is-running { color: var(--dsw-alias-state-business-primary); }
+.db-todo-run-state.is-needs-input { color: var(--dsw-alias-state-warn-primary); }
+.db-todo-run-state.is-succeeded { color: var(--dsw-alias-state-success-primary); }
+.db-todo-run-state.is-failed { color: var(--dsw-alias-state-error-primary); }
+.db-todo-run-state.is-cancelled { color: var(--dsw-alias-label-tertiary); }
+.db-todo-run-meta { color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
+.db-todo-run-failure { color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.db-todo-run-noreport { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-todo-report-body { max-height: 240px; margin: 6px 0 0; overflow: auto; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.db-todo-toast { bottom: 12px; }
+.db-todo-form { display: flex; flex-direction: column; gap: 12px; }
+.db-todo-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.db-todo-form label.db-field { min-width: 0; }
+.db-todo-form textarea { min-height: 74px; font-family: inherit; font-size: 12px; line-height: 1.6; }
+.db-todo-form select, .db-todo-form .db-text-input { font-size: 12px; }
+.db-todo-check { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.6; cursor: pointer; }
+.db-todo-check input { flex: none; }
+.db-todo-form-note { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 1.5; }
+/* A pending todo rides above the composer like the workspace chip: one line, removable. */
+.db-todo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-bottom: 4px;
+  padding: 1px 4px 1px 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-tertiary, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11.5px;
+}
+.db-todo-link-label { flex: none; opacity: .72; }
+.db-todo-link-title { min-width: 0; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.db-todo-link button { flex: none; padding: 0 2px; border: 0; background: none; color: inherit; font: inherit; font-size: 12px; line-height: 1.1; opacity: .55; cursor: pointer; }
+.db-todo-link button:hover { opacity: 1; }
+@media (max-width: 860px) {
+  .db-viewtabs { padding-left: 16px; padding-right: 16px; }
+  .db-todo-toolbar, .db-todo-filters { padding-left: 16px; padding-right: 16px; }
+  .db-todo-unavailable { margin-left: 16px; margin-right: 16px; }
+  .db-todo-scroll { padding-left: 16px; padding-right: 16px; }
+}
+@media (max-width: 720px) {
+  .db-todo-card-head { flex-direction: column; gap: 8px; }
+  .db-todo-card-actions { justify-content: flex-start; max-width: 100%; }
+  .db-todo-form-row { grid-template-columns: minmax(0, 1fr); }
 }
 `
 
@@ -17843,12 +18613,14 @@ function Composer(props: {
   agents: AgentChoice[] | null
   workspaceId: string | null
   onWorkspace: (workspaceId: string | null) => void
+  /** Durable todos, for resolving a pending todo link in the composer. */
+  todos: Todo[]
   /** A card the user picked: what to target and a fresh nonce per pick. */
   prefill: ComposerPrefill | null
   /** One quoted excerpt another card sent here; a fresh nonce per quote. */
   quote: ComposerQuote | null
 }) {
-  const { t, board, workspaces, sessions, settings, models, modelDefault, permissions, permissionDefault, agents, workspaceId, onWorkspace, prefill, quote } = props
+  const { t, board, workspaces, sessions, settings, models, modelDefault, permissions, permissionDefault, agents, workspaceId, onWorkspace, todos, prefill, quote } = props
   // Opening a Session unmounts the panel, so an unsent dispatch is restored
   // from the board: text, attachments, and the target the user picked.
   const savedComposer = board.draftOf('composer')
@@ -17872,6 +18644,8 @@ function Composer(props: {
   const [modelEffort, setModelEffort] = useState(savedComposer?.effort ?? '')
   const [permissionChoice, setPermissionChoice] = useState(savedComposer?.permission ?? '')
   const [agentChoice, setAgentChoice] = useState(savedComposer?.agent ?? '')
+  /** Todo this dispatch is linked to; removed, this is an ordinary dispatch. */
+  const [pendingTodoId, setPendingTodoId] = useState(savedComposer?.todoId ?? '')
   const [sending, setSending] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [handoffOpen, setHandoffOpen] = useState(false)
@@ -17897,6 +18671,7 @@ function Composer(props: {
   }, [t])
 
   const workspace = workspaces.find(item => item.workspaceId === workspaceId)
+  const pendingTodo = pendingTodoId.length > 0 ? todos.find(todo => todo.id === pendingTodoId) : undefined
 
   useEffect(() => {
     // The workspace list arrives after the panel mounts; a remembered target
@@ -17942,7 +18717,7 @@ function Composer(props: {
   // Keep the draft current on every edit. The idle check keeps a composer that
   // was never used from leaving an empty draft behind.
   useEffect(() => {
-    const idle = text.trim().length === 0 && draft.attachments.length === 0
+    const idle = text.trim().length === 0 && draft.attachments.length === 0 && pendingTodoId.length === 0
       && targetSessionId.length === 0 && mode === settings.defaultMode
       && agentChoice.length === 0 && handoff.status === 'idle'
     if (idle) {
@@ -17958,9 +18733,10 @@ function Composer(props: {
       effort: modelEffort,
       permission: permissionChoice,
       agent: agentChoice,
+      ...(pendingTodoId.length === 0 ? {} : { todoId: pendingTodoId }),
       ...(handoff.status === 'ready' ? { handoff: { source: handoff.source, text: handoff.text } } : {}),
     })
-  }, [board, text, draft.attachments, mode, targetSessionId, modelChoice, modelEffort, permissionChoice, agentChoice, handoff, settings.defaultMode])
+  }, [board, text, draft.attachments, mode, targetSessionId, modelChoice, modelEffort, permissionChoice, agentChoice, pendingTodoId, handoff, settings.defaultMode])
 
   // A restored target can name a Session that no longer exists; drop it once
   // the list is loaded instead of dispatching into nothing.
@@ -18111,13 +18887,32 @@ function Composer(props: {
     onWorkspace(prefill.workspaceId)
     setHandoffOpen(false)
     setPickerOpen(false)
-    if (prefill.kind === 'continue') {
+    if (prefill.kind === 'todo' && prefill.todo !== undefined) {
+      // A todo preview backfills the composed prompt and its policy, and keeps
+      // the todo linked until the chip is removed or the dispatch is sent.
+      // The composed prompt is complete: switching workspace for it must not
+      // strip `@` tokens that are part of the brief.
+      lastWorkspace.current = prefill.workspaceId
+      setTargetSessionId('')
+      setMode('new')
+      setModelChoice(prefill.todo.model)
+      setModelEffort(prefill.todo.effort)
+      setPermissionChoice(prefill.todo.permission)
+      setAgentChoice(prefill.todo.agentPreset)
+      handoffRequest.current += 1
+      setHandoff({ status: 'idle' })
+      setPreviewOpen(false)
+      setPendingTodoId(prefill.todo.id)
+      setText(prefill.todo.prompt)
+    } else if (prefill.kind === 'continue') {
+      setPendingTodoId('')
       setTargetSessionId(prefill.sessionId)
       setMode('continue')
     } else {
       // The card's Session is not the target: it is what the new Session starts
       // from, so its recorded setup moves into the controls and its brief into
       // the handoff, leaving the typed task empty for the user to write.
+      setPendingTodoId('')
       setTargetSessionId('')
       setMode('new')
       const model = effectiveSelectionOf(sessions, prefill.sessionId, modelDefault)
@@ -18263,27 +19058,84 @@ function Composer(props: {
     // A command line is never a quoted prompt: the quote block would hide the
     // command from the Host's first-token parse.
     const quoted = text.startsWith('> ') ? [task] : []
+    const pending = pendingTodo
     setSending(true)
+    let dispatchStarted = false
     try {
+      if (pendingTodoId.length > 0 && pending === undefined) throw new Error(t('todoLinkMissing'))
       // A typed command line (not only a menu pick) resolves against the
       // same catalogs. Unknown names and skills fall through as prompts.
-      if (quoted.length === 0 && typed.startsWith('/')) {
+      if (pending === undefined && quoted.length === 0 && typed.startsWith('/')) {
         if (await triggers.runCommandLine(typed)) return
+      }
+      const taskText = task.length > 0 ? task : '请看附件。'
+      const targetId = mode === 'new' ? undefined : (targetSessionId || autoTarget?.id)
+      let run: TodoRun | undefined
+      if (pending !== undefined) {
+        // The same preconditions as the card's direct button; the Host enforces
+        // them again. The todo itself is never edited by a preview send.
+        if (pending.stage !== 'open') throw new Error(t('todoErrNotOpen'))
+        const ownRuns = board.todoRunsOf(pending.id)
+        if (ownRuns.some(item => ACTIVE_TODO_RUN_STATUSES.has(item.status))) throw new Error(t('todoErrActiveRun'))
+        if (!pending.rerunnable && ownRuns.some(item => item.status === 'succeeded')) throw new Error(t('todoErrNotRerunnable'))
+        const targetThread = targetId === undefined ? undefined : board.getThreads().find(thread => thread.sessionId === targetId)
+        if (mode !== 'new' && board.threadHasTodoRun(targetThread?.id, targetId)) throw new Error(t('todoErrThreadTaken'))
+        const resolved = resolveTodoPolicy({
+          ...pending.policy,
+          model: modelChoice,
+          effort: modelEffort,
+          permission: permissionChoice,
+          agentPreset: mode === 'new' ? agentChoice : (targetThread?.agentPreset ?? ''),
+        })
+        const brief: TodoBriefSnapshot = {
+          ...briefFromTodo(pending),
+          workspaceId: workspace.workspaceId,
+          workspacePath: workspace.path,
+        }
+        run = await board.createTodoRun({
+          todoId: pending.id,
+          launch: 'composer',
+          brief,
+          policy: resolved,
+          prompt: taskText,
+        })
       }
       // Until the dispatch has created its Session there is no turn to attach
       // model or permission to; those land on the Session right after creation.
-      await board.dispatch({
+      dispatchStarted = true
+      const result = await board.dispatch({
         workspaceId: workspace.workspaceId,
         workspaceTitle: workspaceLabel(workspace),
-        task: task.length > 0 ? task : '请看附件。',
+        task: taskText,
         mode,
-        sessionId: mode === 'new' ? undefined : (targetSessionId || autoTarget?.id),
+        sessionId: targetId,
         ...(mode === 'new' ? { reuseSessionId: board.draftSessionIdFor(workspace.workspaceId) } : {}),
         ...(mode === 'new' && handoffReady ? { handoff: { text: handoff.text } } : {}),
         ...(mode === 'new' && agentChoice.length > 0 ? { agentPreset: agentChoice } : {}),
         attachments,
         controls: { model: modelChoice, effort: modelEffort, permission: permissionChoice },
+        ...(pending === undefined || run === undefined ? {} : {
+          displayTitle: pending.title,
+          onThread: async (thread: Thread, turn: Turn) => {
+            await board.updateTodoRun(run.id, {
+              threadId: thread.id,
+              startTurnId: turn.id,
+              ...(thread.sessionId === undefined ? {} : { sessionId: thread.sessionId }),
+            })
+          },
+        }),
       })
+      if (run !== undefined) {
+        try {
+          await board.updateTodoRun(run.id, {
+            threadId: result.thread.id,
+            ...(result.turnId === undefined ? {} : { startTurnId: result.turnId }),
+            ...(result.thread.sessionId === undefined ? {} : { sessionId: result.thread.sessionId }),
+          })
+        } catch {
+          // The run is already bound; the next reconciliation fills in the Session id.
+        }
+      }
       // The task is on the Host now; the card owns its progress. Clear the
       // draft so the text, pasted images, and the brief cannot be sent twice:
       // the next dispatch starts from no handoff unless the user picks one.
@@ -18292,7 +19144,9 @@ function Composer(props: {
       draft.clear()
       board.clearDraft('composer')
       clearHandoff()
-    } catch {
+      setPendingTodoId('')
+    } catch (error: any) {
+      if (!dispatchStarted) board.setError(errorMessage(error))
       // `run` already failed the card; keeping the draft lets the user retry
       // without retyping or re-attaching.
     } finally {
@@ -18478,6 +19332,18 @@ function Composer(props: {
               </span>
             ) : null}
           </span>
+        ) : null}
+        {pendingTodo ? (
+          <div className="db-todo-link" data-db="todo-link">
+            <span className="db-todo-link-label">{t('todoLinkPrefix')}</span>
+            <span className="db-todo-link-title" title={pendingTodo.goal}>{pendingTodo.title}</span>
+            <button
+              type="button"
+              aria-label={t('todoUnlink')}
+              title={t('todoUnlink')}
+              onClick={() => setPendingTodoId('')}
+            >×</button>
+          </div>
         ) : null}
         <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
         <BoardInput
@@ -19257,6 +20123,733 @@ function WorkspaceManageDialog(props: {
   )
 }
 
+// ---------------------------------------------------------------------------
+// Todo view
+// ---------------------------------------------------------------------------
+
+/** A compact local date for a todo's timestamps. */
+function todoDateText(ts: number | undefined): string {
+  if (ts === undefined) return '—'
+  const date = new Date(ts)
+  if (Number.isNaN(date.getTime())) return '—'
+  try {
+    return date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
+  } catch {
+    return date.toISOString()
+  }
+}
+
+/** A finished run's elapsed time; absent while it is still active. */
+function todoElapsedText(startedAt: number | undefined, endedAt: number | undefined): string {
+  if (startedAt === undefined || endedAt === undefined || endedAt < startedAt) return ''
+  const seconds = Math.max(0, Math.round((endedAt - startedAt) / 1000))
+  if (seconds < 60) return `${seconds}s`
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`
+}
+
+function todoStageLabel(stage: TodoStage, t: Locale): string {
+  return stage === 'done' ? t('todoStageDone') : stage === 'dropped' ? t('todoStageDropped') : t('todoStageOpen')
+}
+
+function todoDerivedLabel(state: string, t: Locale): string {
+  switch (state) {
+    case 'done': return t('todoStateDone')
+    case 'dropped': return t('todoStateDropped')
+    case 'running': return t('todoStateRunning')
+    case 'waiting': return t('todoStateWaiting')
+    case 'failed': return t('todoStateFailed')
+    case 'implemented': return t('todoStateImplemented')
+    case 'cancelled': return t('todoStateCancelled')
+    default: return t('todoStateIdle')
+  }
+}
+
+function todoRunLabel(status: TodoRunStatus, t: Locale): string {
+  switch (status) {
+    case 'queued': return t('todoRunQueued')
+    case 'running': return t('todoRunRunning')
+    case 'needs-input': return t('todoRunNeedsInput')
+    case 'succeeded': return t('todoRunSucceeded')
+    case 'failed': return t('todoRunFailed')
+    case 'cancelled': return t('todoRunCancelled')
+    default: return status
+  }
+}
+
+function todoSourceLabel(source: Todo['source'], t: Locale): string {
+  if (source.kind === 'session') return t('todoSourceSession')
+  if (source.kind === 'im') return t('todoSourceIm')
+  return t('todoSourceManual')
+}
+
+/** The locale-ready policy parts shown on a card. */
+function todoPolicySummary(todo: Todo, t: Locale): string[] {
+  const policy = todo.policy
+  const model = policy.model.length > 0
+    ? `${policy.model}${policy.effort.length > 0 ? ` / ${policy.effort}` : ''}`
+    : t('todoDefault')
+  const permission = policy.permission.length > 0
+    ? presetName(t, 'permission', policy.permission, policy.permission)
+    : t('todoDefault')
+  const agent = policy.agentPreset.length > 0
+    ? presetName(t, 'agent', policy.agentPreset, policy.agentPreset)
+    : t('todoDefault')
+  const template = findTodoReportTemplate(policy.report.templateId)
+  const report = policy.report.enabled
+    ? t('todoReportOn', { name: template?.name ?? policy.report.templateId })
+    : t('todoReportOff', { name: template?.name ?? policy.report.templateId })
+  return [
+    t('todoPolicyModel', { value: model }),
+    t('todoPolicyAgent', { value: agent }),
+    t('todoPolicyPermission', { value: permission }),
+    report,
+  ]
+}
+
+/**
+ * Why a todo cannot start a run right now, or null when it can.
+ * The Host enforces the same invariants; this turns them into an inline reason.
+ */
+function todoLaunchBlocker(
+  todo: Todo,
+  runs: readonly TodoRun[],
+  workspace: WorkspaceRow | undefined,
+  snapshot: Snapshot,
+  t: Locale,
+): string | null {
+  if (todo.stage !== 'open') return t('todoErrNotOpen')
+  if (runs.some(run => ACTIVE_TODO_RUN_STATUSES.has(run.status))) return t('todoErrActiveRun')
+  if (!todo.rerunnable && runs.some(run => run.status === 'succeeded')) return t('todoErrNotRerunnable')
+  if (workspace === undefined) return todoReady(todo) ? t('todoErrWorkspaceGone') : t('todoErrNoWorkspace')
+  const policy = todo.policy
+  if (policy.model.length > 0 && snapshot.models !== undefined) {
+    const model = snapshot.models.find(item => item.value === policy.model)
+    if (model === undefined) return t('todoErrModelMissing', { name: policy.model })
+    if (policy.effort.length > 0 && !(model.efforts ?? []).some(item => item.id === policy.effort)) {
+      return t('todoErrEffortMissing', { name: policy.effort })
+    }
+  }
+  if (policy.permission.length > 0 && snapshot.permissions !== undefined
+    && !snapshot.permissions.some(item => item.value === policy.permission)) {
+    return t('todoErrPermissionMissing', { name: policy.permission })
+  }
+  if (policy.agentPreset.length > 0 && snapshot.agents !== undefined
+    && !snapshot.agents.some(item => item.id === policy.agentPreset)) {
+    return t('todoErrAgentMissing', { name: policy.agentPreset })
+  }
+  return null
+}
+
+/** Local datetime input value for one timestamp. */
+function toTodoDateTimeInput(ts: number): string {
+  const date = new Date(ts)
+  if (Number.isNaN(date.getTime())) return ''
+  const local = new Date(ts - date.getTimezoneOffset() * 60_000)
+  return local.toISOString().slice(0, 16)
+}
+
+/** Parse a datetime-local input; null when empty or unreadable. */
+function fromTodoDateTimeInput(value: string): number | null {
+  if (value.trim().length === 0) return null
+  const parsed = new Date(value).getTime()
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+/**
+ * The todo list: filter, edit, stage changes, and launch history.
+ * It reads Board's Host-backed snapshot only — never localStorage.
+ */
+function TodoView(props: {
+  t: Locale
+  board: Board
+  snapshot: Snapshot
+  workspaces: WorkspaceRow[]
+  onPreview: (todo: Todo) => void
+}) {
+  const { t, board, snapshot, workspaces, onPreview } = props
+  const [filter, setFilter] = useState<TodoStage | 'all'>('open')
+  /** Todo id being edited, `new`, or null when no dialog is open. */
+  const [editing, setEditing] = useState<string | 'new' | null>(null)
+  const todos = snapshot.todos
+  const runs = snapshot.todoRuns
+
+  // Visible while the todo view is on screen: a low-frequency poll plus a
+  // catch-up on window/visibility focus sees todos added by any session.
+  useEffect(() => {
+    void board.loadTodos()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') void board.loadTodos()
+    }, 5000)
+    const catchUp = (): void => { void board.loadTodos() }
+    const onVisibility = (): void => { if (document.visibilityState === 'visible') catchUp() }
+    window.addEventListener('focus', catchUp)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', catchUp)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [board])
+
+  useEffect(() => {
+    if (editing === null || editing === 'new') return
+    if (todos.some(todo => todo.id === editing)) return
+    setEditing(null)
+  }, [editing, todos])
+
+  const counts: Record<TodoStage | 'all', number> = { all: todos.length, open: 0, done: 0, dropped: 0 }
+  for (const todo of todos) counts[todo.stage] += 1
+  const visible = todos
+    .filter(todo => filter === 'all' || todo.stage === filter)
+    .slice()
+    .sort((left, right) => {
+      const leftRun = runs.find(run => run.todoId === left.id)?.createdAt ?? 0
+      const rightRun = runs.find(run => run.todoId === right.id)?.createdAt ?? 0
+      return Math.max(right.updatedAt, rightRun) - Math.max(left.updatedAt, leftRun)
+    })
+  const editingTodo = editing !== null && editing !== 'new'
+    ? todos.find(todo => todo.id === editing)
+    : undefined
+  const unavailable = snapshot.todoStorage === 'unavailable'
+
+  const filters: Array<TodoStage | 'all'> = ['open', 'done', 'dropped', 'all']
+  const filterLabel = (value: TodoStage | 'all'): string => (
+    value === 'all' ? t('todoFilterAll') : todoStageLabel(value, t)
+  )
+
+  return (
+    <section className="db-todo-view" data-db="todo-view">
+      <div className="db-todo-toolbar">
+        <div className="db-todo-heading">
+          <h2 className="db-todo-heading-title">{t('todoTitle')}</h2>
+          <span className="db-zone-count">{todos.length}</span>
+        </div>
+        <span className="db-spacer" />
+        <button type="button" className="db-btn" data-db="todo-refresh" onClick={() => { void board.loadTodos() }}>{t('todoRefresh')}</button>
+        <button
+          type="button"
+          className="db-btn is-primary"
+          data-db="todo-new"
+          disabled={unavailable}
+          onClick={() => setEditing('new')}
+        >{t('todoNew')}</button>
+      </div>
+      <div className="db-todo-filters" role="tablist" aria-label={t('todoTitle')}>
+        {filters.map(value => (
+          <button
+            key={value}
+            type="button"
+            role="tab"
+            aria-selected={filter === value}
+            className={`db-todo-filter${filter === value ? ' is-active' : ''}`}
+            data-db={`todo-filter-${value}`}
+            onClick={() => setFilter(value)}
+          >{filterLabel(value)}<span className="db-todo-filter-count">{counts[value]}</span></button>
+        ))}
+      </div>
+      {unavailable ? (
+        <div className="db-todo-unavailable" role="alert" data-db="todo-unavailable">
+          <strong>{t('todoStorageUnavailable')}</strong>
+          {snapshot.todoError ? <span>{snapshot.todoError}</span> : null}
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" onClick={() => { void board.loadTodos() }}>{t('todoRetry')}</button>
+        </div>
+      ) : null}
+      <div className="db-todo-scroll">
+        {snapshot.todoStorage === 'loading' && todos.length === 0 ? (
+          <div className="db-empty"><strong>{t('todoLoading')}</strong></div>
+        ) : visible.length === 0 ? (
+          <div className="db-empty">
+            <strong>{todos.length === 0 ? t('todoEmptyTitle') : t('todoFilterEmpty')}</strong>
+            {todos.length === 0 ? <span>{t('todoEmptyBody')}</span> : null}
+          </div>
+        ) : visible.map(todo => (
+          <TodoCard
+            key={todo.id}
+            t={t}
+            board={board}
+            snapshot={snapshot}
+            todo={todo}
+            runs={runs.filter(run => run.todoId === todo.id).slice().sort((a, b) => b.createdAt - a.createdAt)}
+            workspaces={workspaces}
+            onEdit={() => setEditing(todo.id)}
+            onPreview={() => onPreview(todo)}
+          />
+        ))}
+      </div>
+      {editing !== null ? (
+        <TodoDialog
+          key={editing}
+          t={t}
+          board={board}
+          {...(editingTodo === undefined ? {} : { todo: editingTodo })}
+          workspaces={workspaces}
+          models={snapshot.models ?? null}
+          permissions={snapshot.permissions ?? null}
+          permissionDefault={snapshot.permissionDefault ?? ''}
+          agents={snapshot.agents ?? null}
+          onClose={() => setEditing(null)}
+        />
+      ) : null}
+      {snapshot.toast ? (
+        <div className="db-toast db-todo-toast" key={snapshot.toast.id} role="status">{snapshot.toast.text}</div>
+      ) : null}
+    </section>
+  )
+}
+
+/** One todo card: brief, policy summary, actions, and the run history. */
+function TodoCard(props: {
+  t: Locale
+  board: Board
+  snapshot: Snapshot
+  todo: Todo
+  runs: TodoRun[]
+  workspaces: WorkspaceRow[]
+  onEdit: () => void
+  onPreview: () => void
+}) {
+  const { t, board, snapshot, todo, runs, workspaces, onEdit, onPreview } = props
+  const [busy, setBusy] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const state = deriveTodoState(todo, runs)
+  const workspace = workspaces.find(item => item.workspaceId === todo.workspaceId)
+  const ready = todoReady(todo) && workspace !== undefined
+  const blocker = todoLaunchBlocker(todo, runs, workspace, snapshot, t)
+  const policyParts = todoPolicySummary(todo, t)
+
+  const changeStage = async (stage: TodoStage): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setActionError('')
+    try {
+      await board.stageTodo(todo.id, stage)
+    } catch (error: any) {
+      setActionError(errorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /**
+   * The primary action: create the run snapshot, then dispatch its prompt in a
+   * fresh Session with the todo's policy. A dispatch failure leaves a failed
+   * run carrying the reason; the todo itself stays open.
+   */
+  const launch = async (): Promise<void> => {
+    if (busy || blocker !== null || workspace === undefined) return
+    setBusy(true)
+    setActionError('')
+    let run: TodoRun | undefined
+    let threadRef: Thread | undefined
+    let turnRef: string | undefined
+    try {
+      const policy = resolveTodoPolicy(todo.policy)
+      const brief = briefFromTodo(todo)
+      const prompt = composeTodoPrompt(brief, policy)
+      run = await board.createTodoRun({ todoId: todo.id, launch: 'direct', brief, policy, prompt })
+      const created = await board.dispatch({
+        workspaceId: workspace.workspaceId,
+        workspaceTitle: workspaceLabel(workspace),
+        task: prompt,
+        mode: 'new',
+        ...(todo.policy.agentPreset.length > 0 ? { agentPreset: todo.policy.agentPreset } : {}),
+        controls: { model: todo.policy.model, effort: todo.policy.effort, permission: todo.policy.permission },
+        displayTitle: todo.title,
+        onThread: async (thread: Thread, turn: Turn) => {
+          threadRef = thread
+          turnRef = turn.id
+          await board.updateTodoRun(run!.id, {
+            threadId: thread.id,
+            startTurnId: turn.id,
+            ...(thread.sessionId === undefined ? {} : { sessionId: thread.sessionId }),
+          })
+        },
+      })
+      threadRef = created.thread
+      turnRef = created.turnId ?? turnRef
+      if (created.thread.sessionId !== undefined) {
+        try {
+          await board.updateTodoRun(run.id, { sessionId: created.thread.sessionId })
+        } catch {
+          // Reconciliation fills the Session id in from the bound thread.
+        }
+      }
+    } catch (error: any) {
+      if (run !== undefined) {
+        try {
+          await board.updateTodoRun(run.id, {
+            ...(threadRef === undefined ? {} : { threadId: threadRef.id }),
+            ...(turnRef === undefined ? {} : { startTurnId: turnRef }),
+            ...(threadRef?.sessionId === undefined ? {} : { sessionId: threadRef.sessionId }),
+            status: 'failed',
+            failure: { kind: 'dispatch', message: errorMessage(error) },
+            endedAt: Date.now(),
+          })
+        } catch {
+          // The thread's failed turn still reaches the same state on the next pass.
+        }
+      }
+      setActionError(errorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <article
+      className={`db-todo-card is-${state.state}`}
+      data-todo-id={todo.id}
+      data-todo-stage={todo.stage}
+      data-todo-state={state.state}
+    >
+      <header className="db-todo-card-head">
+        <div className="db-todo-card-titles">
+          <h3 className="db-todo-card-title">{todo.title}</h3>
+          <div className="db-todo-meta">
+            <span className={`db-todo-state is-${state.state}`}>{todoDerivedLabel(state.state, t)}</span>
+            <span className="db-todo-meta-item">{t('todoStageMeta', { stage: todoStageLabel(todo.stage, t) })}</span>
+            <span className={`db-todo-meta-item db-todo-workspace${ready ? '' : ' is-not-ready'}`} data-db="todo-workspace">
+              {workspace !== undefined ? workspaceLabel(workspace) : t('todoNotReady')}
+            </span>
+            <span className="db-todo-meta-item">{t('todoSourceMeta', { source: todoSourceLabel(todo.source, t) })}</span>
+            <span className="db-todo-meta-item" title={new Date(todo.createdAt).toLocaleString()}>{t('todoCreatedMeta', { time: relativeTime(todo.createdAt, t) })}</span>
+            {todo.dueAt !== undefined ? <span className="db-todo-meta-item" title={new Date(todo.dueAt).toLocaleString()}>{t('todoDueMeta', { time: todoDateText(todo.dueAt) })}</span> : null}
+            <span className="db-todo-meta-item">{todo.rerunnable ? t('todoRerunnable') : t('todoOnce')}</span>
+          </div>
+        </div>
+        <div className="db-todo-card-actions">
+          <button type="button" className="db-btn is-quiet" data-db="todo-edit" onClick={onEdit}>{t('todoEdit')}</button>
+          {todo.stage === 'open' ? (
+            <>
+              <button
+                type="button"
+                className="db-btn is-primary"
+                data-db="todo-launch"
+                disabled={busy || blocker !== null}
+                title={blocker ?? t('todoLaunchHint')}
+                onClick={() => { void launch() }}
+              >{busy ? t('todoLaunching') : t('todoLaunch')}</button>
+              <button
+                type="button"
+                className="db-btn"
+                data-db="todo-preview"
+                disabled={busy || blocker !== null}
+                title={blocker ?? t('todoPreviewHint')}
+                onClick={onPreview}
+              >{t('todoPreview')}</button>
+            </>
+          ) : (
+            <button type="button" className="db-btn" data-db="todo-reopen" disabled={busy} onClick={() => { void changeStage('open') }}>{t('todoReopen')}</button>
+          )}
+          {todo.stage === 'open' ? (
+            <>
+              <button
+                type="button"
+                className="db-btn is-quiet"
+                data-db="todo-complete"
+                disabled={busy || state.activeRun !== undefined}
+                title={state.activeRun !== undefined ? t('todoErrActiveRun') : t('todoCompleteHint')}
+                onClick={() => { void changeStage('done') }}
+              >{t('todoComplete')}</button>
+              <button
+                type="button"
+                className="db-btn is-quiet"
+                data-db="todo-drop"
+                disabled={busy || state.activeRun !== undefined}
+                title={state.activeRun !== undefined ? t('todoErrActiveRun') : t('todoDropHint')}
+                onClick={() => { void changeStage('dropped') }}
+              >{t('todoDrop')}</button>
+            </>
+          ) : null}
+        </div>
+      </header>
+      {blocker !== null && todo.stage === 'open' ? (
+        <div className="db-todo-blocked" data-db="todo-blocked">{blocker}</div>
+      ) : null}
+      {actionError.length > 0 ? <div className="db-todo-action-error" role="alert">{actionError}</div> : null}
+      <p className="db-todo-goal">{todo.goal}</p>
+      <div className="db-todo-policy">
+        {policyParts.map(part => <span key={part} className="db-todo-policy-item">{part}</span>)}
+      </div>
+      <details className="db-todo-brief">
+        <summary>{t('todoBriefDetails')}</summary>
+        <dl className="db-todo-brief-list">
+          <dt>{t('todoFieldGoal')}</dt><dd>{todo.goal}</dd>
+          <dt>{t('todoContextLabel')}</dt><dd>{todo.context ?? t('todoNone')}</dd>
+          <dt>{t('todoProhibitionsLabel')}</dt><dd>{todo.prohibitions ?? t('todoNone')}</dd>
+          <dt>{t('todoAcceptanceLabel')}</dt><dd>{todo.acceptance ?? t('todoNone')}</dd>
+          {todo.workspacePath !== undefined ? (<><dt>{t('todoWorkspacePathLabel')}</dt><dd>{todo.workspacePath}</dd></>) : null}
+        </dl>
+      </details>
+      {runs.length > 0 ? (
+        <section className="db-todo-runs">
+          <h4 className="db-todo-runs-title">{t('todoRunsTitle', { n: runs.length })}</h4>
+          {runs.map(run => (
+            <div key={run.id} className={`db-todo-run is-${run.status}`} data-run-id={run.id} data-run-status={run.status}>
+              <div className="db-todo-run-head">
+                <span className={`db-todo-run-state is-${run.status}`}>{todoRunLabel(run.status, t)}</span>
+                <span className="db-todo-run-meta">{t('todoRunTriggerManual')}</span>
+                <span className="db-todo-run-meta">{run.launch === 'direct' ? t('todoRunLaunchDirect') : t('todoRunLaunchComposer')}</span>
+                <span className="db-todo-run-meta" title={new Date(run.createdAt).toLocaleString()}>{todoDateText(run.createdAt)}</span>
+                {run.endedAt !== undefined && run.startedAt !== undefined ? (
+                  <span className="db-todo-run-meta">{todoElapsedText(run.startedAt, run.endedAt)}</span>
+                ) : null}
+                <span className="db-spacer" />
+                <button
+                  type="button"
+                  className="db-btn is-quiet"
+                  data-db="todo-process"
+                  onClick={() => board.showTodoRunProcess(run)}
+                >{t('todoViewProcess')}</button>
+              </div>
+              {run.failure !== undefined ? (
+                <div className="db-todo-run-failure">{run.failure.message.length > 0 ? run.failure.message : run.failure.kind}</div>
+              ) : null}
+              {run.report !== undefined ? (
+                <details className="db-todo-report">
+                  <summary>{t('todoRunReport')}</summary>
+                  <pre className="db-todo-report-body">{run.report}</pre>
+                </details>
+              ) : (
+                <div className="db-todo-run-noreport">{t('todoRunNoReport')}</div>
+              )}
+            </div>
+          ))}
+        </section>
+      ) : null}
+    </article>
+  )
+}
+
+/** The add / edit form for one todo. All fields stay in this one dialog. */
+function TodoDialog(props: {
+  t: Locale
+  board: Board
+  todo?: Todo
+  workspaces: WorkspaceRow[]
+  models: ModelChoice[] | null
+  permissions: PermissionChoice[] | null
+  permissionDefault: string
+  agents: AgentChoice[] | null
+  onClose: () => void
+}) {
+  const { t, board, todo, workspaces, models, permissions, permissionDefault, agents, onClose } = props
+  const [title, setTitle] = useState(todo?.title ?? '')
+  const [goal, setGoal] = useState(todo?.goal ?? '')
+  const [context, setContext] = useState(todo?.context ?? '')
+  const [prohibitions, setProhibitions] = useState(todo?.prohibitions ?? '')
+  const [acceptance, setAcceptance] = useState(todo?.acceptance ?? '')
+  const [workspaceId, setWorkspaceId] = useState(todo?.workspaceId ?? '')
+  const [dueAt, setDueAt] = useState(todo?.dueAt === undefined ? '' : toTodoDateTimeInput(todo.dueAt))
+  const [rerunnable, setRerunnable] = useState(todo?.rerunnable ?? false)
+  const [model, setModel] = useState(todo?.policy.model ?? '')
+  const [effort, setEffort] = useState(todo?.policy.effort ?? '')
+  const [permission, setPermission] = useState(todo?.policy.permission ?? '')
+  const [agent, setAgent] = useState(todo?.policy.agentPreset ?? '')
+  const [report, setReport] = useState(todo?.policy.report.enabled ?? true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const goalRef = useRef<HTMLTextAreaElement | null>(null)
+
+  useEffect(() => { goalRef.current?.focus() }, [])
+
+  const currentModel = models?.find(item => item.value === model)
+  const modelOptions = models ?? []
+  const effortOptions = currentModel?.efforts ?? []
+  const templateId = todo?.policy.report.templateId ?? 'builtin:standard'
+  const templateName = findTodoReportTemplate(templateId)?.name ?? templateId
+
+  const submit = async (): Promise<void> => {
+    if (busy) return
+    if (goal.trim().length === 0) {
+      setError(t('todoErrGoalRequired'))
+      return
+    }
+    if (dueAt.trim().length > 0 && fromTodoDateTimeInput(dueAt) === null) {
+      setError(t('todoErrDueInvalid'))
+      return
+    }
+    const selectedWorkspace = workspaces.find(item => item.workspaceId === workspaceId)
+    const workspaceFields = workspaceId.length === 0
+      ? { workspaceId: null, workspacePath: null }
+      : selectedWorkspace !== undefined
+        ? { workspaceId: selectedWorkspace.workspaceId, workspacePath: selectedWorkspace.path }
+        : { workspaceId, workspacePath: todo?.workspacePath ?? null }
+    const policy = {
+      model: model.trim(),
+      effort: effort.trim(),
+      permission,
+      agentPreset: agent,
+      report: { enabled: report, templateId },
+    }
+    const fields = {
+      title: title.trim(),
+      goal: goal.trim(),
+      context: context.trim(),
+      prohibitions: prohibitions.trim(),
+      acceptance: acceptance.trim(),
+      ...workspaceFields,
+      dueAt: fromTodoDateTimeInput(dueAt),
+      rerunnable,
+      policy,
+    }
+    setBusy(true)
+    setError('')
+    try {
+      if (todo === undefined) await board.addTodo(fields)
+      else await board.updateTodo(todo.id, fields)
+      board.notify(todo === undefined ? t('todoCreated') : t('todoSaved'))
+      onClose()
+    } catch (failure: any) {
+      setError(errorMessage(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <BoardModal
+      t={t}
+      title={todo === undefined ? t('todoDialogNew') : t('todoDialogEdit')}
+      subtitle={t('todoDialogHint')}
+      width={760}
+      onClose={onClose}
+      footer={(
+        <>
+          <span className="db-ws-form-error" role="status">{error}</span>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn" onClick={onClose}>{t('cancel')}</button>
+          <button type="button" className="db-btn is-primary" data-db="todo-save" disabled={busy} onClick={() => { void submit() }}>
+            {todo === undefined ? t('todoCreate') : t('todoSave')}
+          </button>
+        </>
+      )}
+    >
+      <div className="db-todo-form">
+        <div className="db-todo-form-row">
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldTitle')}</span>
+            <input
+              className="db-text-input"
+              data-db="todo-field-title"
+              value={title}
+              placeholder={t('todoFieldTitlePlaceholder')}
+              onChange={event => { setTitle(event.target.value); setError('') }}
+            />
+          </label>
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldWorkspace')}</span>
+            <select data-db="todo-field-workspace" value={workspaceId} onChange={event => { setWorkspaceId(event.target.value); setError('') }}>
+              <option value="">{t('todoWorkspaceNone')}</option>
+              {workspaces.map(item => (
+                <option key={item.workspaceId} value={item.workspaceId}>{workspaceLabel(item)}</option>
+              ))}
+              {workspaceId.length > 0 && !workspaces.some(item => item.workspaceId === workspaceId) ? (
+                <option value={workspaceId}>{todo?.workspacePath ?? workspaceId}（{t('todoWorkspaceUnavailable')}）</option>
+              ) : null}
+            </select>
+            <span className="db-field-hint">{t('todoFieldWorkspaceHint')}</span>
+          </label>
+        </div>
+        <label className="db-field">
+          <span className="db-field-label">{t('todoFieldGoal')} <small>{t('todoRequired')}</small></span>
+          <textarea
+            ref={goalRef}
+            data-db="todo-field-goal"
+            value={goal}
+            placeholder={t('todoFieldGoalPlaceholder')}
+            onChange={event => { setGoal(event.target.value); setError('') }}
+          />
+        </label>
+        <label className="db-field">
+          <span className="db-field-label">{t('todoFieldContext')}</span>
+          <textarea data-db="todo-field-context" value={context} placeholder={t('todoFieldContextPlaceholder')} onChange={event => setContext(event.target.value)} />
+        </label>
+        <div className="db-todo-form-row">
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldProhibitions')}</span>
+            <textarea data-db="todo-field-prohibitions" value={prohibitions} placeholder={t('todoFieldProhibitionsPlaceholder')} onChange={event => setProhibitions(event.target.value)} />
+          </label>
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldAcceptance')}</span>
+            <textarea data-db="todo-field-acceptance" value={acceptance} placeholder={t('todoFieldAcceptancePlaceholder')} onChange={event => setAcceptance(event.target.value)} />
+          </label>
+        </div>
+        <div className="db-todo-form-row">
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldDueAt')}</span>
+            <input
+              type="datetime-local"
+              className="db-text-input"
+              data-db="todo-field-due"
+              value={dueAt}
+              onChange={event => { setDueAt(event.target.value); setError('') }}
+            />
+            <span className="db-field-hint">{t('todoFieldDueHint')}</span>
+          </label>
+          <div className="db-field">
+            <span className="db-field-label">{t('todoFieldFlags')}</span>
+            <label className="db-todo-check">
+              <input type="checkbox" data-db="todo-field-rerunnable" checked={rerunnable} onChange={event => setRerunnable(event.target.checked)} />
+              <span>{t('todoFieldRerunnable')}</span>
+            </label>
+            <label className="db-todo-check">
+              <input type="checkbox" data-db="todo-field-report" checked={report} onChange={event => setReport(event.target.checked)} />
+              <span>{t('todoFieldReport', { name: templateName })}</span>
+            </label>
+          </div>
+        </div>
+        <div className="db-todo-form-row">
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldModel')}</span>
+            <select data-db="todo-field-model" value={model} onChange={event => { setModel(event.target.value); setEffort(''); setError('') }}>
+              <option value="">{t('todoDefault')}</option>
+              {modelOptions.map(item => <option key={item.value} value={item.value}>{item.name} ({item.provider})</option>)}
+              {model.length > 0 && !modelOptions.some(item => item.value === model) ? (
+                <option value={model}>{model}（{t('todoOptionUnavailable')}）</option>
+              ) : null}
+            </select>
+          </label>
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldEffort')}</span>
+            <select data-db="todo-field-effort" value={effort} onChange={event => setEffort(event.target.value)}>
+              <option value="">{t('todoDefault')}</option>
+              {effortOptions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              {effort.length > 0 && !effortOptions.some(item => item.id === effort) ? (
+                <option value={effort}>{effort}（{t('todoOptionUnavailable')}）</option>
+              ) : null}
+            </select>
+          </label>
+        </div>
+        <div className="db-todo-form-row">
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldAgent')}</span>
+            <select data-db="todo-field-agent" value={agent} onChange={event => setAgent(event.target.value)}>
+              <option value="">{t('todoDefault')}</option>
+              {(agents ?? []).map(item => <option key={item.id} value={item.id}>{presetName(t, 'agent', item.id, item.name)}{item.isDefault ? `（${t('todoDefaultMark')}）` : ''}</option>)}
+              {agent.length > 0 && !(agents ?? []).some(item => item.id === agent) ? (
+                <option value={agent}>{agent}（{t('todoOptionUnavailable')}）</option>
+              ) : null}
+            </select>
+          </label>
+          <label className="db-field">
+            <span className="db-field-label">{t('todoFieldPermission')}</span>
+            <select data-db="todo-field-permission" value={permission} onChange={event => setPermission(event.target.value)}>
+              <option value="">{permissionDefault.length > 0 ? t('todoDefaultWith', { name: presetName(t, 'permission', permissionDefault, permissionDefault) }) : t('todoDefault')}</option>
+              {(permissions ?? []).map(item => <option key={item.value} value={item.value}>{presetName(t, 'permission', item.value, item.name)}</option>)}
+              {permission.length > 0 && !(permissions ?? []).some(item => item.value === permission) ? (
+                <option value={permission}>{permission}（{t('todoOptionUnavailable')}）</option>
+              ) : null}
+            </select>
+          </label>
+        </div>
+        <p className="db-todo-form-note">{t('todoFormNote')}</p>
+      </div>
+    </BoardModal>
+  )
+}
+
 function Panel(props: any) {
   const { t, runtime } = props
   const board: Board = runtime.board
@@ -19575,6 +21168,31 @@ function Panel(props: any) {
     })
   }
 
+  /**
+   * Put a todo's composed prompt and policy into the composer, keeping the
+   * todo linked until the chip is removed or the dispatch is sent.
+   */
+  const previewTodo = (todo: Todo): void => {
+    if (todo.workspaceId === undefined) return
+    const policy = resolveTodoPolicy(todo.policy)
+    const prompt = composeTodoPrompt(briefFromTodo(todo), policy)
+    setPrefill({
+      kind: 'todo',
+      workspaceId: todo.workspaceId,
+      sessionId: '',
+      nonce: prefillNonce.current += 1,
+      todo: {
+        id: todo.id,
+        prompt,
+        model: todo.policy.model,
+        effort: todo.policy.effort,
+        permission: todo.policy.permission,
+        agentPreset: todo.policy.agentPreset,
+      },
+    })
+    board.setView('dispatch')
+  }
+
   /** Put one filed card back into the feed; an emptied folder closes itself. */
   const restoreFiled = (thread: Thread): void => {
     const left = (folder?.threads ?? []).filter(candidate => candidate.id !== thread.id).length
@@ -19865,6 +21483,29 @@ function Panel(props: any) {
 
           {settingsOpen ? <SettingsPopover t={t} board={board} onClose={closeSettings} /> : null}
 
+          <div className="db-viewtabs" role="tablist" aria-label={t('viewSwitch')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ui.view === 'dispatch'}
+              className={`db-viewtab${ui.view === 'dispatch' ? ' is-active' : ''}`}
+              data-db="view-dispatch"
+              onClick={() => board.setView('dispatch')}
+            >{t('viewDispatch')}</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ui.view === 'todo'}
+              className={`db-viewtab${ui.view === 'todo' ? ' is-active' : ''}`}
+              data-db="view-todo"
+              onClick={() => board.setView('todo')}
+            >
+              {t('viewTodo')}
+              <span className="db-viewtab-count">{snapshot.todos.filter(todo => todo.stage === 'open').length}</span>
+            </button>
+          </div>
+
+          <div className="db-dispatch-pane" hidden={ui.view === 'todo'}>
           <WorkspaceZone
             t={t}
             workspaces={workspaces}
@@ -20010,10 +21651,22 @@ function Panel(props: any) {
               agents={snapshot.agents ?? null}
               workspaceId={ui.selectedWorkspaceId}
               onWorkspace={workspaceId => board.selectWorkspace(workspaceId)}
+              todos={snapshot.todos}
               prefill={prefill}
               quote={composerQuote}
             />
           </div>
+          </div>
+
+          {ui.view === 'todo' ? (
+            <TodoView
+              t={t}
+              board={board}
+              snapshot={snapshot}
+              workspaces={workspaces}
+              onPreview={previewTodo}
+            />
+          ) : null}
 
           {openMenu === null ? null : (
             <FileOpenMenu

@@ -14,6 +14,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveDshCheckout } from './scripts/dsh-checkout.mjs'
+import { STANDARD_REPORT_TEMPLATE } from './src/todo.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolveDshCheckout()
@@ -1048,15 +1049,22 @@ const boardHost = {
   global: { rev: 0 },
   /** Attached directories per workspace main path; the panel reads this through `/roots`. */
   roots: {},
+  /** Durable todo records and their implementation runs. */
+  todos: [],
+  todoRuns: [],
 }
 const hostThreads = () => [...boardHost.threads.values()]
 const hostTurns = () => [...boardHost.turns.values()]
 const hostGlobal = () => boardHost.global
+let todoSeq = 0
+let runSeq = 0
 function resetBoardHost() {
   boardHost.rev = 0
   boardHost.importedAt = null
   boardHost.threads.clear()
   boardHost.turns.clear()
+  boardHost.todos.length = 0
+  boardHost.todoRuns.length = 0
   boardHost.global = { rev: 0 }
 }
 const boardHostState = () => ({
@@ -1115,6 +1123,133 @@ const boardFetch = async (input, init = {}) => {
     boardHost.rev += 1
     boardHost.global = { ...boardHost.global, rev: boardHost.rev }
     return boardHostReply({ ok: true, api: 1, rev: boardHost.rev })
+  }
+  const todoText = value => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined)
+  if (route === 'todos' && method === 'GET') {
+    return boardHostReply({
+      ok: true, api: 1,
+      todos: boardHost.todos.map(todo => JSON.parse(JSON.stringify(todo))),
+      runs: boardHost.todoRuns.map(run => JSON.parse(JSON.stringify(run))),
+    })
+  }
+  if (route === 'todos' && method === 'POST') {
+    if (body?.op === 'add') {
+      const goal = todoText(body.goal)
+      if (!goal) return boardHostReply({ ok: false, error: 'bad-field', detail: 'goal is required' }, 400)
+      const now = Date.now()
+      const inputPolicy = body.policy ?? {}
+      const todo = {
+        v: 1,
+        id: `todo-${++todoSeq}`,
+        title: todoText(body.title) ?? goal.split('\n')[0].slice(0, 72),
+        goal,
+        source: { kind: 'manual' },
+        createdAt: now,
+        updatedAt: now,
+        rerunnable: body.rerunnable === true,
+        stage: 'open',
+        policy: {
+          model: typeof inputPolicy.model === 'string' ? inputPolicy.model : '',
+          effort: typeof inputPolicy.effort === 'string' ? inputPolicy.effort : '',
+          permission: typeof inputPolicy.permission === 'string' ? inputPolicy.permission : '',
+          agentPreset: typeof inputPolicy.agentPreset === 'string' ? inputPolicy.agentPreset : '',
+          report: { enabled: true, templateId: 'builtin:standard', ...(inputPolicy.report ?? {}) },
+        },
+        ...(todoText(body.context) ? { context: todoText(body.context) } : {}),
+        ...(todoText(body.prohibitions) ? { prohibitions: todoText(body.prohibitions) } : {}),
+        ...(todoText(body.acceptance) ? { acceptance: todoText(body.acceptance) } : {}),
+        ...(todoText(body.workspaceId) ? { workspaceId: body.workspaceId.trim() } : {}),
+        ...(todoText(body.workspacePath) ? { workspacePath: body.workspacePath.trim() } : {}),
+        ...(typeof body.dueAt === 'number' ? { dueAt: body.dueAt } : {}),
+      }
+      boardHost.todos.unshift(todo)
+      return boardHostReply({ ok: true, api: 1, todo })
+    }
+    if (body?.op === 'update') {
+      const todo = boardHost.todos.find(item => item.id === body.id)
+      if (!todo) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      const patch = body.patch ?? {}
+      for (const key of ['title', 'goal', 'context', 'prohibitions', 'acceptance', 'workspaceId', 'workspacePath', 'dueAt']) {
+        if (!Object.hasOwn(patch, key)) continue
+        if (patch[key] === null || patch[key] === '') delete todo[key]
+        else todo[key] = typeof patch[key] === 'string' ? patch[key].trim() : patch[key]
+      }
+      if (Object.hasOwn(patch, 'rerunnable')) todo.rerunnable = patch.rerunnable === true
+      if (Object.hasOwn(patch, 'policy')) {
+        const inputPolicy = patch.policy ?? {}
+        todo.policy = {
+          ...todo.policy,
+          ...['model', 'effort', 'permission', 'agentPreset'].reduce((acc, key) => {
+            if (typeof inputPolicy[key] === 'string') acc[key] = inputPolicy[key]
+            return acc
+          }, {}),
+          report: { ...todo.policy.report, ...(inputPolicy.report ?? {}) },
+        }
+      }
+      if (Object.hasOwn(patch, 'goal') && !Object.hasOwn(patch, 'title')) {
+        todo.title = todoText(patch.title) ?? todo.goal.split('\n')[0].slice(0, 72)
+      }
+      todo.updatedAt = Date.now()
+      return boardHostReply({ ok: true, api: 1, todo })
+    }
+    if (body?.op === 'stage') {
+      const todo = boardHost.todos.find(item => item.id === body.id)
+      if (!todo) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      const active = boardHost.todoRuns.some(run => run.todoId === todo.id && ['queued', 'running', 'needs-input'].includes(run.status))
+      if (body.stage !== 'open' && active) return boardHostReply({ ok: false, error: 'active-run' }, 409)
+      todo.stage = body.stage
+      todo.updatedAt = Date.now()
+      return boardHostReply({ ok: true, api: 1, todo })
+    }
+    return boardHostReply({ ok: false, error: 'bad-op' }, 400)
+  }
+  if (route === 'todo-runs' && method === 'POST') {
+    if (body?.op === 'create') {
+      const todo = boardHost.todos.find(item => item.id === body.todoId)
+      if (!todo) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      const own = boardHost.todoRuns.filter(run => run.todoId === todo.id)
+      if (own.some(run => ['queued', 'running', 'needs-input'].includes(run.status))) {
+        return boardHostReply({ ok: false, error: 'active-run' }, 409)
+      }
+      if (!todo.rerunnable && own.some(run => run.status === 'succeeded')) {
+        return boardHostReply({ ok: false, error: 'not-rerunnable' }, 409)
+      }
+      if (body.threadId && boardHost.todoRuns.some(run => run.threadId === body.threadId)) {
+        return boardHostReply({ ok: false, error: 'thread-taken' }, 409)
+      }
+      const run = {
+        v: 1,
+        id: `run-${++runSeq}`,
+        todoId: todo.id,
+        trigger: 'manual',
+        launch: body.launch,
+        createdAt: Date.now(),
+        status: 'queued',
+        brief: body.brief,
+        policy: body.policy,
+        prompt: body.prompt,
+        ...(body.threadId ? { threadId: body.threadId } : {}),
+        ...(body.startTurnId ? { startTurnId: body.startTurnId } : {}),
+        ...(body.sessionId ? { sessionId: body.sessionId } : {}),
+      }
+      boardHost.todoRuns.unshift(run)
+      return boardHostReply({ ok: true, api: 1, run })
+    }
+    if (body?.op === 'update') {
+      const run = boardHost.todoRuns.find(item => item.id === body.id)
+      if (!run) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      const patch = body.patch ?? {}
+      if (patch.threadId && boardHost.todoRuns.some(item => item.id !== run.id && item.threadId === patch.threadId)) {
+        return boardHostReply({ ok: false, error: 'thread-taken' }, 409)
+      }
+      for (const key of ['status', 'threadId', 'startTurnId', 'sessionId', 'report', 'failure', 'startedAt', 'endedAt']) {
+        if (!Object.hasOwn(patch, key)) continue
+        if (patch[key] === null) delete run[key]
+        else run[key] = patch[key]
+      }
+      return boardHostReply({ ok: true, api: 1, run })
+    }
+    return boardHostReply({ ok: false, error: 'bad-op' }, 400)
   }
   return boardHostReply({ ok: false, error: 'not-found' }, 404)
 }
@@ -4061,6 +4196,329 @@ expect(
   Object.keys(window.localStorage).every(key => !key.startsWith('db-browser.')),
   'a disabled browser entry must not persist browser state',
 )
+
+// ---------------------------------------------------------------------------
+// Todo view (B3/B4): CRUD, preview, direct implementation, report snapshots
+// ---------------------------------------------------------------------------
+
+/** Set a native select the way a real choice does (React listens for change). */
+const chooseOption = async (element, value) => {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set
+    setter.call(element, value)
+    element.dispatchEvent(new window.Event('change', { bubbles: true }))
+  })
+  await flush()
+}
+
+/** Toggle a checkbox through the click React listens for. */
+const setChecked = async (element, checked) => {
+  if (!element) throw new Error('checkbox is missing')
+  if (element.checked === checked) return
+  await act(async () => { element.click() })
+  await flush()
+}
+
+const todoDialog = () => document.querySelector('.db-modal')
+const todoField = (name) => todoDialog()?.querySelector(`[data-db="todo-field-${name}"]`)
+const todoCard = (id) => document.querySelector(`.db-todo-card[data-todo-id="${id}"]`)
+const todoAction = (card, action) => card?.querySelector(`[data-db="${action}"]`)
+const todoSendButton = () => document.querySelector('.db-composer-bar .db-btn.is-primary')
+
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => document.querySelector('[data-db="todo-view"]') !== null, 'the todo view should mount')
+await waitFor(() => document.querySelector('[data-db="todo-view"] .db-empty') !== null, 'the todo view should start empty')
+expect(document.querySelector('[data-db="todo-view"] .db-empty strong') !== null,
+  'an empty todo list should explain itself')
+
+// A new todo goes through the one dialog; an empty goal stays there with a reason.
+await click(document.querySelector('[data-db="todo-new"]'))
+await waitFor(() => todoDialog() !== null, 'the new-todo dialog should open')
+expect(todoDialog().querySelectorAll('textarea').length >= 4, 'the dialog should offer the brief fields')
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await flush()
+expect(todoDialog() !== null && todoDialog().querySelector('.db-ws-form-error').textContent.length > 0,
+  'an empty goal should keep the dialog open with an error')
+
+await typeInto(todoField('goal'), '让登录流程恢复正常')
+await typeInto(todoField('title'), '修复登录流程')
+await typeInto(todoField('context'), '错误在 src/auth.ts，最近改动了 token 校验')
+await typeInto(todoField('prohibitions'), '不要改 DSH 源码')
+await typeInto(todoField('acceptance'), 'npm test 全绿')
+await chooseOption(todoField('workspace'), 'w1')
+await chooseOption(todoField('model'), 'deepseek/deepseek-v4.1-pro')
+await waitFor(() => todoField('effort')?.querySelector('option[value="high"]') !== null, 'the model efforts should load')
+await chooseOption(todoField('effort'), 'high')
+await chooseOption(todoField('permission'), 'workspace-write')
+await chooseOption(todoField('agent'), 'standard')
+expect(todoField('report').checked === true, 'the report switch should default to on')
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await waitFor(() => todoDialog() === null, 'the dialog should close after the todo is saved')
+
+const createdTodo = boardHost.todos.find(todo => todo.title === '修复登录流程')
+expect(Boolean(createdTodo), 'the todo should reach the Host store')
+expect(createdTodo.goal === '让登录流程恢复正常', 'the goal should be stored verbatim')
+expect(createdTodo.context === '错误在 src/auth.ts，最近改动了 token 校验', 'the context should be stored')
+expect(createdTodo.prohibitions === '不要改 DSH 源码' && createdTodo.acceptance === 'npm test 全绿',
+  'the prohibitions and acceptance should be stored')
+expect(createdTodo.workspaceId === 'w1' && createdTodo.workspacePath === '/repo/web-architecture-skeleton',
+  'the workspace selection should snapshot both id and path')
+expect(createdTodo.policy.model === 'deepseek/deepseek-v4.1-pro' && createdTodo.policy.effort === 'high',
+  'the model and effort should be stored')
+expect(createdTodo.policy.permission === 'workspace-write' && createdTodo.policy.agentPreset === 'standard',
+  'the permission and agent preset should be stored')
+expect(createdTodo.policy.report.enabled === true && createdTodo.policy.report.templateId === 'builtin:standard',
+  'the report switch and default template id should be stored')
+expect(createdTodo.source.kind === 'manual' && createdTodo.rerunnable === false, 'panel adds are manual and not rerunnable')
+await waitFor(() => todoCard(createdTodo.id) !== null, 'the created todo should render as a card')
+let todoCardNow = todoCard(createdTodo.id)
+expect(todoCardNow.getAttribute('data-todo-state') === 'idle', 'a fresh todo should derive to not started')
+expect(todoCardNow.textContent.includes('修复登录流程') && todoCardNow.textContent.includes('让登录流程恢复正常'),
+  'the card should show the title and goal')
+expect(todoCardNow.textContent.includes('前端骨架'), 'the card should show the workspace name')
+expect(todoCardNow.querySelector('.db-todo-runs') === null, 'a fresh todo has no run history')
+
+// Edit only changes what it sends: new title and acceptance survive a reload of the card.
+await click(todoAction(todoCardNow, 'todo-edit'))
+await waitFor(() => todoDialog() !== null, 'the edit dialog should open')
+await typeInto(todoField('title'), '修复登录流程（已修订）')
+await typeInto(todoField('acceptance'), 'npm test 全绿，登录回归通过')
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await waitFor(() => todoDialog() === null, 'the edit dialog should close')
+expect(boardHost.todos[0].title === '修复登录流程（已修订）'
+  && boardHost.todos[0].acceptance === 'npm test 全绿，登录回归通过', 'the edit should patch the Host record')
+await waitFor(() => todoCard(createdTodo.id)?.textContent.includes('修复登录流程（已修订）') === true,
+  'the card should show the edited title')
+todoCardNow = todoCard(createdTodo.id)
+
+// "在派单框预览" backfills the composed prompt and the policy, keeps a chip,
+// and removing the chip turns the same text into an ordinary dispatch.
+await click(todoAction(todoCardNow, 'todo-preview'))
+await waitFor(() => document.querySelector('[data-db="todo-link"]') !== null, 'preview should add the pending todo chip')
+expect(document.querySelector('[data-db="todo-view"]') === null, 'preview should switch to the dispatch view')
+const previewPrompt = composerValue()
+expect(previewPrompt.includes('# 调度台待办：修复登录流程（已修订）'), 'preview should backfill the composed prompt')
+expect(previewPrompt.includes('错误在 src/auth.ts') && previewPrompt.includes('不要改 DSH 源码')
+  && previewPrompt.includes('npm test 全绿，登录回归通过'), 'preview prompt should carry the brief')
+expect(previewPrompt.includes('完成后请在最后一条消息按以下格式汇报：'), 'preview prompt should include the report template')
+expect(document.querySelector('[data-db="todo-link"]').textContent.includes('修复登录流程（已修订）'),
+  'the chip should name the linked todo')
+await click(document.querySelector('[data-db="todo-link"] button'))
+await flush()
+expect(document.querySelector('[data-db="todo-link"]') === null, 'the chip × should drop the todo link')
+
+// Re-preview to link again, then change the prompt and send through the composer.
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo view should come back')
+await click(todoAction(todoCard(createdTodo.id), 'todo-preview'))
+await waitFor(() => document.querySelector('[data-db="todo-link"]') !== null, 're-preview should link the todo again')
+const editedPreviewPrompt = `${composerValue()}\n\n补充：先写回归测试。`
+await typeIntoEditor(composerTextarea(), editedPreviewPrompt)
+await flush()
+expect(composerValue() === editedPreviewPrompt, 'the preview prompt should stay editable')
+
+const callsBeforePreviewSend = calls.length
+const threadsBeforePreview = [...boardHost.threads.values()].length
+const todoBeforePreview = JSON.stringify(boardHost.todos[0])
+await click(todoSendButton())
+await waitFor(() => boardHost.todoRuns.length === 1, 'sending a linked preview should create one run')
+await waitFor(() => boardHost.todoRuns[0].status === 'succeeded', 'the preview run should follow its turn to succeeded')
+const previewRun = boardHost.todoRuns[0]
+expect(previewRun.launch === 'composer' && previewRun.trigger === 'manual', 'a preview send records launch=composer')
+expect(previewRun.prompt === editedPreviewPrompt, 'the run should snapshot the prompt actually sent')
+expect(previewRun.brief.title === '修复登录流程（已修订）' && previewRun.brief.goal === '让登录流程恢复正常',
+  'the run brief should snapshot the todo at launch')
+expect(previewRun.brief.context === '错误在 src/auth.ts，最近改动了 token 校验'
+  && previewRun.brief.prohibitions === '不要改 DSH 源码', 'the brief snapshot should carry context and prohibitions')
+expect(previewRun.policy.model === 'deepseek/deepseek-v4.1-pro' && previewRun.policy.effort === 'high'
+  && previewRun.policy.permission === 'workspace-write' && previewRun.policy.agentPreset === 'standard',
+  'the run policy should record the actual composer controls')
+expect(previewRun.policy.report.enabled === true
+  && previewRun.policy.report.template.id === 'builtin:standard'
+  && previewRun.policy.report.template.version === 1
+  && previewRun.policy.report.template.body.includes('结论：完成 / 部分完成 / 阻塞'),
+  'the run policy should snapshot the whole report template')
+expect(typeof previewRun.threadId === 'string' && typeof previewRun.startTurnId === 'string'
+  && typeof previewRun.sessionId === 'string', 'the run should be bound to its thread, turn, and Session')
+await waitFor(() => [...boardHost.threads.values()].length === threadsBeforePreview + 1,
+  'the preview dispatch thread should reach the debounced ledger write')
+const previewThread = [...boardHost.threads.values()].find(thread => thread.id === previewRun.threadId)
+expect(previewThread?.title === '修复登录流程（已修订）', 'the dispatch card title should be the todo title')
+expect(previewRun.report?.includes('结论：完成') === true, 'the final reply should be saved as the run report snapshot')
+expect(boardHost.todos[0].stage === 'open' && JSON.stringify(boardHost.todos[0]) === todoBeforePreview,
+  'a successful run must not mark the todo done or edit it')
+const previewCalls = calls.slice(callsBeforePreviewSend)
+expect(previewCalls.some(([name, request]) => name === 'selectModel'
+  && request.sessionId === 's-new' && request.provider === 'deepseek'
+  && request.model === 'deepseek-v4.1-pro' && request.reasoningEffort === 'high'),
+  'the preview run should apply its model and effort to the Session')
+expect(previewCalls.some(([name, sessionId, line]) => name === 'execute' && sessionId === 's-new'
+  && line === '/permission workspace-write'), 'the preview run should apply its permission preset')
+expect(previewCalls.some(([name, opts]) => name === 'create' && opts?.agentPreset === 'standard'),
+  'a new preview run should compose the Session with its agent preset')
+
+// Back in the todo view the card derives "implemented" from the successful run.
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo card should be back after the preview run')
+todoCardNow = todoCard(createdTodo.id)
+expect(todoCardNow.getAttribute('data-todo-state') === 'implemented', 'a successful run derives 已实施 while still open')
+expect(todoCardNow.querySelectorAll('.db-todo-run').length === 1, 'the card should list the run history')
+expect(todoCardNow.querySelector('.db-todo-run').getAttribute('data-run-status') === 'succeeded',
+  'the run row should show the mapped run status')
+expect(todoCardNow.querySelector('.db-todo-report')?.textContent.includes('结论：完成') === true,
+  'the run row should expose the report snapshot')
+expect(todoAction(todoCardNow, 'todo-launch').disabled === true
+  && todoAction(todoCardNow, 'todo-preview').disabled === true,
+  'rerunnable=false should block another implementation after success')
+expect(todoAction(todoCardNow, 'todo-blocked') !== null, 'the card should say why it is blocked')
+
+// "查看过程" jumps back to the dispatch card (or its Session) that owns the run.
+await click(todoAction(todoCardNow, 'todo-process'))
+await waitFor(() => document.querySelector('[data-db="todo-view"]') === null, 'view process should switch to dispatch')
+expect(cardFor('修复登录流程（已修订）') !== null, 'view process should reveal the dispatch card of the run')
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => todoCard(createdTodo.id) !== null, 'return to the todo view')
+
+// Marking rerunnable opens the direct path: the primary button creates a new
+// Session, sends the composed prompt with the todo policy, and leaves a run.
+await click(todoAction(todoCard(createdTodo.id), 'todo-edit'))
+await waitFor(() => todoDialog() !== null, 'the edit dialog should open for the switch')
+await setChecked(todoField('rerunnable'), true)
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await waitFor(() => todoDialog() === null, 'the edit dialog should close after enabling rerunnable')
+await waitFor(() => todoAction(todoCard(createdTodo.id), 'todo-launch').disabled === false,
+  'rerunnable=true should unlock the direct button')
+
+const callsBeforeDirect = calls.length
+const threadsBeforeDirect = [...boardHost.threads.values()].length
+await click(todoAction(todoCard(createdTodo.id), 'todo-launch'))
+await waitFor(() => boardHost.todoRuns.length === 2, 'the direct button should create one more run')
+await waitFor(() => boardHost.todoRuns[0].status === 'succeeded', 'the direct run should follow its turn to succeeded')
+const directRun = boardHost.todoRuns[0]
+expect(directRun.launch === 'direct' && directRun.trigger === 'manual', 'the primary button records launch=direct')
+expect(directRun.prompt.startsWith('# 调度台待办：修复登录流程（已修订）'), 'the direct prompt is the composed todo prompt')
+expect(directRun.prompt.includes('让登录流程恢复正常') && directRun.prompt.includes('补充：先写回归测试。') === false,
+  'the direct prompt uses the full goal, not the edited preview text')
+expect(directRun.prompt.endsWith(STANDARD_REPORT_TEMPLATE.body), 'the direct prompt ends with the built-in template')
+expect(directRun.brief.context === '错误在 src/auth.ts，最近改动了 token 校验'
+  && directRun.brief.workspaceId === 'w1', 'the direct run snapshots the todo brief')
+expect(directRun.policy.model === 'deepseek/deepseek-v4.1-pro' && directRun.policy.effort === 'high'
+  && directRun.policy.permission === 'workspace-write' && directRun.policy.agentPreset === 'standard'
+  && directRun.policy.report.enabled === true && directRun.policy.report.template.id === 'builtin:standard',
+  'the direct run snapshots every policy field and template')
+expect(directRun.threadId !== previewRun.threadId, 'each implementation gets its own thread')
+await waitFor(() => [...boardHost.threads.values()].length === threadsBeforeDirect + 1,
+  'the direct dispatch thread should reach the debounced ledger write')
+expect([...boardHost.threads.values()].length === threadsBeforeDirect + 1, 'the direct run creates a new thread')
+const directThread = [...boardHost.threads.values()].find(thread => thread.id === directRun.threadId)
+expect(directThread?.title === '修复登录流程（已修订）', 'the direct card title is the todo title, not the prompt line')
+expect(directRun.report?.includes('结论：完成') === true, 'the direct run also stores the final reply snapshot')
+const directCalls = calls.slice(callsBeforeDirect)
+expect(directCalls.some(([name, request]) => name === 'selectModel'
+  && request.provider === 'deepseek' && request.model === 'deepseek-v4.1-pro'
+  && request.reasoningEffort === 'high'), 'the direct run applies the todo model/effort')
+expect(directCalls.some(([name, sessionId, line]) => name === 'execute' && line === '/permission workspace-write'),
+  'the direct run applies the todo permission preset')
+expect(directCalls.some(([name, opts]) => name === 'create' && opts?.agentPreset === 'standard'),
+  'the direct run composes its fresh Session with the todo agent preset')
+expect(boardHost.todos[0].stage === 'open', 'a direct successful run also leaves the todo open')
+await waitFor(() => todoCard(createdTodo.id)?.querySelectorAll('.db-todo-run').length === 2,
+  'both runs should show in the history')
+expect(todoAction(todoCard(createdTodo.id), 'todo-launch').disabled === false,
+  'rerunnable=true keeps the button usable after another success')
+
+// A todo without a workspace is visibly "not ready" and cannot start; editing
+// the workspace later makes the same card implementable.
+await click(document.querySelector('[data-db="todo-new"]'))
+await waitFor(() => todoDialog() !== null, 'the new-todo dialog should open for the no-workspace case')
+await typeInto(todoField('goal'), '没有工作区的待办')
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await waitFor(() => todoDialog() === null, 'the no-workspace todo should save')
+const noWorkspaceTodo = boardHost.todos.find(todo => todo.goal === '没有工作区的待办')
+expect(Boolean(noWorkspaceTodo) && !('workspaceId' in noWorkspaceTodo), 'the todo should be stored without a workspace')
+await waitFor(() => todoCard(noWorkspaceTodo.id) !== null, 'the no-workspace todo should render')
+let noWorkspaceCard = todoCard(noWorkspaceTodo.id)
+expect(noWorkspaceCard.querySelector('[data-db="todo-workspace"]').className.includes('is-not-ready'), 'it should be marked not ready')
+expect(noWorkspaceCard.querySelector('[data-db="todo-workspace"]').textContent.includes('todoNotReady'),
+  'the not-ready label should be rendered')
+expect(todoAction(noWorkspaceCard, 'todo-launch').disabled === true && todoAction(noWorkspaceCard, 'todo-preview').disabled === true,
+  'a todo without a workspace must not start or preview')
+expect(todoAction(noWorkspaceCard, 'todo-blocked').textContent.includes('todoErrNoWorkspace'),
+  'the card should explain that a workspace is required')
+
+await click(todoAction(noWorkspaceCard, 'todo-edit'))
+await waitFor(() => todoDialog() !== null, 'the no-workspace todo should be editable')
+await chooseOption(todoField('workspace'), 'w2')
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await waitFor(() => todoDialog() === null, 'saving the workspace should close the dialog')
+await waitFor(() => todoAction(todoCard(noWorkspaceTodo.id), 'todo-launch').disabled === false,
+  'choosing a workspace should make the todo ready')
+expect(boardHost.todos.find(todo => todo.id === noWorkspaceTodo.id).workspaceId === 'w2',
+  'the chosen workspace should be stored')
+
+// With an active run the stage buttons stay disabled and Host refuses a stage
+// patch; the todo card derives 实施中 until the turn finishes.
+noWorkspaceCard = todoCard(noWorkspaceTodo.id)
+waitScript.push('hold-turn')
+await click(todoAction(noWorkspaceCard, 'todo-launch'))
+await waitFor(() => boardHost.todoRuns.some(run => run.todoId === noWorkspaceTodo.id
+  && (run.status === 'running' || run.status === 'queued')), 'the held run should be active')
+await waitFor(() => todoCard(noWorkspaceTodo.id)?.getAttribute('data-todo-state') === 'running',
+  'the card should derive the running state')
+noWorkspaceCard = todoCard(noWorkspaceTodo.id)
+expect(todoAction(noWorkspaceCard, 'todo-complete').disabled === true
+  && todoAction(noWorkspaceCard, 'todo-drop').disabled === true,
+  'stage buttons are disabled while a run is active')
+expect(todoAction(noWorkspaceCard, 'todo-launch').disabled === true, 'an active run also blocks a second run')
+releaseOpenTurns()
+await waitFor(() => boardHost.todoRuns.find(run => run.todoId === noWorkspaceTodo.id)?.status === 'succeeded',
+  'the held run should settle after release')
+await waitFor(() => todoCard(noWorkspaceTodo.id)?.getAttribute('data-todo-state') === 'implemented',
+  'the card should derive implemented after the held run')
+
+// Stage operations are human: complete hides it from the open filter, done
+// shows it, reopen sends it back, and drop keeps it under its own filter.
+noWorkspaceCard = todoCard(noWorkspaceTodo.id)
+await click(todoAction(noWorkspaceCard, 'todo-complete'))
+await waitFor(() => todoCard(noWorkspaceTodo.id) === null, 'a completed todo should leave the open filter')
+await click(document.querySelector('[data-db="todo-filter-done"]'))
+await waitFor(() => todoCard(noWorkspaceTodo.id) !== null, 'the done filter should show the completed todo')
+expect(todoCard(noWorkspaceTodo.id).getAttribute('data-todo-stage') === 'done', 'the stage should be done')
+await click(todoAction(todoCard(noWorkspaceTodo.id), 'todo-reopen'))
+await waitFor(() => boardHost.todos.find(todo => todo.id === noWorkspaceTodo.id).stage === 'open',
+  'reopen should return the stage to open')
+await click(document.querySelector('[data-db="todo-filter-open"]'))
+await waitFor(() => todoCard(noWorkspaceTodo.id) !== null, 'the open filter should show it again')
+await click(todoAction(todoCard(noWorkspaceTodo.id), 'todo-drop'))
+await waitFor(() => boardHost.todos.find(todo => todo.id === noWorkspaceTodo.id).stage === 'dropped',
+  'drop should set the stage to dropped')
+await click(document.querySelector('[data-db="todo-filter-dropped"]'))
+await waitFor(() => todoCard(noWorkspaceTodo.id) !== null, 'the dropped filter should show the dropped todo')
+expect(todoAction(todoCard(noWorkspaceTodo.id), 'todo-reopen') !== null, 'a dropped todo can be reopened')
+await click(document.querySelector('[data-db="todo-filter-all"]'))
+await waitFor(() => document.querySelectorAll('.db-todo-card').length === 2, 'the all filter should show both todos')
+
+// A Host that cannot answer the todo routes gets a visible unavailable notice,
+// never a localStorage fallback; retry recovers when the route is back.
+const originalFetch = window.fetch
+globalThis.fetch = window.fetch = async () => boardHostReply({ ok: false, error: 'storage-unavailable' }, 503)
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await waitFor(() => document.querySelector('[data-db="todo-unavailable"]') !== null,
+  'an unavailable Host should show the unavailable banner')
+globalThis.fetch = window.fetch = originalFetch
+await click(document.querySelector('[data-db="todo-unavailable"] button'))
+await waitFor(() => document.querySelector('[data-db="todo-unavailable"]') === null,
+  'retry after the Host returns should clear the banner')
+expect(boardHost.todos.length === 2, 'the todo store should keep the records it had')
+
+// Ordinary dispatches still send exactly what the user typed: the todo prompt
+// envelope never leaks into the plain composer path.
+await click(document.querySelector('[data-db="view-dispatch"]'))
+await waitFor(() => document.querySelector('.db-composer') !== null, 'the dispatch view should be back')
+await typeIntoEditor(composerTextarea(), '普通派单提示词逐字发送')
+await flush()
+await click(todoSendButton())
+await waitFor(() => lastPrompt() === '普通派单提示词逐字发送', 'an ordinary dispatch keeps its prompt verbatim')
 
 console.log(JSON.stringify({
   ok: true,

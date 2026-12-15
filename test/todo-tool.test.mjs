@@ -101,7 +101,7 @@ function harness(options = {}) {
     autoCall += 1
     return tool.execute(args, { callId: callId ?? `auto-${autoCall}`, ...(agent === undefined ? {} : { agent }) })
   }
-  return { home, routes, call, tool, tools, skills, invoke, services, ctx }
+  return { home, routes, call, tool, tools, skills, invoke, services, ctx, disposers }
 }
 
 test('tools and skills are optional: the ledger routes still apply without their services', async () => {
@@ -135,6 +135,15 @@ test('the tool and skill register with the phase-one contracts', () => {
   assert.match(skill.content, /todo_write/)
   assert.match(skill.content, /workspace: null/)
   assert.doesNotMatch(skill.content, /schedule|approval/)
+})
+
+test('disposing the plugin scope removes the tool and skill registrations', () => {
+  const h = harness()
+  assert.equal(h.tools.has('dispatch_todo'), true)
+  assert.equal(h.skills.has('dispatch-todo'), true)
+  for (const dispose of h.disposers.slice().reverse()) dispose()
+  assert.equal(h.tools.size, 0, 'the tool registration is cleaned up')
+  assert.equal(h.skills.size, 0, 'the skill registration is cleaned up')
 })
 
 test('add defaults to the calling session workspace and records its source', async () => {
