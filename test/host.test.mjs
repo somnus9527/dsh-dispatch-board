@@ -110,6 +110,8 @@ test('apply registers every ledger route exactly once', async () => {
     '/api/dispatch-board/import',
     '/api/dispatch-board/roots',
     '/api/dispatch-board/state',
+    '/api/dispatch-board/todo-runs',
+    '/api/dispatch-board/todos',
     '/api/dispatch-board/write',
   ])
   assert.deepEqual(h.routes.get('/api/dispatch-board/roots')[0].methods.sort(), ['GET', 'POST'])

@@ -1,0 +1,318 @@
+/**
+ * The agent-facing half of todos: the optional `dispatch_todo` tool and the
+ * `dispatch-todo` skill registration, driven through a minimal Host harness.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const { apply } = await import(pathToFileURL(join(import.meta.dirname, '..', 'index.js')).href)
+
+const WORKSPACES = [
+  { id: 'w1', title: '一号工作区', path: '/ws/one', sessionIds: ['s1'] },
+  { id: 'w2', title: '二号工作区', path: '/ws/two', sessionIds: ['s2'] },
+]
+
+/** Host harness with fake tools/skills registries and a workspace registry. */
+function harness(options = {}) {
+  const routes = new Map()
+  const tools = new Map()
+  const skills = new Map()
+  const disposers = []
+  const home = mkdtempSync(join(tmpdir(), 'dispatch-board-todo-tool-'))
+  const toolsService = options.tools === false ? undefined : {
+    register(tool) {
+      tools.set(tool.name, tool)
+      return () => { tools.delete(tool.name) }
+    },
+  }
+  const skillsService = options.skills === false ? undefined : {
+    register(skill) {
+      skills.set(skill.name, skill)
+      return () => { skills.delete(skill.name) }
+    },
+  }
+  const registry = {
+    list: () => options.workspaces ?? WORKSPACES,
+  }
+  const services = {
+    workspaceRegistry: registry,
+    ...(toolsService === undefined ? {} : { tools: toolsService }),
+    ...(skillsService === undefined ? {} : { skills: skillsService }),
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'dshHomePath') return (...parts) => join(home, ...parts)
+      return services[name]
+    },
+    logger: { warn() {}, debug() {} },
+    effect(fn) {
+      const disposer = fn()
+      if (typeof disposer === 'function') disposers.push(disposer)
+      return () => { if (typeof disposer === 'function') disposer() }
+    },
+    inject(deps, callback) {
+      if (deps.every(name => services[name] !== undefined)) {
+        const scope = { ...ctx, ...services }
+        callback(scope)
+      }
+      return () => {}
+    },
+    on() { return () => {} },
+    connection: {
+      fetch: {
+        register(route) {
+          assert.ok(!routes.has(route.path), `route ${route.path} registered twice`)
+          routes.set(route.path, [route])
+          return () => {}
+        },
+      },
+    },
+  }
+  // In Cordis a mounted service is also a property on the scoped context.
+  if (toolsService !== undefined) ctx.tools = toolsService
+  if (skillsService !== undefined) ctx.skills = skillsService
+  ctx.workspaceRegistry = registry
+  apply(ctx)
+
+  const call = async (path, { method = 'GET', body } = {}) => {
+    const candidates = routes.get(`/api/dispatch-board${path}`) ?? []
+    const route = candidates.find(candidate => candidate.methods.includes(method))
+    assert.ok(route, `route ${method} ${path} should be registered`)
+    const request = new Request(`http://localhost/api/dispatch-board${path}`, {
+      method,
+      ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }),
+    })
+    const response = await route.fetch(request)
+    return { status: response.status, body: await response.json() }
+  }
+
+  const tool = tools.get('dispatch_todo')
+  let autoCall = 0
+  /** Call the tool for one Session (which supplies its workspace by cwd). */
+  const invoke = (args, { sessionId = 's1', cwd = '/ws/one', callId, source = true } = {}) => {
+    assert.ok(tool, 'dispatch_todo should be registered')
+    const agent = source
+      ? { session: { id: sessionId, header: { cwd } } }
+      : undefined
+    autoCall += 1
+    return tool.execute(args, { callId: callId ?? `auto-${autoCall}`, ...(agent === undefined ? {} : { agent }) })
+  }
+  return { home, routes, call, tool, tools, skills, invoke, services, ctx }
+}
+
+test('tools and skills are optional: the ledger routes still apply without their services', async () => {
+  const h = harness({ tools: false, skills: false })
+  assert.equal(h.tools.size, 0)
+  assert.equal(h.skills.size, 0)
+  const reply = await h.call('/todos')
+  assert.equal(reply.status, 200)
+  assert.deepEqual(reply.body.todos, [])
+})
+
+test('the tool and skill register with the phase-one contracts', () => {
+  const h = harness()
+  assert.equal(h.tools.size, 1)
+  assert.equal(h.skills.size, 1)
+  const tool = h.tools.get('dispatch_todo')
+  assert.equal(tool.name, 'dispatch_todo')
+  assert.equal(tool.host, 'independent')
+  assert.equal(tool.parameters.type, 'object')
+  assert.deepEqual(tool.parameters.properties.action.enum, ['add', 'list', 'get', 'update', 'complete', 'drop', 'reopen'])
+  assert.equal(typeof tool.execute, 'function')
+  assert.equal(typeof tool.output.render, 'function')
+  assert.deepEqual(tool.output.render({}, { text: 'hi' }), [{ type: 'text', text: 'hi' }])
+  assert.match(tool.description, /todo_write/)
+
+  const skill = h.skills.get('dispatch-todo')
+  assert.equal(skill.name, 'dispatch-todo')
+  assert.deepEqual(skill.invocation, { userInvocable: true, modelInvocable: true })
+  assert.match(skill.description, /调度台待办/)
+  assert.match(skill.content, /dispatch_todo/)
+  assert.match(skill.content, /todo_write/)
+  assert.match(skill.content, /workspace: null/)
+  assert.doesNotMatch(skill.content, /schedule|approval/)
+})
+
+test('add defaults to the calling session workspace and records its source', async () => {
+  const h = harness()
+  const out = await h.invoke({ action: 'add', goal: '整理发布清单', context: '来自会话' })
+  assert.equal(out.ok, true)
+  assert.equal(out.action, 'add')
+  assert.equal(out.title, '整理发布清单')
+  assert.equal(out.workspaceId, 'w1')
+  assert.equal(out.ready, true)
+  assert.match(out.text, /整理发布清单/)
+  const listed = await h.call('/todos')
+  assert.equal(listed.body.todos.length, 1)
+  const todo = listed.body.todos[0]
+  assert.equal(todo.id, out.id)
+  assert.equal(todo.workspaceId, 'w1')
+  assert.equal(todo.workspacePath, '/ws/one')
+  assert.deepEqual(todo.source, { kind: 'session', sessionId: 's1', workspaceId: 'w1' })
+  assert.equal(todo.policy.report.enabled, true)
+})
+
+test('add without an agent leaves source, workspace, and readiness empty', async () => {
+  const h = harness()
+  const out = await h.invoke({ action: 'add', goal: '手动待办' }, { source: false })
+  assert.equal(out.ready, false)
+  assert.equal('workspaceId' in out, false)
+  const todo = (await h.call('/todos')).body.todos[0]
+  assert.deepEqual(todo.source, { kind: 'session' })
+  assert.equal('workspaceId' in todo, false)
+})
+
+test('workspace resolves by id, title, path, and null clears it', async () => {
+  const h = harness()
+  const byTitle = await h.invoke({ action: 'add', goal: 'a', workspace: '二号工作区' })
+  assert.equal(byTitle.workspaceId, 'w2')
+  const byPath = await h.invoke({ action: 'add', goal: 'b', workspace: '/ws/two' }, { callId: 'call-2' })
+  assert.equal(byPath.workspaceId, 'w2')
+  const byId = await h.invoke({ action: 'add', goal: 'c', workspace: 'w1' }, { callId: 'call-3' })
+  assert.equal(byId.workspaceId, 'w1')
+  const empty = await h.invoke({ action: 'add', goal: 'd', workspace: null }, { callId: 'call-4' })
+  assert.equal(empty.ready, false)
+
+  const missing = await h.invoke({ action: 'add', goal: 'e', workspace: '不存在' }, { callId: 'call-5' })
+    .then(() => null, error => error)
+  assert.ok(missing instanceof Error)
+  assert.match(missing.message, /找不到工作区/)
+  assert.match(missing.message, /一号工作区/)
+  assert.match(missing.message, /w1/)
+
+  const updated = await h.invoke({ action: 'update', id: byId.id, workspace: 'w2' })
+  assert.equal(updated.ok, true)
+  const afterSet = (await h.call('/todos')).body.todos.find(todo => todo.id === byId.id)
+  assert.equal(afterSet.workspaceId, 'w2')
+  await h.invoke({ action: 'update', id: byId.id, workspace: null })
+  const afterClear = (await h.call('/todos')).body.todos.find(todo => todo.id === byId.id)
+  assert.equal('workspaceId' in afterClear, false)
+  assert.equal('workspacePath' in afterClear, false)
+})
+
+test('a repeated callId returns the original todo; another call or session adds one', async () => {
+  const h = harness()
+  const first = await h.invoke({ action: 'add', goal: '只记一次' }, { callId: 'same' })
+  const second = await h.invoke({ action: 'add', goal: '只记一次' }, { callId: 'same' })
+  assert.equal(second.id, first.id)
+  assert.match(second.text, /已存在|未重复创建/)
+  assert.equal((await h.call('/todos')).body.todos.length, 1)
+
+  const nextCall = await h.invoke({ action: 'add', goal: '只记一次' }, { callId: 'other' })
+  assert.notEqual(nextCall.id, first.id)
+  const nextSession = await h.invoke({ action: 'add', goal: '只记一次' }, { sessionId: 's2', cwd: '/ws/two', callId: 'same' })
+  assert.notEqual(nextSession.id, first.id)
+  assert.equal((await h.call('/todos')).body.todos.length, 3)
+})
+
+test('add validation errors are plain, explicit messages with no stack', async () => {
+  const h = harness()
+  const bad = async (args) => {
+    try {
+      await h.invoke(args)
+      return null
+    } catch (error) {
+      return error
+    }
+  }
+  const missingGoal = await bad({ action: 'add' })
+  assert.match(missingGoal.message, /goal/)
+  const emptyGoal = await bad({ action: 'add', goal: '   ' })
+  assert.match(emptyGoal.message, /goal/)
+  const unknown = await bad({ action: 'add', goal: 'x', priority: 'high' })
+  assert.match(unknown.message, /priority/)
+  const sourceArg = await bad({ action: 'add', goal: 'x', source: 'im' })
+  assert.match(sourceArg.message, /source/)
+  const stageAdd = await bad({ action: 'add', goal: 'x', stage: 'open' })
+  assert.match(stageAdd.message, /stage/)
+  const modelArg = await bad({ action: 'add', goal: 'x', model: 'a/b' })
+  assert.match(modelArg.message, /model/)
+  const action = await bad({ action: 'nope' })
+  assert.match(action.message, /未知 action/)
+  const dueAt = await bad({ action: 'add', goal: 'x', dueAt: 'soon' })
+  assert.match(dueAt.message, /dueAt/)
+})
+
+test('get returns the full brief; list is filtered, newest first, and bounded', async () => {
+  const h = harness()
+  for (let i = 0; i < 25; i += 1) {
+    await h.invoke({ action: 'add', goal: `目标 ${i}`, title: `标题 ${i}` }, { callId: `c${i}` })
+  }
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const added = await h.invoke({ action: 'add', goal: '第 25 条', title: '最后一条' }, { callId: 'c25' })
+  const list = await h.invoke({ action: 'list' })
+  assert.equal(list.total, 26)
+  assert.equal(list.todos.length, 20, 'list output is bounded')
+  assert.equal(list.todos[0].id, added.id, 'newest first')
+  assert.equal(list.todos[0].title, '最后一条')
+  assert.ok(list.todos.every(item => item.stage === 'open'))
+  assert.match(list.text, /显示前 20 条/)
+
+  await h.invoke({ action: 'complete', id: added.id })
+  assert.equal((await h.invoke({ action: 'list' })).total, 25)
+  assert.equal((await h.invoke({ action: 'list', stage: 'done' })).total, 1)
+  assert.equal((await h.invoke({ action: 'list', stage: 'all' })).total, 26)
+
+  const detail = await h.invoke({ action: 'get', id: added.id })
+  assert.equal(detail.id, added.id)
+  assert.equal(detail.todo.goal, '第 25 条')
+  assert.match(detail.text, /目标/)
+  assert.match(detail.text, /未选择|工作区/)
+  assert.equal(detail.todo.title, '最后一条')
+})
+
+test('list stage validation and missing ids report errors', async () => {
+  const h = harness()
+  await assert.rejects(() => h.invoke({ action: 'list', stage: 'bogus' }), /stage/)
+  await assert.rejects(() => h.invoke({ action: 'get', id: 'missing' }), /不存在/)
+  await assert.rejects(() => h.invoke({ action: 'get' }), /缺少参数「id」/)
+  await assert.rejects(() => h.invoke({ action: 'update', id: 'missing', goal: 'x' }), /不存在/)
+  const added = await h.invoke({ action: 'add', goal: 'x' })
+  await assert.rejects(() => h.invoke({ action: 'update', id: added.id }), /至少需要一项/)
+  await assert.rejects(() => h.invoke({ action: 'get', id: 'x', goal: 'y' }), /不适用于 get/)
+})
+
+test('update patches fields and reports toggles report.enabled without touching other policy', async () => {
+  const h = harness()
+  const added = await h.invoke({ action: 'add', goal: '第一版', context: '背景', prohibitions: '别动', acceptance: '通过测试' })
+  const before = (await h.call('/todos')).body.todos[0]
+  const updated = await h.invoke({
+    action: 'update', id: added.id, title: '新标题', goal: '新版目标', context: null,
+    prohibitions: '不要改 DSH', acceptance: '测试全绿', rerunnable: true, report: false, dueAt: 1_700_000_000_000,
+  })
+  assert.equal(updated.action, 'update')
+  const todo = (await h.call('/todos')).body.todos.find(item => item.id === added.id)
+  assert.equal(todo.title, '新标题')
+  assert.equal(todo.goal, '新版目标')
+  assert.equal('context' in todo, false)
+  assert.equal(todo.prohibitions, '不要改 DSH')
+  assert.equal(todo.acceptance, '测试全绿')
+  assert.equal(todo.rerunnable, true)
+  assert.equal(todo.dueAt, 1_700_000_000_000)
+  assert.equal(todo.policy.report.enabled, false)
+  assert.equal(todo.policy.report.templateId, 'builtin:standard')
+  assert.equal(todo.policy.model, before.policy.model)
+  await assert.rejects(() => h.invoke({ action: 'update', id: added.id, goal: '   ' }), /goal/)
+})
+
+test('complete, drop, and reopen move stages; an active run blocks closing', async () => {
+  const h = harness()
+  const a = await h.invoke({ action: 'add', goal: 'a' })
+  assert.equal((await h.invoke({ action: 'complete', id: a.id })).stage, 'done')
+  assert.equal((await h.invoke({ action: 'reopen', id: a.id })).stage, 'open')
+  assert.equal((await h.invoke({ action: 'drop', id: a.id })).stage, 'dropped')
+
+  const b = await h.invoke({ action: 'add', goal: 'b', title: '将实施' })
+  const runReply = await h.call('/todo-runs', { method: 'POST', body: { op: 'create', todoId: b.id, launch: 'direct', prompt: 'go' } })
+  assert.equal(runReply.status, 200)
+  await assert.rejects(() => h.invoke({ action: 'complete', id: b.id }), /进行中|active run/)
+  await assert.rejects(() => h.invoke({ action: 'drop', id: b.id }), /进行中|active run/)
+
+  const list = await h.invoke({ action: 'list' })
+  const item = list.todos.find(todo => todo.id === b.id)
+  assert.equal(item.runStatus, 'queued')
+})
