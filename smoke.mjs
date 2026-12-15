@@ -585,8 +585,8 @@ const ctx = {
             {
               id: 'deepseek', name: 'DeepSeek',
               models: [
-                { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
-                { id: 'deepseek-v4.1-pro', name: 'DeepSeek V4.1 Pro', reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] } },
+                { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', badge: { text: '1214', tone: 'neutral' } },
+                { id: 'deepseek-v4.1-pro', name: 'DeepSeek V4.1 Pro', badge: { text: { en: 'New', zh: '新' }, tone: 'info' }, reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] } },
               ],
             },
             { id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-6', name: 'GPT-6' }] },
@@ -2027,12 +2027,22 @@ expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Flash'),
   `a new dispatch should show the default model, saw ${trigger('modelPick')?.textContent}`)
 expect(!trigger('modelPick')?.textContent.includes('·'),
   `a model without levels should carry no effort caption, saw ${trigger('modelPick')?.textContent}`)
+// The catalog's provider-authored badge rides the trigger before the model name.
+const triggerBadge = () => trigger('modelPick')?.querySelector('.db-model-badge')
+expect(triggerBadge()?.textContent === '1214',
+  `the trigger should show the default model's badge, saw ${trigger('modelPick')?.textContent}`)
+expect(triggerBadge()?.classList.contains('is-neutral') === true,
+  'a neutral badge should carry the neutral tone')
+expect(trigger('modelPick')?.firstElementChild === triggerBadge(),
+  'the trigger badge should sit before the model name')
 // A continuation target names its own recorded route and level.
 await click(modeButton('续接'))
 expect(trigger('modelPick')?.textContent.includes('DeepSeek V4.1 Pro'),
   `a continued Session should show its own model, saw ${trigger('modelPick')?.textContent}`)
 expect(trigger('modelPick')?.textContent.includes('High'),
   `a continued Session should show its recorded effort, saw ${trigger('modelPick')?.textContent}`)
+expect(triggerBadge()?.textContent === '新' && triggerBadge()?.classList.contains('is-info') === true,
+  `a localized badge should resolve in the active locale, saw ${trigger('modelPick')?.textContent}`)
 expect(trigger('permissionPick')?.textContent.includes('自动接受编辑'),
   `a continued Session should name its own permission, saw ${trigger('permissionPick')?.textContent}`)
 expect(trigger('agentPick')?.textContent.includes('破甲模式'),
@@ -2056,6 +2066,15 @@ expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textCon
   'the model picker must not offer a keep-current row')
 const proRow = () => [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('DeepSeek V4.1 Pro'))
 expect(Boolean(proRow()), 'the model list should show the catalog models')
+const proTitle = () => proRow()?.querySelector('.db-popup-title')
+expect(proTitle()?.firstElementChild?.textContent === 'DeepSeek V4.1 Pro',
+  'the menu row should keep the model name as its title')
+expect(proTitle()?.lastElementChild?.classList.contains('db-model-badge') === true
+  && proTitle()?.lastElementChild?.textContent === '新',
+  `the menu row should place the localized badge after the model name, saw ${proRow()?.textContent}`)
+const gptRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('GPT-6'))
+expect(Boolean(gptRow) && gptRow.querySelector('.db-model-badge') === null,
+  'a model without a badge should render no badge')
 // Picking another model advances the same popup to that model's effort list,
 // with the model's own default checked, instead of closing and reopening.
 await click(proRow())

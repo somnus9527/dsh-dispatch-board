@@ -583,6 +583,72 @@ interface ModelChoice {
   efforts?: { id: string; name: string; description?: string }[]
   /** Effort the provider applies when none is chosen. */
   defaultEffort?: string
+  /** Provider-authored label the native selector shows beside the model name. */
+  badge?: ModelBadge
+}
+
+/** Emphasis the native selector understands for a model badge. */
+type ModelBadgeTone = 'neutral' | 'info' | 'success' | 'warning'
+
+/** Short label a provider advertises for one model, alongside its emphasis. */
+interface ModelBadge {
+  /** One literal, or translations keyed by language id with a required English entry. */
+  text: string | { readonly en: string; readonly [locale: string]: string }
+  tone: ModelBadgeTone
+}
+
+const MODEL_BADGE_TONES: readonly ModelBadgeTone[] = ['neutral', 'info', 'success', 'warning']
+
+/** Keep the catalog's optional badge only when its label and tone are usable. */
+function modelBadgeOf(value: any): ModelBadge | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const text = value.text
+  const usable = typeof text === 'string'
+    ? text.trim().length > 0
+    : text !== null && typeof text === 'object'
+      && typeof text.en === 'string' && text.en.trim().length > 0
+  if (!usable) return undefined
+  return {
+    text: text as ModelBadge['text'],
+    // An unrecognized tone keeps the text at the least emphasis, matching the shell.
+    tone: MODEL_BADGE_TONES.find(tone => tone === value.tone) ?? 'neutral',
+  }
+}
+
+/** A badge with its caption resolved for the locale active at render time. */
+interface ResolvedModelBadge {
+  text: string
+  tone: ModelBadgeTone
+}
+
+/**
+ * Resolve a provider-authored badge label through the active locale.
+ *
+ * The catalog's text may be a literal or a per-language map. Keeping the raw
+ * map in the snapshot lets a locale switch re-resolve it on the next render.
+ * @param text - badge copy as the model catalog carries it.
+ * @returns display copy, or undefined when the entry has no usable label.
+ */
+function resolveModelBadgeText(text: ModelBadge['text']): string | undefined {
+  if (typeof text === 'string') {
+    const literal = text.trim()
+    return literal.length > 0 ? literal : undefined
+  }
+  try {
+    const resolved = currentRuntime?.ctx?.locale?.resolveText?.(text)
+    if (typeof resolved === 'string' && resolved.trim().length > 0) return resolved.trim()
+  } catch {
+    // A locale without resolveText falls through to the required English copy.
+  }
+  const english = typeof text.en === 'string' ? text.en.trim() : ''
+  return english.length > 0 ? english : undefined
+}
+
+/** Resolve one catalog badge, dropping it when its caption is unusable. */
+function resolvedBadgeOf(badge: ModelBadge | undefined): ResolvedModelBadge | undefined {
+  if (badge === undefined) return undefined
+  const text = resolveModelBadgeText(badge.text)
+  return text === undefined ? undefined : { text, tone: badge.tone }
 }
 
 /** One selectable permission preset. */
@@ -4500,6 +4566,7 @@ class Board {
             name: String(effort.name ?? effort.id),
           }))
           const defaultEffort = model.reasoning?.defaultEffort
+          const badge = modelBadgeOf(model.badge)
           models.push({
             value: `${providerId}/${model.id}`,
             name: String(model.name ?? model.id),
@@ -4508,6 +4575,7 @@ class Board {
             path: `${providerId}/${model.id}`,
             ...(efforts.length === 0 ? {} : { efforts }),
             ...(typeof defaultEffort === 'string' && defaultEffort.length > 0 ? { defaultEffort } : {}),
+            ...(badge === undefined ? {} : { badge }),
           })
         }
       }
@@ -9843,6 +9911,21 @@ const CSS = `
 .db-control.is-wide .db-control-btn { max-width: 236px; }
 .db-control-btn:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; }
 .db-control-btn:disabled .db-control-caret { opacity: .4; }
+.db-model-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 17px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.db-model-badge.is-neutral { background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-secondary); }
+.db-model-badge.is-info { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent); color: var(--dsw-alias-state-business-primary); }
+.db-model-badge.is-success { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent); color: var(--dsw-alias-state-success-primary); }
+.db-model-badge.is-warning { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); color: var(--dsw-alias-state-warn-primary); }
 .db-control-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-control-caret { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 9px; line-height: 1; }
 /* Picker popup: fixed and portaled to <body>, because the composer's own box
@@ -9935,7 +10018,8 @@ const CSS = `
 .db-popup-row:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; }
 .db-popup-check { flex: none; width: 12px; color: var(--dsw-alias-state-business-primary); font-size: 11px; }
 .db-popup-main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 1px; }
-.db-popup-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-popup-title { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.db-popup-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-popup-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
 .db-popup-meta { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
 .db-popup-hint { flex: none; padding: 4px 8px 2px; border-top: 1px solid var(--dsw-alias-border-l1); margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; }
@@ -11850,6 +11934,8 @@ function ControlPicker(props: {
   glyph: React.ReactNode
   /** Text on the trigger: the current value, or the "keep" caption. */
   value: string
+  /** Provider-authored badge shown before the value, as the native trigger does. */
+  badge?: ResolvedModelBadge
   /** Hover text explaining the trigger when the value alone would mislead. */
   hint?: string
   /** Wider popup for grouped model rows with a provider column. */
@@ -11862,7 +11948,7 @@ function ControlPicker(props: {
   hideLabel?: boolean
   children: (close: () => void) => React.ReactNode
 }) {
-  const { t, label, glyph, value, hint, wide, open, onOpenChange, disabled, hideLabel, children } = props
+  const { t, label, glyph, value, badge, hint, wide, open, onOpenChange, disabled, hideLabel, children } = props
   const root = useRef<HTMLSpanElement | null>(null)
   const popup = useRef<HTMLDivElement | null>(null)
   const [position, setPosition] = useState<{ left: number; top?: number; bottom?: number; maxHeight: number } | undefined>(undefined)
@@ -11945,6 +12031,9 @@ function ControlPicker(props: {
           if (event.key === 'Escape') onOpenChange(false)
         }}
       >
+        {badge === undefined ? null : (
+          <span className={`db-model-badge is-${badge.tone}`}>{badge.text}</span>
+        )}
         <span className="db-control-value">{value}</span>
         <span className="db-control-caret" aria-hidden>▾</span>
       </button>
@@ -11982,12 +12071,14 @@ function ControlPicker(props: {
 function PickerOption(props: {
   active: boolean
   title: string
+  /** Provider-authored badge shown after the title, as the native menu row does. */
+  badge?: ResolvedModelBadge
   meta?: string
   description?: string
   onPick: () => void
   onFocus?: () => void
 }) {
-  const { active, title, meta, description, onPick, onFocus } = props
+  const { active, title, badge, meta, description, onPick, onFocus } = props
   return (
     <button
       type="button"
@@ -12000,7 +12091,12 @@ function PickerOption(props: {
     >
       <span className="db-popup-check" aria-hidden>{active ? '✓' : ''}</span>
       <span className="db-popup-main">
-        <span className="db-popup-title">{title}</span>
+        <span className="db-popup-title">
+          <span className="db-popup-title-text">{title}</span>
+          {badge === undefined ? null : (
+            <span className={`db-model-badge is-${badge.tone}`}>{badge.text}</span>
+          )}
+        </span>
         {description ? <span className="db-popup-sub">{description}</span> : null}
       </span>
       {meta ? <span className="db-popup-meta">{meta}</span> : null}
@@ -12125,6 +12221,7 @@ function DispatchPickers(props: {
   // An explicit pick wins, then the target's recorded route, then the default.
   const routeValue = model.length > 0 ? model : currentValue
   const shown = (models ?? []).find(item => item.value === routeValue)
+  const shownBadge = resolvedBadgeOf(shown?.badge)
   const modelValue = shown?.name ?? (routeValue.length > 0 ? routeValue : t('modelDefault'))
   const reasoning = (shown?.efforts?.length ?? 0) > 0
   // The level in effect: an explicit pick, then the target's recorded level,
@@ -12290,6 +12387,7 @@ function DispatchPickers(props: {
                 key={item.value}
                 active={item.value === routeValue}
                 title={item.name}
+                badge={resolvedBadgeOf(item.badge)}
                 meta={(item.efforts?.length ?? 0) > 0 ? t('modelHasEffort') : undefined}
                 onPick={() => pickModel(item)}
               />
@@ -12344,6 +12442,7 @@ function DispatchPickers(props: {
           label={t('modelPick')}
           glyph={<ModelGlyph />}
           value={reasoning ? `${modelValue} · ${effortValue}` : modelValue}
+          badge={shownBadge}
           wide
           hideLabel
           open={open === 'model' || open === 'effort'}
