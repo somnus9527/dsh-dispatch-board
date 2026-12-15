@@ -275,6 +275,12 @@ function makeQuestion(sessionId, batch) {
 
 // -- Remote doubles ----------------------------------------------------------
 const calls = []
+/**
+ * The model catalog's live deployment default. DSH's selectModel saves the
+ * accepted route here too; the model-default regression at the end turns that
+ * on by wrapping selectModel, so earlier cases keep their original fixture.
+ */
+let modelCatalogDefault = { provider: 'deepseek', model: 'deepseek-v4.1-flash' }
 /** Path the next directory-picker call returns; null is a cancelled pick. */
 let nextPickedPath = null
 const uploads = []
@@ -581,7 +587,7 @@ const ctx = {
       catalog: async () => ({
         ok: true,
         value: {
-          default: { provider: 'deepseek', model: 'deepseek-v4.1-flash' },
+          default: { ...modelCatalogDefault },
           groups: [
             {
               id: 'deepseek', name: 'DeepSeek',
@@ -4535,6 +4541,84 @@ expect(boardHost.todos.find(todo => todo.id === createdTodo.id).stage === 'open'
   'a failed dispatch leaves the todo open')
 await waitFor(() => todoCard(createdTodo.id)?.getAttribute('data-todo-state') === 'failed',
   'the card should derive the failed run state')
+
+// 27. A card's model write also saves DSH's deployment default for new
+//     Sessions. Both the still-mounted composer and a re-mounted panel must
+//     name that live default, never the value read once at startup.
+const modelFixStamp = Date.now()
+sessions.byId['s-model-fix'] = {
+  id: 's-model-fix', title: '模型默认同步', displayTitle: '模型默认同步',
+  running: false, blank: false, updatedAt: modelFixStamp,
+  projectionValues: {
+    modelSelection: {
+      next: { provider: 'deepseek', model: 'deepseek-v4.1-pro', reasoningEffort: 'high' },
+      lastUsed: { provider: 'deepseek', model: 'deepseek-v4.1-pro', reasoningEffort: 'high' },
+    },
+    permissions: { currentValue: 'accept-edits' },
+  },
+}
+sessions.ids.push('s-model-fix')
+workspaces[0].sessionIds.push('s-model-fix')
+const selectModelBeforeFix = ctx.remote.session.selectModel
+ctx.remote.session.selectModel = async (request) => {
+  const reply = await selectModelBeforeFix(request)
+  if (reply?.ok === true) {
+    modelCatalogDefault = {
+      provider: request.provider,
+      model: request.model,
+      ...(typeof request.reasoningEffort === 'string' && request.reasoningEffort.length > 0
+        ? { reasoningEffort: request.reasoningEffort }
+        : {}),
+    }
+    return { ok: true, value: { selected: { ...modelCatalogDefault } } }
+  }
+  return reply
+}
+const modelFixCase = await reseed({
+  v: 4,
+  threads: [{
+    id: 'model-default-sync', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '模型默认同步',
+    mode: 'continue', sessionId: 's-model-fix', createdAt: modelFixStamp, updatedAt: modelFixStamp,
+    turns: [{
+      id: 'model-default-sync:1', task: '模型默认同步', status: 'done', createdAt: modelFixStamp,
+      startedAt: modelFixStamp, endedAt: modelFixStamp + 1000, report: '已处理。',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+const composerModelTrigger = () =>
+  document.querySelector('.db-composer .db-control-btn[aria-label="modelPick"]')
+expect(composerModelTrigger()?.textContent.includes('DeepSeek V4.1 Flash'),
+  `a new dispatch starts on the catalog default, saw ${composerModelTrigger()?.textContent}`)
+const modelFixCard = modelFixCase.host.querySelector('.db-card')
+const modelFixPill = [...modelFixCard.querySelectorAll('.db-control-btn')]
+  .find(node => node.getAttribute('aria-label') === 'modelPick')
+await click(modelFixPill)
+const gpt6Row = [...document.querySelectorAll('.db-popup [role="option"]')]
+  .find(row => row.textContent.includes('GPT-6'))
+expect(Boolean(gpt6Row), 'the model picker should list GPT-6')
+await click(gpt6Row)
+await flush()
+expect(calls.filter(([name]) => name === 'selectModel').at(-1)?.[1]?.model === 'gpt-6',
+  'changing the card model should have reached the Session')
+expect(composerModelTrigger()?.textContent.includes('GPT-6'),
+  `a model write changes the deployment default, so the mounted composer must follow, saw ${composerModelTrigger()?.textContent}`)
+const modelFixMain = registrations.get('main')
+await act(async () => { modelFixCase.root.render(null) })
+await act(async () => {
+  modelFixCase.root.render(React.createElement(modelFixMain.component, {
+    t: (key, params) => interpolate(key, params),
+    runtime: modelFixCase.injected.runtime,
+    useWorkspaces,
+    useSessions,
+    useSessionStatus,
+  }))
+})
+await flush()
+await waitFor(() => composerModelTrigger()?.textContent.includes('GPT-6'),
+  'the composer should keep the live default after the panel remounts')
+expect(!composerModelTrigger()?.textContent.includes('V4.1 Flash'),
+  `the stale startup default must not return after remount, saw ${composerModelTrigger()?.textContent}`)
 
 console.log(JSON.stringify({
   ok: true,

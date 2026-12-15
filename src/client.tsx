@@ -3877,6 +3877,10 @@ class Board {
   private permissionDefault = ''
   private agents: AgentChoice[] | null = null
   private modelsLoaded = false
+  /** Supersedes an earlier model-catalog read when a newer one starts. */
+  private modelCatalogSeq = 0
+  /** Bumped on every catalog read so a same-shaped list still repaints. */
+  private modelCatalogRev = 0
   private permissionsLoaded = false
   private agentsLoaded = false
   /** Scope carrying `remote.commands` / `remote.permissionPresets`, when composed. */
@@ -4568,7 +4572,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelCatalogRev}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
@@ -4697,6 +4701,10 @@ class Board {
   enterBoard(): void {
     this.panelOpen = true
     this.markSeen()
+    // A card's model pick also saved a new deployment default on the Host. The
+    // panel was away while that happened, so refresh the catalog on return;
+    // the composer's "new dispatch" pill reads this default.
+    if (this.modelsLoaded) void this.refreshModels()
     if (this.returnSessionId === undefined) return
     this.returnSessionId = undefined
     this.emit()
@@ -5097,6 +5105,21 @@ class Board {
   private async loadModels(): Promise<void> {
     if (this.disposed || this.modelsLoaded) return
     this.modelsLoaded = true
+    await this.refreshModels()
+  }
+
+  /**
+   * Re-read the model catalog and the deployment default it carries.
+   *
+   * DSH's `selectModel` also saves the picked route as the default for future
+   * Sessions, so a cached default would keep naming the old route after a
+   * card changes a Session's model. The live catalog is read again when the
+   * board returns; a newer request supersedes an older one so a slow startup
+   * read cannot put a stale default back.
+   */
+  private async refreshModels(): Promise<void> {
+    if (this.disposed) return
+    const seq = ++this.modelCatalogSeq
     try {
       // dsh 0.3 moved the catalog to the `models` Remote namespace; 0.2 serves
       // it from the Session namespace, so both stay reachable.
@@ -5105,6 +5128,7 @@ class Board {
         if (models && typeof models.catalog === 'function') return models.catalog()
         return this.ctx.remote.session.modelCatalog()
       })
+      if (this.disposed || seq !== this.modelCatalogSeq) return
       const models: ModelChoice[] = []
       const fallback = catalog?.default
       this.modelDefault = fallback !== null
@@ -5142,10 +5166,13 @@ class Board {
         }
       }
       this.models = models
+      this.modelCatalogRev += 1
       this.emit()
     } catch {
-      this.models = null
-      this.modelDefault = null
+      if (this.disposed || seq !== this.modelCatalogSeq) return
+      // A failed refresh keeps the last usable catalog; only the initial read
+      // can leave the picker without a list.
+      if (this.models === null) this.modelDefault = null
     }
   }
 
@@ -5398,12 +5425,16 @@ class Board {
       if (slash > 0) {
         const provider = controls.model.slice(0, slash)
         const model = controls.model.slice(slash + 1)
-        await this.call(() => this.ctx.remote.session.selectModel({
+        const accepted = await this.call(() => this.ctx.remote.session.selectModel({
           sessionId,
           provider,
           model,
           ...(controls.effort.length > 0 ? { reasoningEffort: controls.effort } : {}),
         }))
+        // DSH's selectModel also saves this route as the default for future
+        // Sessions. Mirror the accepted selection now so a new dispatch never
+        // keeps showing the old default while a fresh Session runs this one.
+        this.adoptDefaultModel(accepted?.selected)
       }
     }
     if (controls.permission.length > 0) {
@@ -5416,6 +5447,30 @@ class Board {
       const result = execution.result ?? execution
       if (result && result.kind === 'error') throw new Error(String(result.text ?? this.ctx.locale.bind(NS)('permissionFailed')))
     }
+  }
+
+  /**
+   * Mirror the deployment default DSH saved with a Session's model selection.
+   *
+   * `selectModel` changes both the target Session and the route a new Session
+   * inherits. The board's cached catalog default has to follow, or the
+   * composer's "new dispatch" pill would name the previous route while the
+   * new Session actually runs the accepted one.
+   * @param selected - the normalized model route the Host accepted.
+   */
+  private adoptDefaultModel(selected: any): void {
+    if (selected === null || typeof selected !== 'object') return
+    if (typeof selected.provider !== 'string' || typeof selected.model !== 'string') return
+    this.modelDefault = {
+      provider: selected.provider,
+      model: selected.model,
+      ...(typeof selected.reasoningEffort === 'string' && selected.reasoningEffort.length > 0
+        ? { reasoningEffort: selected.reasoningEffort }
+        : {}),
+    }
+    // This accepted selection is newer than any catalog read already in flight.
+    this.modelCatalogSeq += 1
+    this.emit()
   }
 
   /**
