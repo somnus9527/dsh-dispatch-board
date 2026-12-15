@@ -13,11 +13,12 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { JSDOM } from 'jsdom'
+import { resolveDshCheckout } from './scripts/dsh-checkout.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const repo = join(here, '..', '..')
+const repo = resolveDshCheckout()
 const requireFromUi = createRequire(join(repo, 'packages/client/ui-schedule/package.json'))
+const { JSDOM } = requireFromUi('jsdom')
 const React = requireFromUi('react')
 const ReactDOMClient = requireFromUi('react-dom/client')
 const ReactDOM = requireFromUi('react-dom')

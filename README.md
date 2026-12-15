@@ -147,7 +147,7 @@
 ## 安装
 
 本机已装进 `desktop` profile（`dsh.profile.bundles` 末尾的 `dsh-dispatch-board`，依赖为
-`link:/Users/somnuszyy9527/workspace/test/deepseek-harness/.dsh-plugins/dsh-dispatch-board`），
+`link:/Users/somnuszyy9527/workspace/test/dsh-dispatch-board`），
 左侧栏「新会话」下面已经能看到「调度台」。
 
 重装或换机器：
@@ -155,7 +155,7 @@
 - `desktop` profile 由 Electron 应用独占，`dsh plugin` CLI 会拒绝；走 DSH 的 Plugins 页面
   安装本地 bundle，或让 agent 调用 `plugin_manager` 的 `install_bundle`（`link:<绝对路径>`）。
 - CLI profile（`web` / `headless` 等）可以直接 `node install.mjs <profile>`。
-- 改完源码运行 `node build.mjs` 生成 `client.js`（需要 checkout 里有 tsdown，或用 `DSH_TSDWN` 指定）。客户端 bundle 由 Host 按文件 stat 的 revision 提供，
+- 改完源码运行 `node build.mjs` 生成 `client.js`（需要 checkout 里有 tsdown，或用 `DSH_TSDWN` 指定；checkout 默认取本包的 `DSH_CHECKOUT` 环境变量、旧布局的上两级目录、或同级的 `deepseek-harness`）。客户端 bundle 由 Host 按文件 stat 的 revision 提供，
   **刷新页面**通常就能拿到新 bundle；拿不到时重启 DSH 应用，或在 Plugins 页面把调度台关掉再打开。
 
 ## 设计师预设

@@ -15,10 +15,11 @@ import { createRequire } from 'node:module'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveDshCheckout } from '../scripts/dsh-checkout.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const plugin = join(here, '..')
-const checkout = join(plugin, '..', '..')
+const checkout = resolveDshCheckout()
 const requireFromUi = createRequire(join(checkout, 'packages/client/ui-schedule/package.json'))
 const { JSDOM } = requireFromUi('jsdom')
 const React = requireFromUi('react')

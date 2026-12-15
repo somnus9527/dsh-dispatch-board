@@ -16,9 +16,10 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { resolveDshCheckout } from './scripts/dsh-checkout.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const checkout = join(here, '..', '..')
+const checkout = resolveDshCheckout()
 const tsdown = process.env.DSH_TSDWN || join(checkout, 'node_modules', '.bin', 'tsdown')
 
 execFileSync(tsdown, ['-c', join(here, 'tsdown.config.ts')], { stdio: 'inherit', cwd: checkout })

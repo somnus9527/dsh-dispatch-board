@@ -233,7 +233,7 @@ localStorage（与账本分开的 key）：
 ## 11. 交接 prompt
 
 ```text
-在 /Users/somnuszyy9527/workspace/test/deepseek-harness/.dsh-plugins/dsh-dispatch-board 实施
+在 /Users/somnuszyy9527/workspace/test/dsh-dispatch-board 实施
 《调度台内置浏览器》方案 v2，方案文档：docs/browser-panel-plan.md（先读它），
 POC 结论：docs/browser-poc.md（含已实测的载体、租约、标注结论）。
 
