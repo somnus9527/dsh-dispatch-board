@@ -5949,6 +5949,8 @@ class Board {
     this.bootActiveTurns.clear()
     this.recoveringTurns.clear()
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
+    if (this.todoReconcileTimer !== null) window.clearTimeout(this.todoReconcileTimer)
+    this.todoReconcileTimer = null
     if (this.errorTimer !== null) window.clearTimeout(this.errorTimer)
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer)
     this.save()
