@@ -195,7 +195,7 @@
 
 调度台顶部有「派单 / 待办」两个视图，上次选的那个会记住。待办是跨会话持久保存、之后可以点「实施」交给会话处理的任务简报，不是当前会话的 `todo_write` 计划。
 
-- 任意会话里说「把 X 记到调度台待办」会用到 `dispatch-todo` skill 和 `dispatch_todo` 工具：`add` / `list` / `get` / `update` / `complete` / `drop` / `reopen`。`add` 默认记录当前会话的 workspace（没有 agent 的调用不带）；同一个 `sessionId + callId` 重试 `add` 不会产生第二条待办（`todo_idempotency`）。工具不接收来源、时间、阶段（add）、模型/预设/权限——那些由系统记录或在面板里设置。
+- 任意会话里说「把 X 记到调度台待办」会用到 `dispatch-todo` skill 和 `dispatch_todo` 工具：`add` / `list` / `get` / `update` / `complete` / `drop` / `reopen`。`add` 默认记录当前会话的 workspace（没有 agent 的调用不带）；同一个 `sessionId + callId` 重试 `add` 不会产生第二条待办（`todo_idempotency`）。工具不接收来源、时间、阶段（add）、模型/预设/权限——那些由系统记录或在面板里设置。录入不是固定模板：用户只引用一段文字并说「记到调度台待办」时，skill 会让 LLM 从当前会话和引用文本归纳 goal / title / context / prohibitions / acceptance / workspace 草案，先把草案发给用户确认，确认后才调用 `add`（用户明确说「直接记 / 不用确认」时除外）。
 - 面板「待办」视图：默认只看未完成（可切已完成 / 已放弃 / 全部）。卡片展示标题、目标摘要、阶段与推导状态（未实施 / 实施中 / 待确认 / 实施失败 / 已实施 / 已完成 / 已放弃）、workspace（缺失标「未就绪」）、来源、创建时间、`dueAt`（有则显示）、`rerunnable`、策略摘要和 run 历史。
 - 新建 / 编辑：目标必填；标题留空由目标首行派生；上下文、禁止项、验收标准、workspace（从已注册工作区选，可空）、计划完成时间、`rerunnable`、模型 / 推理强度、Agent 预设、权限档、报告开关。权限是 DSH 原生 preset key；留空表示沿用派单时的默认。
 - 主按钮「实施」：按待办策略新建会话并发送由 `composeTodoPrompt` 拼出的 prompt；卡片标题用待办标题。前置条件不满足（没有 workspace、模型/预设/权限不在目录里、已有活动 run、成功后 `rerunnable=false`）会禁用按钮并在卡片上写明原因。

@@ -482,6 +482,7 @@ description: 把事项记到调度台待办清单、查看或更新已有待办�
 - 运行中的 DSH 已加载本批 Host 半边：`cordis_inspect` 的 `Tool.listTools` 列出 `dispatch_todo`，技能目录出现 `dispatch-todo`。没有逐一打开 standard / designer / 自定义预设的会话窗口复验；注册走不带 scope 的 `ctx.inject` 全局注册，只有当前会话这一份运行时证据。
 - 未在桌面窗口人工点验，也未做 1440 / 390 真浏览器截图自检；交互路径由 jsdom smoke 覆盖。`dev-harness` 没有待办区使用的 Host 路由 fixture，未改它。
 - 未重启 DSH 做整机「重启后仍在」验证；待办/ run 的 SQLite 旧库兼容与 normalized 读取由 Host 单测覆盖，run 的 turn 状态映射与快照推导由纯函数单测与 smoke 覆盖。
+- 录入体验补充（用户反馈）：示例里的字段不是固定模板；`dispatch-todo` skill 与工具描述已改为从当前会话 + 引用文本归纳草案，先发用户确认再 `add`（用户明说「直接记 / 不用确认」除外）。数据模型、路由与面板都无需改动。
 
 ---
 
