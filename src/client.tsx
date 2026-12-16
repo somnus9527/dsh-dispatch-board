@@ -28,6 +28,20 @@ import { pickActiveTurn } from './turn-rail.ts'
 import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
 import type { RecoveredOutcome } from './turn-recovery.ts'
 import {
+  WORKSPACE_TAG_MAX_WIDTH,
+  WORKSPACE_TAG_MIN_WIDTH,
+  WORKSPACE_TAG_STATES,
+  addWorkspaceFilterId,
+  clampWorkspaceTagWidth,
+  moveWorkspaceTag,
+  normalizeWorkspaceFilterIds,
+  orderWorkspaceTags,
+  pickWorkspaceTagStatus,
+  removeWorkspaceFilterIds,
+  workspaceTagBucket,
+} from './workspace-filter.ts'
+import type { WorkspaceTagState, WorkspaceTagStatus, WorkspaceTagUsage } from './workspace-filter.ts'
+import {
   ACTIVE_TODO_RUN_STATUSES,
   TODO_DEFAULT_TIMEOUT_MS,
   TODO_MAX_TIMEOUT_MS,
@@ -463,8 +477,22 @@ interface BoardUi {
   workspaceCollapsed: boolean
   /** Whether the filed folder strip is collapsed. */
   filedCollapsed: boolean
-  /** Workspace the composer targets; chosen by a workspace card or `#`. */
+  /** Workspace the composer targets; chosen by the card's target icon, `#` or a card's badge. */
   selectedWorkspaceId: string | null
+  /**
+   * Workspaces whose unfiled tasks the feed shows (a union). Empty is a real
+   * state: the feed then shows the "pick a workspace" hint, not every task.
+   * Independent from {@link selectedWorkspaceId}, the dispatch target.
+   */
+  workspaceFilterIds: string[]
+  /** Width of the resizable workspace tag region; absent until the user drags it. */
+  workspaceTagWidth?: number
+  /**
+   * Manual workspace tag order (workspace ids), set by dragging a tag in the
+   * all-workspaces panel. Absent means the automatic recency + frequency
+   * order applies; once set, it wins over that default.
+   */
+  workspaceTagOrder?: string[]
   /** Shape of the task feed: full cards, or a grid of small ones. */
   feedLayout: FeedLayout
   /** Process viewport height the user last dragged to; absent until they drag. */
@@ -588,6 +616,11 @@ interface Snapshot {
   replyFold?: number
   /** Whether the last zone-wide fold closed every reply body. */
   repliesFolded?: boolean
+  /**
+   * Bumped when a dispatch should clear the view's task search and put the
+   * status filter back on 全部; a fresh value tells the header to reset them.
+   */
+  taskFilterNonce: number
   /** Attached directories per workspace main path, read from the Host. */
   roots: Record<string, WorkspaceRoot[]>
   /** Whether this Host and DSH can grant a Session extra writable directories. */
@@ -747,6 +780,9 @@ interface WorkspaceRow {
   title: string
   path: string
   sessionIds: string[]
+  /** Present from the Host view; optional for older snapshots and fixtures. */
+  createdAt?: string
+  updatedAt?: string
 }
 
 /**
@@ -1378,7 +1414,34 @@ const ZH: Dict = {
   commandDone: '命令已执行',
   modelUnavailable: '当前部署没有可用的模型目录',
   workspacesZone: '工作区',
-  workspacePickHint: '点一张卡片选中，作为派发目标',
+  workspacePickHint: '点卡片筛选 · 左侧 icon 设派发目标',
+  wsTargetSet: '设为派发目标',
+  wsTargetClear: '清除派发目标',
+  workspaceFilterEmptyTitle: '选择工作区查看任务',
+  workspaceFilterEmptyBody: '点上方的工作区卡片，筛选要查看的任务',
+  workspaceTagNeedsInput: '需要确认',
+  workspaceTagRunning: '运行中',
+  workspaceTagFailed: '异常',
+  workspaceTagDone: '已完成',
+  workspaceTagStopped: '已停止',
+  workspaceTagEmpty: '还没有未收纳任务',
+  workspaceTagIdle: '无任务',
+  wsOrderTitle: '全部 workspace',
+  wsOrderHint: '拖动左侧手柄调整顺序',
+  wsOrderManualHint: '手动排序中 · 拖动可继续调整',
+  wsOrderManual: '手动排序',
+  wsOrderReset: '恢复默认排序',
+  wsOrderResetHint: '按最近使用与使用频率自动排序',
+  wsOrderDrag: '拖动排序',
+  wsFilterAll: '全选',
+  wsFilterClear: '清空',
+  wsFilterPanel: '按状态筛选工作区',
+  wsFilterPanelHint: '按状态分块选择要查看任务的工作区',
+  wsFilterPanelTitle: '筛选工作区',
+  wsFilterPanelSub: '按最高状态归类',
+  wsFilterSelected: '已选 {selected} / {total}',
+  wsFilterResize: '调整工作区标签区域宽度',
+  wsFilterScroll: '左右滚动工作区标签',
   filedZone: '已收纳',
   filedHint: '完成的任务点「收纳」后归到这里',
   folderCount: '{n} 个任务',
@@ -1656,6 +1719,7 @@ const ZH: Dict = {
   todoWorkspaceNone: '未选择（未就绪）',
   todoWorkspaceUnavailable: '已不在注册表',
   todoFieldWorkspaceHint: '没有工作区的待办不能实施；从会话里建的默认取当前会话工作区',
+  todoWorkspaceSearchEmpty: '没有匹配的工作区',
   todoFieldGoal: '目标',
   todoRequired: '必填',
   todoFieldGoalPlaceholder: '一句话说清要达成什么',
@@ -2092,7 +2156,34 @@ const EN: Dict = {
   commandDone: 'Command executed',
   modelUnavailable: 'No model catalog is available',
   workspacesZone: 'Workspaces',
-  workspacePickHint: 'Click a card to target it',
+  workspacePickHint: 'Click a card to filter · the icon sets the dispatch target',
+  wsTargetSet: 'Set as dispatch target',
+  wsTargetClear: 'Clear dispatch target',
+  workspaceFilterEmptyTitle: 'Select a workspace to view tasks',
+  workspaceFilterEmptyBody: 'Click a workspace card above to choose which tasks to view',
+  workspaceTagNeedsInput: 'Needs input',
+  workspaceTagRunning: 'Running',
+  workspaceTagFailed: 'Failed',
+  workspaceTagDone: 'Done',
+  workspaceTagStopped: 'Stopped',
+  workspaceTagEmpty: 'No unfiled tasks yet',
+  workspaceTagIdle: 'No tasks',
+  wsOrderTitle: 'All workspaces',
+  wsOrderHint: 'Drag the handle to reorder',
+  wsOrderManualHint: 'Custom order · drag to adjust',
+  wsOrderManual: 'Custom order',
+  wsOrderReset: 'Reset to automatic',
+  wsOrderResetHint: 'Sort by recent use and frequency again',
+  wsOrderDrag: 'Drag to reorder',
+  wsFilterAll: 'Select all',
+  wsFilterClear: 'Clear',
+  wsFilterPanel: 'Filter workspaces by status',
+  wsFilterPanelHint: 'Pick which workspaces to view tasks for, grouped by status',
+  wsFilterPanelTitle: 'Filter workspaces',
+  wsFilterPanelSub: 'Grouped by highest status',
+  wsFilterSelected: '{selected} of {total} selected',
+  wsFilterResize: 'Resize workspace tag area',
+  wsFilterScroll: 'Scroll workspace tags horizontally',
   filedZone: 'Filed away',
   filedHint: 'Finished tasks you filed with 收纳 land here',
   folderCount: '{n} tasks',
@@ -2370,6 +2461,7 @@ const EN: Dict = {
   todoWorkspaceNone: 'None (not ready)',
   todoWorkspaceUnavailable: 'no longer registered',
   todoFieldWorkspaceHint: 'A todo without a workspace cannot run; one created in a Session defaults to that workspace',
+  todoWorkspaceSearchEmpty: 'No matching workspace',
   todoFieldGoal: 'Goal',
   todoRequired: 'required',
   todoFieldGoalPlaceholder: 'One sentence on what should be achieved',
@@ -3933,6 +4025,7 @@ class Board {
     todoSchedules: [],
     todoAutoAvailable: false,
     todoStorage: 'idle',
+    taskFilterNonce: 0,
   }
   private threads: Thread[] = []
   /** Attached directories per workspace main path; Host-owned and reloadable. */
@@ -3956,7 +4049,9 @@ class Board {
   /** Back-off while a run patch write fails, so the loop cannot spin. */
   private todoReconcileBlockedUntil = 0
   private settings: Settings = { ...DEFAULT_SETTINGS }
-  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list', view: 'dispatch' }
+  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [], feedLayout: 'list', view: 'dispatch' }
+  /** Bumped whenever a dispatch resets the view's search/status filter. */
+  private taskFilterNonce = 0
   /** Unsent input per composer; in-memory, so a panel switch keeps it. */
   private readonly drafts = new Map<string, DraftState>()
   private unread = 0
@@ -4140,10 +4235,121 @@ class Board {
     this.save()
   }
 
-  /** Target one workspace from its card; null clears the composer target. */
+  /** Target one workspace for dispatch (card target icon, `#` or a card badge); null clears it. */
   selectWorkspace(workspaceId: string | null): void {
     if (this.ui.selectedWorkspaceId === workspaceId) return
     this.ui = { ...this.ui, selectedWorkspaceId: workspaceId }
+    this.emit()
+    this.save()
+  }
+
+  /**
+   * Toggle one workspace in the task feed filter (the workspace card body).
+   *
+   * The filter is a union: adding a workspace never drops the others, and the
+   * last removal leaves an empty filter that shows the pick-a-workspace hint.
+   * It is independent from the dispatch target in {@link selectedWorkspaceId}.
+   * @param workspaceId - workspace whose tasks to show or hide.
+   */
+  toggleWorkspaceFilter(workspaceId: string): void {
+    const current = this.ui.workspaceFilterIds
+    this.setWorkspaceFilter(current.includes(workspaceId)
+      ? removeWorkspaceFilterIds(current, [workspaceId])
+      : addWorkspaceFilterId(current, workspaceId))
+  }
+
+  /**
+   * Replace the workspace filter with an explicit set (status blocks, 全选/清空).
+   * @param ids - workspace ids the filter should hold; normalized and deduplicated.
+   */
+  setWorkspaceFilter(ids: readonly string[]): void {
+    const next = normalizeWorkspaceFilterIds(ids)
+    const current = this.ui.workspaceFilterIds
+    if (next.length === current.length && next.every((id, index) => id === current[index])) return
+    this.ui = { ...this.ui, workspaceFilterIds: next }
+    this.emit()
+    this.save()
+  }
+
+  /**
+   * Drop filter ids whose workspace has been removed.
+   *
+   * Called when a workspace is deleted, and by the panel when the live
+   * workspace list no longer knows an id, so no stale selection lingers.
+   * @param validIds - workspace ids that still exist.
+   */
+  pruneWorkspaceFilter(validIds: readonly string[]): void {
+    const valid = new Set(validIds)
+    const next = this.ui.workspaceFilterIds.filter(id => valid.has(id))
+    const filterChanged = next.length !== this.ui.workspaceFilterIds.length
+    const order = this.ui.workspaceTagOrder
+    const nextOrder = order?.filter(id => valid.has(id))
+    const orderChanged = order !== undefined && nextOrder !== undefined && nextOrder.length !== order.length
+    if (!filterChanged && !orderChanged) return
+    const ui: BoardUi = { ...this.ui, workspaceFilterIds: next }
+    if (orderChanged) {
+      if (nextOrder!.length > 0) ui.workspaceTagOrder = nextOrder
+      else delete ui.workspaceTagOrder
+    }
+    this.ui = ui
+    this.emit()
+    this.save()
+  }
+
+  /**
+   * Remember the width the user dragged the workspace tag region to.
+   *
+   * The layer above also clamps the render to the title bar's actual free room;
+   * this keeps the requested width (between the 200px floor and a safety
+   * ceiling) so a wider window can return to it after a narrow one.
+   * @param width - requested width in CSS pixels.
+   */
+  setWorkspaceTagWidth(width: number): void {
+    const next = clampWorkspaceTagWidth(width, WORKSPACE_TAG_MAX_WIDTH)
+    if (this.ui.workspaceTagWidth === next) return
+    this.ui = { ...this.ui, workspaceTagWidth: next }
+    this.emit()
+    this.save()
+  }
+
+  /**
+   * Remember a manual workspace-tag order.
+   *
+   * As soon as a non-empty order exists it replaces the automatic recency +
+   * frequency sorting for good; null clears it and brings the default back.
+   * @param ids - workspace ids in display order, or null to reset.
+   */
+  setWorkspaceTagOrder(ids: readonly string[] | null): void {
+    const next = ids === null ? undefined : normalizeWorkspaceFilterIds(ids)
+    const current = this.ui.workspaceTagOrder
+    const same = next === undefined
+      ? current === undefined
+      : current !== undefined && current.length === next.length && current.every((id, index) => id === next[index])
+    if (same) return
+    const ui: BoardUi = { ...this.ui }
+    if (next === undefined || next.length === 0) delete ui.workspaceTagOrder
+    else ui.workspaceTagOrder = next
+    this.ui = ui
+    this.emit()
+    this.save()
+  }
+
+  /** Drop the manual order and return to the recency + frequency default. */
+  resetWorkspaceTagOrder(): void {
+    this.setWorkspaceTagOrder(null)
+  }
+
+  /**
+   * Show the workspace a dispatch just targeted, whatever the old filters were.
+   *
+   * The dispatch joins the filter union (never replacing other workspaces) and
+   * a fresh nonce makes the task header drop its search and status filter, so
+   * the new card cannot be hidden by a filter left over from earlier work.
+   * @param workspaceId - workspace that received the dispatch.
+   */
+  private revealWorkspaceForDispatch(workspaceId: string): void {
+    this.ui = { ...this.ui, workspaceFilterIds: addWorkspaceFilterId(this.ui.workspaceFilterIds, workspaceId) }
+    this.taskFilterNonce += 1
     this.emit()
     this.save()
   }
@@ -4380,7 +4586,7 @@ class Board {
     } catch {
       this.threads = []
       this.settings = { ...DEFAULT_SETTINGS }
-      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, feedLayout: 'list', view: 'dispatch' }
+      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [], feedLayout: 'list', view: 'dispatch' }
     }
     this.snapshot = {
       threads: this.threads.slice(),
@@ -4395,6 +4601,7 @@ class Board {
       todoSchedules: [],
       todoAutoAvailable: false,
       todoStorage: 'idle',
+      taskFilterNonce: 0,
     }
   }
 
@@ -4550,7 +4757,7 @@ class Board {
       const thread = normalizeThread({ ...row, turns })
       if (thread) threads.push(thread)
     }
-    this.threads = threads
+    this.adoptLedgerThreads(threads)
     this.settings = this.normalizeSettings(state.global?.settings)
     this.ui = this.normalizeUi(state.global?.ui)
     this.ledgerRev = typeof state.global?.rev === 'number' ? state.global.rev : 0
@@ -4564,6 +4771,43 @@ class Board {
       this.bootingWrites = false
       this.save()
     }
+  }
+
+  /**
+   * Adopt a fresh ledger snapshot without detaching live event watchers.
+   *
+   * A follow stream and the boot idle guard capture the Thread and Turn
+   * objects they start with. The ledger is read more than once at startup
+   * (boot plus the todo-run catch-up) and again on a revision conflict; a
+   * wholesale replacement here would leave the watchers folding the ending
+   * into detached objects. The visible turn then stays running until the idle
+   * guard gives up with the "panel reloaded and missed this ending" notice.
+   * For rows this panel already knows, overwrite the existing object in place
+   * and only create objects for genuinely new threads and turns.
+   * @param threads - normalized snapshot threads, in snapshot order.
+   */
+  private adoptLedgerThreads(threads: Thread[]): void {
+    const known = new Map(this.threads.map(thread => [thread.id, thread]))
+    for (let index = 0; index < threads.length; index += 1) {
+      const incoming = threads[index]
+      const current = known.get(incoming.id)
+      if (current === undefined) continue
+      const knownTurns = new Map(current.turns.map(turn => [turn.id, turn]))
+      for (let turnIndex = 0; turnIndex < incoming.turns.length; turnIndex += 1) {
+        const incomingTurn = incoming.turns[turnIndex]
+        const currentTurn = knownTurns.get(incomingTurn.id)
+        if (currentTurn === undefined) continue
+        Object.assign(currentTurn, incomingTurn)
+        incoming.turns[turnIndex] = currentTurn
+      }
+      const target = current as unknown as Record<string, unknown>
+      for (const key of Object.keys(target)) {
+        if (!Object.prototype.hasOwnProperty.call(incoming, key)) delete target[key]
+      }
+      Object.assign(current, incoming)
+      threads[index] = current
+    }
+    this.threads = threads
   }
 
   /** Leave the board usable but explicit about the missing durable store. */
@@ -4661,6 +4905,13 @@ class Board {
       selectedWorkspaceId: typeof patch?.selectedWorkspaceId === 'string' && patch.selectedWorkspaceId.length > 0
         ? patch.selectedWorkspaceId
         : null,
+      workspaceFilterIds: normalizeWorkspaceFilterIds(patch?.workspaceFilterIds),
+      ...(typeof patch?.workspaceTagWidth === 'number'
+        ? { workspaceTagWidth: clampWorkspaceTagWidth(patch.workspaceTagWidth, WORKSPACE_TAG_MAX_WIDTH) }
+        : {}),
+      ...(Array.isArray(patch?.workspaceTagOrder) && normalizeWorkspaceFilterIds(patch.workspaceTagOrder).length > 0
+        ? { workspaceTagOrder: normalizeWorkspaceFilterIds(patch.workspaceTagOrder) }
+        : {}),
       feedLayout: patch?.feedLayout === 'grid' ? 'grid' : 'list',
       view: patch?.view === 'todo' ? 'todo' : 'dispatch',
       ...(typeof patch?.liveHeight === 'number'
@@ -4690,7 +4941,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelCatalogRev}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.ui.workspaceFilterIds.join(',')}|${this.ui.workspaceTagWidth ?? ''}|${this.ui.workspaceTagOrder?.join(',') ?? ''}|${this.taskFilterNonce}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelCatalogRev}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
@@ -4712,6 +4963,7 @@ class Board {
       ...(this.focus === null ? {} : { focus: this.focus }),
       ...(this.replyFold === 0 ? {} : { replyFold: this.replyFold }),
       ...(this.repliesFolded ? { repliesFolded: true } : {}),
+      taskFilterNonce: this.taskFilterNonce,
       roots: this.roots,
       rootsSupported: this.rootsSupported,
       todos: this.todos,
@@ -4905,10 +5157,32 @@ class Board {
     // A Host-created automatic run writes its task-card rows directly. Pull
     // the ledger replacement once when its thread is not in this panel yet so
     // "view process" can focus the card instead of only opening the Session.
-    if (this.todoRuns.some(run => run.threadId !== undefined && !this.threads.some(thread => thread.id === run.threadId))) {
+    const missingRunThreads = this.todoRuns
+      .map(run => run.threadId)
+      .filter((threadId): threadId is string => typeof threadId === 'string' && !this.threads.some(thread => thread.id === threadId))
+    if (missingRunThreads.length > 0) {
+      // Only runs that show up after the ledger is already loaded count as new
+      // dispatches. At startup the same list contains every earlier run, and
+      // revealing those would break a saved empty filter on every reload.
+      const ledgerWasReady = this.storageMode === 'host'
       void this.fetchLedgerState().then((state) => {
         if (this.disposed || state === null) return
         this.applyLedgerState(state)
+        if (!ledgerWasReady) return
+        // An automatic todo run is a dispatch too, even though the Host wrote
+        // its card rows directly. Reveal the workspace(s) it landed in and
+        // clear the header filters, exactly as a manual dispatch would.
+        const revealed = missingRunThreads
+          .map(threadId => this.threads.find(thread => thread.id === threadId)?.workspaceId)
+          .filter((workspaceId): workspaceId is string => typeof workspaceId === 'string' && workspaceId.length > 0)
+        if (revealed.length > 0) {
+          let ids = this.ui.workspaceFilterIds
+          for (const workspaceId of revealed) ids = addWorkspaceFilterId(ids, workspaceId)
+          this.ui = { ...this.ui, workspaceFilterIds: ids }
+          this.taskFilterNonce += 1
+          this.emit()
+          this.save()
+        }
       }).catch(() => undefined)
     }
   }
@@ -6350,6 +6624,13 @@ class Board {
       const latest = liveTurn(thread)
       if (this.disposed || latest === undefined || latest.id !== turn.id || !turnActive(latest)) return
     }
+    // The mount-time scan may have run just before this turn's ending hit the
+    // log (or while a Host state refresh was replacing our thread objects).
+    // Now that the Session is provably idle, read the log one more time before
+    // declaring the ending lost: a real turn/end still settles with its reply.
+    await this.recoverBootTurn(thread, current)
+    if (this.disposed || !turnActive(current) || liveTurn(thread) !== current) return
+    if (this.sessionRunning(sessionId) || this.pendingOf(sessionId) !== undefined || hasQueuedTurn(thread)) return
     this.settleIdleTurn(thread, current)
   }
 
@@ -6581,8 +6862,13 @@ class Board {
     }
     this.draftSessions.delete(workspaceId)
     this.draftCreating.delete(workspaceId)
-    if (this.ui.selectedWorkspaceId === workspaceId) {
-      this.ui = { ...this.ui, selectedWorkspaceId: null }
+    const nextFilter = this.ui.workspaceFilterIds.filter(id => id !== workspaceId)
+    if (this.ui.selectedWorkspaceId === workspaceId || nextFilter.length !== this.ui.workspaceFilterIds.length) {
+      this.ui = {
+        ...this.ui,
+        ...(this.ui.selectedWorkspaceId === workspaceId ? { selectedWorkspaceId: null } : {}),
+        workspaceFilterIds: nextFilter,
+      }
       this.save()
     }
     this.emit()
@@ -6930,6 +7216,9 @@ class Board {
     // Bring it back where the user is looking instead of its old slot deep in
     // the feed.
     this.threads = [thread, ...this.threads.filter(candidate => candidate.id !== thread.id)]
+    // A restored card lands at the top of the feed; make sure its workspace is
+    // in the filter so the card it just announced is actually on screen.
+    this.revealWorkspaceForDispatch(thread.workspaceId)
     this.focusThread(thread)
     this.emit()
     this.save()
@@ -6971,6 +7260,9 @@ class Board {
      */
     onThread?: (thread: Thread, turn: Turn) => void | Promise<void>
   }): Promise<{ thread: Thread; turnId?: string }> {
+    // Every dispatch entry flows through here: the new card has to be visible
+    // even when the task header still holds a search or a status filter.
+    this.revealWorkspaceForDispatch(options.workspaceId)
     const now = Date.now()
     // Continuing a Session is the same act as the card's own 继续, so it lands
     // on the card that already owns that Session instead of opening another.
@@ -7342,6 +7634,8 @@ class Board {
       return
     }
     if (content.length === 0 && (attachments ?? []).length === 0) return
+    // A reply is another dispatch into this workspace; it must not be filtered out.
+    this.revealWorkspaceForDispatch(thread.workspaceId)
     const turn = this.createTurn(content.length === 0 ? '请看附件。' : content, { attachments })
     thread.turns.push(turn)
     trimTurns(thread)
@@ -7562,6 +7856,8 @@ class Board {
       this.notify(this.ctx.locale.bind(NS)('retryWhileRunning'))
       return
     }
+    // Retrying continues this card's workspace; show it again in the feed.
+    this.revealWorkspaceForDispatch(thread.workspaceId)
     if (!thread.sessionId) {
       const mode: Mode = thread.mode
       const options = {
@@ -8627,13 +8923,14 @@ const CSS = `
 .db-zone-note { min-width: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A control that acts on the whole list sits beside the count, not with the
    right-edge search and filter: it belongs to the items, not to finding one. */
-.db-zone-lead { display: inline-flex; flex: none; align-items: center; }
+.db-zone-lead { display: inline-flex; flex: 0 1 auto; min-width: 0; align-items: center; }
 /* The fold action and the layout tabs are one control group: same height, one
    short gap, and the header's own gap separates the group from the title. */
 .db-zone-actions {
   display: inline-flex;
   align-items: center;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   gap: 6px;
 }
 .db-fold-all {
@@ -8690,6 +8987,425 @@ const CSS = `
   color: var(--dsw-alias-state-business-primary);
 }
 .db-layout-tab:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+/* Workspace filter rail: one shell, one baseline. Tags, quiet actions and the
+   grouped entrance all live in this single bordered control. The tag viewport
+   owns the maximum width; it scrolls sideways (slim bar below, never over the
+   chips) and its right edge is a draggable grip. */
+.db-wsstrip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  flex: 0 1 auto;
+  box-sizing: border-box;
+  min-height: 26px;
+  padding: 2px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font-size: 11px;
+  line-height: 1;
+  transition: border-color .16s ease, background-color .16s ease;
+}
+.db-wsstrip-label {
+  flex: none;
+  padding: 0 4px 0 5px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  user-select: none;
+}
+.db-wsstrip-tagbox {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 0 1 auto;
+  align-self: center;
+  min-width: 0;
+  max-width: 400px;
+}
+.db-wsstrip-tags {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.db-wsstrip-tags::-webkit-scrollbar { display: none; }
+.db-wsstrip-scroll {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 100%;
+  height: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-label-tertiary) 22%, transparent);
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+}
+.db-wsstrip-scroll-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-label-tertiary) 78%, transparent);
+  cursor: grab;
+  transition: background-color .14s ease;
+}
+.db-wsstrip-scroll:active .db-wsstrip-scroll-thumb { background: var(--dsw-alias-label-secondary); cursor: grabbing; }
+@media (hover: hover) {
+  .db-wsstrip-scroll:hover .db-wsstrip-scroll-thumb { background: var(--dsw-alias-label-secondary); }
+}
+.db-wsstrip-scroll:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.db-wsstrip-resize {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 10px;
+  height: 20px;
+  margin-left: 1px;
+  border-radius: 5px;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+.db-wsstrip-resize::before {
+  content: "";
+  width: 2px;
+  height: 12px;
+  border-radius: 999px;
+  background: currentColor;
+  box-shadow: 3px 0 0 currentColor;
+  opacity: .65;
+}
+@media (hover: hover) {
+  .db-wsstrip-resize:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }
+}
+.db-wsstrip-resize:focus-visible { background: var(--dsw-alias-interactive-bg-hover); outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.db-wsstrip.is-resizing .db-wsstrip-resize { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-wsstrip.is-resizing .db-wsstrip-resize::before { opacity: 1; }
+.db-wsstrip-empty { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; white-space: nowrap; }
+.db-wsstrip-btn,
+.db-wsstrip-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 20px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.db-wsstrip-btn:hover:not(:disabled),
+.db-wsstrip-more:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.db-wsstrip-btn:disabled { color: var(--dsw-alias-label-tertiary); opacity: .5; cursor: default; }
+.db-wsstrip-btn:focus-visible,
+.db-wsstrip-more:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.db-wsstrip-rule { flex: none; width: 1px; height: 12px; margin: 0 3px; background: var(--dsw-alias-border-l2); }
+.db-wsstrip-morewrap { position: relative; display: inline-flex; flex: none; margin-left: 1px; }
+.db-wsstrip-more { gap: 4px; padding: 0 5px 0 4px; }
+.db-wsstrip-count { color: var(--dsw-alias-label-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.db-wsstrip-chevron { flex: none; width: 12px; height: 12px; transition: transform .16s ease; }
+.db-wsstrip.is-open .db-wsstrip-more {
+  background: var(--dsw-alias-state-business-tertiary, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-state-business-primary);
+}
+.db-wsstrip.is-open .db-wsstrip-count { color: inherit; }
+.db-wsstrip.is-open .db-wsstrip-chevron { transform: rotate(180deg); }
+/* One workspace tag. Colour tells the workspace's highest unfiled-task status;
+   selected = the same multi-select filter the workspace cards toggle. */
+.db-wstag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  box-sizing: border-box;
+  padding: 0 5px 0 6px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+}
+.db-wstag.is-needs-input { --ws-tag-tone: var(--dsw-alias-state-warn-primary); }
+.db-wstag.is-running { --ws-tag-tone: var(--dsw-alias-state-business-primary); }
+.db-wstag.is-failed { --ws-tag-tone: var(--dsw-alias-state-error-primary); }
+.db-wstag.is-done { --ws-tag-tone: var(--dsw-alias-state-success-primary); }
+.db-wstag.is-stopped {
+  --ws-tag-tone: var(--dsw-alias-label-secondary);
+  border-color: color-mix(in srgb, var(--dsw-alias-label-tertiary) 42%, var(--dsw-alias-border-l2));
+  background: color-mix(in srgb, var(--dsw-alias-label-tertiary) 9%, transparent);
+}
+/* Stopped is a terminal state, not an empty placeholder: its dot is a
+   square "stop" mark and the tag spells the state out. The quiet no-task
+   tag stays dashed, so the two never read as the same thing. */
+.db-wstag.is-stopped .db-dot { border-radius: 2px; }
+.db-wstag.is-stopped:not(.is-selected) .db-dot {
+  background: var(--ws-tag-tone);
+  box-shadow: none;
+  opacity: .7;
+}
+.db-wstag-state {
+  flex: none;
+  margin-left: 1px;
+  padding-left: 4px;
+  border-left: 1px solid var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 9.5px;
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+}
+.db-wstag.is-idle {
+  --ws-tag-tone: var(--dsw-alias-label-tertiary);
+  border-style: dashed;
+  border-color: var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-tertiary);
+  background: transparent;
+}
+.db-wstag.is-idle .db-dot { width: 6px; height: 6px; opacity: .55; }
+.db-wstag .db-dot { width: 7px; height: 7px; background: var(--ws-tag-tone); }
+.db-wstag .db-dot.is-running { animation: none; }
+.db-wstag:not(.is-selected) .db-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--ws-tag-tone);
+}
+.db-wstag-check { flex: none; font-size: 10px; line-height: 1; opacity: 0; }
+.db-wstag.is-selected {
+  border-color: color-mix(in srgb, var(--ws-tag-tone) 30%, transparent);
+  background: color-mix(in srgb, var(--ws-tag-tone) 15%, transparent);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+.db-wstag.is-selected .db-wstag-check { opacity: 1; }
+@media (hover: hover) {
+  .db-wstag:hover { border-color: var(--dsw-alias-border-l4); background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+  .db-wstag.is-selected:hover { background: color-mix(in srgb, var(--ws-tag-tone) 21%, transparent); }
+}
+.db-wstag:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+/* Grouped workspace filter panel: the same quiet rail language, now with a
+   titled header, neutral group names and one scroller for the five blocks. */
+.db-wsdrop {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 44;
+  display: flex;
+  flex-direction: column;
+  width: 344px;
+  max-width: calc(100vw - 32px);
+  max-height: min(58vh, 476px);
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1));
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, .16));
+  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(24px) saturate(150%));
+  color: var(--dsw-alias-label-primary);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: left;
+  transform-origin: top right;
+  animation: db-popup-in .18s cubic-bezier(.2,.8,.2,1) both;
+}
+.db-wsdrop-headbar { display: flex; align-items: center; gap: 8px; flex: none; padding: 12px 10px 10px 14px; }
+.db-wsdrop-headtitle { color: var(--dsw-alias-label-primary); font-size: 13px; font-weight: 500; line-height: 1.3; }
+.db-wsdrop-headsub { min-width: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; white-space: nowrap; }
+.db-wsdrop-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.db-wsdrop-close:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-wsdrop-close:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.db-wsdrop-close svg { width: 13px; height: 13px; }
+.db-wsdrop-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 8px 6px; }
+.db-wsdrop-group { padding: 8px 0 10px; }
+.db-wsdrop-group + .db-wsdrop-group { border-top: 1px solid var(--dsw-alias-border-l1); }
+.db-wsdrop-head { display: flex; align-items: center; gap: 4px; min-height: 22px; padding: 0 2px 4px 6px; }
+.db-wsdrop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.db-wsdrop-title .db-dot.is-running { animation: none; }
+.db-wsdrop-count {
+  flex: none;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.db-wsdrop-act {
+  flex: none;
+  height: 20px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.db-wsdrop-act:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-wsdrop-act:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.db-wsdrop-act:disabled { color: var(--dsw-alias-label-tertiary); opacity: .4; cursor: default; }
+/* All-workspaces ordering module inside the dropdown. A single column makes
+   before/after unambiguous; only the grip starts a drag, so the tag keeps
+   its click for filtering. */
+.db-wsorder {
+  padding: 8px 0 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.db-wsorder-head { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 0 2px 2px 6px; }
+.db-wsorder-title { color: var(--dsw-alias-label-primary); font-size: 11px; font-weight: 500; white-space: nowrap; }
+.db-wsorder-count {
+  flex: none;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.db-wsorder-hint { margin: 0 0 6px; padding: 0 6px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; line-height: 1.35; }
+.db-wsorder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 168px;
+  margin: 0;
+  padding: 1px 2px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+.db-wsorder-row { display: flex; align-items: center; gap: 2px; min-width: 0; border-radius: 5px; }
+.db-wsorder-row.is-drop-before { box-shadow: inset 0 2px 0 var(--dsw-alias-state-business-primary); }
+.db-wsorder-row.is-drop-after { box-shadow: inset 0 -2px 0 var(--dsw-alias-state-business-primary); }
+.db-wsorder-row.is-dragging { opacity: .45; }
+.db-wsorder-grip {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 22px;
+  border-radius: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: grab;
+}
+.db-wsorder-grip:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-wsorder-grip:active { cursor: grabbing; }
+.db-wstag.is-order {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  min-height: 20px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  justify-content: flex-start;
+  text-align: left;
+}
+.db-wstag.is-order .db-wstag-name { line-height: 1.25; white-space: normal; overflow-wrap: anywhere; }
+.db-wsdrop-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 2px;
+  max-height: 146px;
+  overflow: auto;
+  padding: 1px 2px;
+}
+.db-wsdrop-empty { padding: 14px 10px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; }
+.db-wsdrop-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 8px 7px 14px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.db-wsdrop-total { color: var(--dsw-alias-label-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.db-wsdrop-footbtn {
+  flex: none;
+  height: 20px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.db-wsdrop-footbtn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-wsdrop-footbtn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.db-wsdrop-footbtn:disabled { color: var(--dsw-alias-label-tertiary); opacity: .4; cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  .db-wsstrip, .db-wsstrip-btn, .db-wsstrip-more, .db-wsstrip-chevron, .db-wstag, .db-wsdrop, .db-wsdrop-close, .db-wsdrop-act, .db-wsdrop-footbtn { transition: none; }
+  .db-wsdrop { animation: none; }
+}
 /* Drag ordering: the grip is the only thing that starts a drag, so selecting
    text inside a card still works. */
 .db-drag-handle {
@@ -8777,6 +9493,7 @@ const CSS = `
   display: flex;
   flex-direction: column;
   gap: 4px;
+  box-sizing: border-box;
   min-width: 0;
   padding: 8px 10px;
   border: 1px solid var(--dsw-alias-border-l2);
@@ -8789,6 +9506,7 @@ const CSS = `
   transition: border-color .16s ease, background .16s ease, transform .16s ease, box-shadow .16s ease;
 }
 .db-ws-card:hover { border-color: var(--dsw-alias-border-l4); background: var(--dsw-alias-interactive-bg-hover); transform: translateY(-1px); box-shadow: var(--dsw-elevation-soft); }
+.db-ws-card:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .db-ws-card.is-selected { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-state-business-tertiary); }
 /* A workspace with a running task carries a red ring that travels around the
    card edge; the ring lives on a masked pseudo-element so the card's own
@@ -8875,6 +9593,30 @@ const CSS = `
   border-color: var(--dsw-alias-border-l4);
   color: var(--dsw-alias-label-primary);
 }
+/* The dispatch-target toggle: an independent icon to the left of the card's
+   avatar. It stays separate from the card body, which filters the task feed. */
+.db-ws-target {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 19px;
+  height: 19px;
+  margin-left: -2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-xs, 3px);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease, box-shadow .14s ease;
+}
+.db-ws-target:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.db-ws-target.is-target {
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary);
+}
+.db-ws-target:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .db-ws-more {
   position: absolute;
   top: 4px;
@@ -9603,8 +10345,8 @@ const CSS = `
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -12px;
-  width: 14px;
+  left: -15px;
+  width: 20px;
   pointer-events: none;
 }
 .db-turn-rail-inner {
@@ -9613,7 +10355,7 @@ const CSS = `
   z-index: 3;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   box-sizing: border-box;
   max-height: min(100%, 420px, calc(100dvh - 96px));
   padding-top: 2px;
@@ -9623,12 +10365,12 @@ const CSS = `
   display: grid;
   place-items: center;
   flex: none;
-  width: 14px;
-  height: 14px;
+  width: 20px;
+  height: 20px;
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
   color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary));
   cursor: pointer;
@@ -9637,6 +10379,7 @@ const CSS = `
 }
 .db-turn-rail-toggle:hover { opacity: 1; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .db-turn-rail-toggle:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; opacity: 1; }
+.db-turn-rail-toggle svg { display: block; width: 16px; height: 16px; }
 .db-turn-rail-marks {
   display: flex;
   flex-direction: column;
@@ -9650,11 +10393,11 @@ const CSS = `
 .db-turn-mark {
   position: relative;
   flex: none;
-  width: 14px;
-  height: 10px;
+  width: 20px;
+  height: 12px;
   padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: 4px;
   background: transparent;
   cursor: pointer;
 }
@@ -9662,8 +10405,8 @@ const CSS = `
   position: absolute;
   top: 50%;
   left: 0;
-  width: 12px;
-  height: 2px;
+  width: 18px;
+  height: 3px;
   border-radius: 2px;
   background: var(--dsw-alias-border-l3, var(--dsw-alias-border-l2));
   content: '';
@@ -11987,6 +12730,42 @@ const CSS = `
 .db-todo-form { display: flex; flex-direction: column; gap: 12px; }
 .db-todo-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
 .db-todo-form label.db-field { min-width: 0; }
+/* Todo selects reuse the panel's ControlPicker + portaled db-popup. In a form
+   they take the field's full width and match the text inputs' height and focus
+   treatment, while the list itself keeps the one picker vocabulary. */
+.db-todo-form .db-control {
+  display: flex;
+  width: 100%;
+  max-width: none;
+  height: 32px;
+  box-sizing: border-box;
+  gap: 6px;
+  padding: 0 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.db-todo-form .db-control:hover { border-color: var(--dsw-alias-border-l3); }
+.db-todo-form .db-control:focus-within {
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 3px var(--dsw-alias-state-business-tertiary, transparent);
+}
+.db-todo-form .db-control > svg { flex: none; opacity: .72; }
+.db-todo-form .db-control .db-control-btn {
+  flex: 1 1 auto;
+  max-width: none;
+  min-width: 0;
+  gap: 5px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: left;
+}
+.db-todo-form .db-control .db-control-btn .db-control-value { flex: 1 1 auto; text-align: left; }
+.db-todo-form .db-control .db-control-btn .db-control-caret { margin-left: auto; }
 .db-todo-form textarea { min-height: 74px; font-family: inherit; font-size: 12px; line-height: 1.6; }
 .db-todo-form select, .db-todo-form .db-text-input { font-size: 12px; }
 .db-todo-check { display: flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.6; cursor: pointer; }
@@ -12947,6 +13726,31 @@ function rankModels(items: ModelChoice[], rawQuery: string): ModelChoice[] {
 }
 
 /**
+ * Rank workspaces for the todo editor's searchable picker.
+ *
+ * The display name and the path are both fuzzy keys, using the same in-order
+ * scoring as the task search: a partial name like 「前骨」 still finds
+ * 「前端骨架」, while typing part of a path finds workspaces whose title does not
+ * contain it. Ties keep the Host's catalog order.
+ * @param items - workspaces in catalog order.
+ * @param rawQuery - what the user typed into the picker's search field.
+ * @returns matching workspaces, best first; the input itself for an empty query.
+ */
+function rankWorkspaces(items: WorkspaceRow[], rawQuery: string): WorkspaceRow[] {
+  const query = rawQuery.trim()
+  if (query.length === 0) return items
+  return items
+    .map((item, index) => ({
+      item,
+      index,
+      score: Math.max(fuzzyScore(workspaceLabel(item), query), fuzzyScore(item.path, query)),
+    }))
+    .filter(entry => entry.score >= 0)
+    .sort((left, right) => right.score - left.score || left.index - right.index)
+    .map(entry => entry.item)
+}
+
+/**
  * A picker popup laid over the composer's control row.
  *
  * It keeps its own box instead of the browser's native `<select>` menu: the
@@ -12994,8 +13798,10 @@ function ControlPicker(props: {
       if (popup.current?.contains(target) === true) return
       onOpenChange(false)
     }
-    document.addEventListener('mousedown', onDown)
-    return () => { document.removeEventListener('mousedown', onDown) }
+    // Capture: a modal stops mousedown in its React bubble handler so clicks on
+    // blank space inside the modal still reach an open picker here.
+    document.addEventListener('mousedown', onDown, true)
+    return () => { document.removeEventListener('mousedown', onDown, true) }
   }, [open, onOpenChange])
 
   // A closed popup forgets where it was: on the next open the first frame must
@@ -13102,6 +13908,8 @@ function ControlPicker(props: {
 function PickerOption(props: {
   active: boolean
   title: string
+  /** Stable option value for scripted picking and tests; never shown. */
+  value?: string
   /** Provider-authored badge shown after the title, as the native menu row does. */
   badge?: ResolvedModelBadge
   meta?: string
@@ -13109,12 +13917,13 @@ function PickerOption(props: {
   onPick: () => void
   onFocus?: () => void
 }) {
-  const { active, title, badge, meta, description, onPick, onFocus } = props
+  const { active, title, value, badge, meta, description, onPick, onFocus } = props
   return (
     <button
       type="button"
       role="option"
       aria-selected={active}
+      data-value={value}
       className={`db-popup-row${active ? ' is-active' : ''}`}
       title={description ?? title}
       onFocus={onFocus}
@@ -14110,10 +14919,12 @@ function ZoneHead(props: {
 }
 
 /**
- * Workspace cards above the feed: one card per workspace, click to target it.
+ * Workspace cards above the feed: one card per workspace.
  *
- * The section collapses to its header and remembers that choice; only the
- * composer consumes the selection, so the feed keeps showing every workspace.
+ * Clicking a card toggles its workspace in the task feed's multi-select filter
+ * (the union of selected workspaces). The little target icon on the card's
+ * left is the separate dispatch-target control; the two states do not touch
+ * each other. The section collapses to its header and remembers that choice.
  * A workspace with a running task wears a red ring that travels around its
  * edge, so "where is work happening" is visible without reading any card.
  */
@@ -14123,11 +14934,15 @@ function WorkspaceZone(props: {
   sessions: SessionList
   statuses: Map<string, any>
   collapsed: boolean
-  selectedId: string | null
+  /** Workspaces currently filtered into the task feed. */
+  filterIds: readonly string[]
+  /** Workspace the composer dispatches to. */
+  targetId: string | null
   query: string
   onQuery: (value: string) => void
   onToggle: () => void
-  onSelect: (workspaceId: string | null) => void
+  onTarget: (workspaceId: string | null) => void
+  onToggleFilter: (workspaceId: string) => void
   /** Attached directories per workspace main path. */
   roots: Record<string, WorkspaceRoot[]>
   /** Whether the directory controls may show at all. */
@@ -14137,7 +14952,7 @@ function WorkspaceZone(props: {
   onAction: (kind: 'rename' | 'roots' | 'remove', workspace: WorkspaceRow) => void
 }) {
   const {
-    t, workspaces, sessions, statuses, collapsed, selectedId, query, onQuery, onToggle, onSelect,
+    t, workspaces, sessions, statuses, collapsed, filterIds, targetId, query, onQuery, onToggle, onTarget, onToggleFilter,
     roots, rootsSupported, onCreate, onManage, onAction,
   } = props
   const [menu, setMenu] = useState<{ workspace: WorkspaceRow; left: number; top: number } | null>(null)
@@ -14200,21 +15015,50 @@ function WorkspaceZone(props: {
                   return context ? Math.max(max, context.percent) : max
                 }, 0)
                 const label = workspaceLabel(workspace)
-                const selected = workspace.workspaceId === selectedId
+                const selected = filterIds.includes(workspace.workspaceId)
+                const targeted = workspace.workspaceId === targetId
                 const dirs = roots[workspace.path] ?? []
                 const dirTitle = dirs
                   .map(entry => `${entry.path}${entry.mode === 'ro' ? t('wsRootRo') : ''}`)
                   .join('\n')
                 return (
-                  <div key={workspace.workspaceId} className={`db-ws-cell${selected ? ' is-selected' : ''}`}>
-                    <button
-                      type="button"
+                  <div key={workspace.workspaceId} className={`db-ws-cell${selected ? ' is-selected' : ''}${targeted ? ' is-target' : ''}`}>
+                    <div
+                      role="button"
+                      tabIndex={0}
                       className={`db-ws-card${selected ? ' is-selected' : ''}${running > 0 ? ' is-busy' : ''}`}
+                      data-workspace-id={workspace.workspaceId}
                       aria-pressed={selected}
                       title={workspace.path}
-                      onClick={() => onSelect(selected ? null : workspace.workspaceId)}
+                      onClick={() => onToggleFilter(workspace.workspaceId)}
+                      onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) return
+                        if (event.repeat) return
+                        if (event.key !== 'Enter' && event.key !== ' ') return
+                        event.preventDefault()
+                        onToggleFilter(workspace.workspaceId)
+                      }}
                     >
                       <span className="db-ws-head">
+                        <button
+                          type="button"
+                          className={`db-ws-target${targeted ? ' is-target' : ''}`}
+                          data-db="ws-target-toggle"
+                          aria-pressed={targeted}
+                          aria-label={targeted ? t('wsTargetClear') : t('wsTargetSet')}
+                          title={targeted ? t('wsTargetClear') : t('wsTargetSet')}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            onTarget(targeted ? null : workspace.workspaceId)
+                          }}
+                          onKeyDown={event => event.stopPropagation()}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                            <circle cx="12" cy="12" r="6.5" />
+                            <circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" />
+                            <path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3" />
+                          </svg>
+                        </button>
                         <span className="db-ws-avatar" aria-hidden>{workspaceInitial(label)}</span>
                         <span className="db-ws-name">{label}</span>
                         <span className="db-spacer" />
@@ -14236,7 +15080,7 @@ function WorkspaceZone(props: {
                         </span>
                         <span>{maxPercent > 0 ? `${maxPercent}%` : '—'}</span>
                       </span>
-                    </button>
+                    </div>
                     <button
                       type="button"
                       className="db-ws-more"
@@ -16500,7 +17344,7 @@ function ThreadCard(props: {
                 aria-expanded={allTurns}
                 onClick={() => setAllTurns(value => !value)}
               >
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
                   {allTurns
                     ? <path d="m7 15 5-5 5 5 M 7 20 l 5-5 5 5" />
                     : <path d="m7 9 5 5 5-5 M 7 4 l 5 5 5-5" />}
@@ -19879,6 +20723,647 @@ function StatusFilterPicker(props: { t: Locale; value: StatusFilter; onChange: (
   )
 }
 
+/** One status block of the workspace filter: its bucket and the workspaces in it. */
+interface WorkspaceTagGroup {
+  status: WorkspaceTagState
+  workspaces: WorkspaceRow[]
+}
+
+/** One ordered workspace tag: the workspace row and the state its tag shows. */
+interface WorkspaceTagEntry {
+  workspace: WorkspaceRow
+  status: WorkspaceTagState
+}
+
+/**
+ * Caption of one workspace status bucket, in the tag strip and its dropdown.
+ * @param status - the bucket.
+ * @param t - locale lookup.
+ * @returns the localized block name.
+ */
+function workspaceTagLabel(status: WorkspaceTagState, t: Locale): string {
+  if (status === 'needs-input') return t('workspaceTagNeedsInput')
+  if (status === 'running') return t('workspaceTagRunning')
+  if (status === 'failed') return t('workspaceTagFailed')
+  if (status === 'done') return t('workspaceTagDone')
+  if (status === 'idle') return t('workspaceTagIdle')
+  return t('workspaceTagStopped')
+}
+
+/** Status-dot class of a workspace bucket; same palette as the task cards. */
+function workspaceTagDotClass(status: WorkspaceTagState): string {
+  if (status === 'needs-input') return 'is-warn'
+  if (status === 'running') return 'is-running'
+  if (status === 'failed') return 'is-error'
+  if (status === 'done') return 'is-ok'
+  return ''
+}
+
+/**
+ * One workspace tag in the status strip or its dropdown.
+ *
+ * Colour tells the workspace's highest task status; clicking toggles the
+ * workspace in the same multi-select filter the workspace cards use.
+ */
+function WorkspaceStatusTag(props: {
+  t: Locale
+  workspace: WorkspaceRow
+  status: WorkspaceTagState
+  selected: boolean
+  where: 'strip' | 'panel' | 'order'
+  onToggle: () => void
+}) {
+  const { t, workspace, status, selected, where, onToggle } = props
+  const label = workspaceLabel(workspace)
+  const className = `db-wstag is-${status}${selected ? ' is-selected' : ''}${where === 'panel' ? ' is-panel' : ''}${where === 'order' ? ' is-order' : ''}`
+  const db = where === 'order' ? 'ws-order-tag' : where === 'panel' ? 'ws-filter-tag' : 'workspace-status-tag'
+  return (
+    <button
+      type="button"
+      className={className}
+      data-db={db}
+      data-workspace-id={workspace.workspaceId}
+      data-status={status}
+      aria-pressed={selected}
+      title={`${label} · ${workspaceTagLabel(status, t)}`}
+      onClick={onToggle}
+    >
+      <span className={`db-dot ${workspaceTagDotClass(status)}`} aria-hidden />
+      <span className="db-wstag-name">{label}</span>
+      {status === 'stopped' ? <span className="db-wstag-state" aria-hidden>{t('workspaceTagStopped')}</span> : null}
+      <span className="db-wstag-check" aria-hidden>✓</span>
+    </button>
+  )
+}
+
+/** The horizontal scroll state of the always-visible workspace tag row. */
+interface WorkspaceTagScrollState {
+  overflow: boolean
+  max: number
+  left: number
+  clientWidth: number
+  scrollWidth: number
+}
+
+const EMPTY_WORKSPACE_TAG_SCROLL: WorkspaceTagScrollState = {
+  overflow: false,
+  max: 0,
+  left: 0,
+  clientWidth: 0,
+  scrollWidth: 0,
+}
+
+/** Read the tag row's horizontal scroll geometry after a scroll or resize. */
+function readWorkspaceTagScroll(node: HTMLElement): WorkspaceTagScrollState {
+  const max = Math.max(0, Math.round(node.scrollWidth - node.clientWidth))
+  return {
+    overflow: max > 0,
+    max,
+    left: Math.max(0, Math.min(max, Math.round(node.scrollLeft))),
+    clientWidth: node.clientWidth,
+    scrollWidth: node.scrollWidth,
+  }
+}
+
+/** Width of the tiny scroll thumb; at least 20px so its drag target stays usable. */
+function workspaceTagThumbWidth(scroll: WorkspaceTagScrollState): number {
+  if (!scroll.overflow || scroll.clientWidth <= 0) return 0
+  return Math.min(
+    scroll.clientWidth,
+    Math.max(20, Math.round(scroll.clientWidth * scroll.clientWidth / Math.max(1, scroll.scrollWidth))),
+  )
+}
+
+/**
+ * Status tag strip beside the task layout tabs.
+ *
+ * The strip is always on screen and shows every workspace, not only those
+ * selected in the card filter: a flat row of tags coloured by each workspace's
+ * highest unfiled-task status, two global controls (全选 / 清空), and a ▾ that
+ * is always present and opens the grouped, scrollable panel. Without a manual
+ * order the tags sort by recent use and use frequency; the panel's all-tag
+ * module drags them into a manual order that replaces that default.
+ * Every control edits the same workspace filter as the workspace cards. The
+ * stats come from all unfiled tasks, never from the search/status subset.
+ * The tag row can be dragged wider (remembered, 200px floor, capped by the
+ * title bar's spare room); an overflowing row keeps a slim scrollbar beneath
+ * the chips instead of covering them.
+ */
+function WorkspaceStatusStrip(props: {
+  t: Locale
+  orderedTags: readonly WorkspaceTagEntry[]
+  groups: readonly WorkspaceTagGroup[]
+  filterIds: readonly string[]
+  tagWidth?: number
+  manualOrder?: readonly string[]
+  onToggle: (workspaceId: string) => void
+  onSetFilter: (ids: readonly string[]) => void
+  onTagWidth: (width: number) => void
+  onReorder: (ids: readonly string[]) => void
+  onResetOrder: () => void
+}) {
+  const { t, orderedTags, groups, filterIds, tagWidth, manualOrder, onToggle, onSetFilter, onTagWidth, onReorder, onResetOrder } = props
+  const [open, setOpen] = useState(false)
+  const root = useRef<HTMLSpanElement | null>(null)
+  const tagBoxRef = useRef<HTMLSpanElement | null>(null)
+  const tagsRef = useRef<HTMLSpanElement | null>(null)
+  const tagsId = React.useId()
+  const allIds = useMemo(
+    () => orderedTags.map(entry => entry.workspace.workspaceId),
+    [orderedTags],
+  )
+  const filterSet = useMemo(() => new Set(filterIds), [filterIds])
+  const selectedCount = allIds.reduce((count, id) => count + (filterSet.has(id) ? 1 : 0), 0)
+  const allSelected = allIds.length > 0 && selectedCount === allIds.length
+  const noSelection = selectedCount === 0
+  const manualActive = manualOrder !== undefined && manualOrder.length > 0
+  const [orderDrag, setOrderDrag] = useState<{ id: string; overId: string | null; after: boolean } | null>(null)
+
+  const [tagScroll, setTagScroll] = useState<WorkspaceTagScrollState>(EMPTY_WORKSPACE_TAG_SCROLL)
+  const [tagMax, setTagMax] = useState<number | null>(null)
+  const [draftWidth, setDraftWidth] = useState<number | undefined>(tagWidth)
+  const [resizing, setResizing] = useState(false)
+  const [layoutTick, setLayoutTick] = useState(0)
+  const draftWidthRef = useRef(draftWidth)
+  draftWidthRef.current = draftWidth
+  const onTagWidthRef = useRef(onTagWidth)
+  onTagWidthRef.current = onTagWidth
+  const resizeRef = useRef<{ startX: number; startWidth: number; max: number } | null>(null)
+  const scrollDragRef = useRef<{ startX: number; startLeft: number; max: number; travel: number } | null>(null)
+  const clampedWidth = draftWidth === undefined
+    ? undefined
+    : clampWorkspaceTagWidth(draftWidth, tagMax ?? WORKSPACE_TAG_MAX_WIDTH)
+  const shownWidth = clampedWidth ?? (tagScroll.clientWidth > 0 ? tagScroll.clientWidth : undefined)
+  const thumbWidth = workspaceTagThumbWidth(tagScroll)
+  const thumbLeft = tagScroll.max > 0
+    ? Math.round(tagScroll.left / tagScroll.max * Math.max(0, tagScroll.clientWidth - thumbWidth))
+    : 0
+
+  /**
+   * Measure the most this tag row can grow without pushing the task title
+   * bar's right-hand controls. Read the flex spacer with the row at its 200px
+   * floor: if the remembered width is already too wide (a wider window was
+   * used before), the spacer alone has no room to measure from.
+   */
+  const measureTagRoom = (): number => {
+    const box = tagBoxRef.current
+    const tags = tagsRef.current
+    if (box === null || tags === null) return WORKSPACE_TAG_MAX_WIDTH
+    const head = box.closest('.db-zone-head')
+    if (head === null) return WORKSPACE_TAG_MAX_WIDTH
+    const spacer = Array.from(head.children)
+      .find(child => child.classList.contains('db-spacer')) as HTMLElement | undefined
+    if (spacer === undefined) return WORKSPACE_TAG_MAX_WIDTH
+    const savedWidth = box.style.width
+    box.style.width = `${WORKSPACE_TAG_MIN_WIDTH}px`
+    const room = box.getBoundingClientRect().width + spacer.getBoundingClientRect().width
+    box.style.width = savedWidth
+    return clampWorkspaceTagWidth(room, WORKSPACE_TAG_MAX_WIDTH)
+  }
+
+  const sameTagScroll = (left: WorkspaceTagScrollState, right: WorkspaceTagScrollState): boolean => (
+    left.overflow === right.overflow
+    && left.max === right.max
+    && left.left === right.left
+    && left.clientWidth === right.clientWidth
+    && left.scrollWidth === right.scrollWidth
+  )
+
+  /** Sync the custom bar from the real scroll viewport. */
+  const syncTagScroll = (): void => {
+    const node = tagsRef.current
+    if (node === null) return
+    const next = readWorkspaceTagScroll(node)
+    setTagScroll(previous => sameTagScroll(previous, next) ? previous : next)
+  }
+
+  useLayoutEffect(() => {
+    const tags = tagsRef.current
+    if (tags === null) return
+    const nextMax = measureTagRoom()
+    setTagMax(previous => previous === nextMax ? previous : nextMax)
+    const nextScroll = readWorkspaceTagScroll(tags)
+    setTagScroll(previous => sameTagScroll(previous, nextScroll) ? previous : nextScroll)
+  }, [groups, filterIds, clampedWidth, tagMax, layoutTick])
+
+  useEffect(() => {
+    const bump = (): void => setLayoutTick(value => value + 1)
+    window.addEventListener('resize', bump)
+    const head = root.current?.closest('.db-zone-head') ?? null
+    let observer: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined' && head !== null) {
+      observer = new ResizeObserver(bump)
+      observer.observe(head)
+    }
+    return () => {
+      window.removeEventListener('resize', bump)
+      observer?.disconnect()
+    }
+  }, [])
+
+  useEffect(() => { setDraftWidth(tagWidth) }, [tagWidth])
+
+  useEffect(() => () => {
+    if (resizeRef.current === null) return
+    resizeRef.current = null
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    if (draftWidthRef.current !== undefined) onTagWidthRef.current(draftWidthRef.current)
+  }, [])
+
+  const beginResize = (event: React.PointerEvent<HTMLSpanElement>): void => {
+    if (event.button !== 0) return
+    const tags = tagsRef.current
+    if (tags === null) return
+    event.preventDefault()
+    const max = measureTagRoom()
+    const startWidth = clampWorkspaceTagWidth(tags.getBoundingClientRect().width, max)
+    resizeRef.current = { startX: event.clientX, startWidth, max }
+    draftWidthRef.current = startWidth
+    setDraftWidth(startWidth)
+    setResizing(true)
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* jsdom has no capture */ }
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+  }
+
+  const moveResize = (event: React.PointerEvent<HTMLSpanElement>): void => {
+    const drag = resizeRef.current
+    if (drag === null) return
+    const next = clampWorkspaceTagWidth(drag.startWidth + (event.clientX - drag.startX), drag.max)
+    if (next === draftWidthRef.current) return
+    draftWidthRef.current = next
+    setDraftWidth(next)
+  }
+
+  const endResize = (): void => {
+    if (resizeRef.current === null) return
+    resizeRef.current = null
+    setResizing(false)
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    if (draftWidthRef.current !== undefined) onTagWidthRef.current(draftWidthRef.current)
+  }
+
+  const onResizeKeyDown = (event: React.KeyboardEvent<HTMLSpanElement>): void => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    event.preventDefault()
+    const step = event.shiftKey ? 40 : 10
+    const current = shownWidth ?? WORKSPACE_TAG_MIN_WIDTH
+    const next = clampWorkspaceTagWidth(current + (event.key === 'ArrowRight' ? step : -step), measureTagRoom())
+    draftWidthRef.current = next
+    setDraftWidth(next)
+    onTagWidthRef.current(next)
+  }
+
+  const beginScrollDrag = (event: React.PointerEvent<HTMLSpanElement>): void => {
+    if (event.button !== 0) return
+    const node = tagsRef.current
+    if (node === null) return
+    event.preventDefault()
+    const thumb = workspaceTagThumbWidth(tagScroll)
+    const travel = Math.max(0, tagScroll.clientWidth - thumb)
+    if (travel <= 0) return
+    const clickedThumb = event.target instanceof Element
+      && event.target.classList.contains('db-wsstrip-scroll-thumb')
+    if (!clickedThumb) {
+      const rect = event.currentTarget.getBoundingClientRect()
+      const ratio = (event.clientX - rect.left - thumb / 2) / travel
+      node.scrollLeft = Math.max(0, Math.min(tagScroll.max, ratio * tagScroll.max))
+    }
+    scrollDragRef.current = { startX: event.clientX, startLeft: node.scrollLeft, max: tagScroll.max, travel }
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* jsdom has no capture */ }
+  }
+
+  const moveScrollDrag = (event: React.PointerEvent<HTMLSpanElement>): void => {
+    const drag = scrollDragRef.current
+    const node = tagsRef.current
+    if (drag === null || node === null) return
+    node.scrollLeft = drag.startLeft + (event.clientX - drag.startX) * (drag.max / drag.travel)
+    syncTagScroll()
+  }
+
+  const endScrollDrag = (): void => { scrollDragRef.current = null }
+
+  const onScrollKeyDown = (event: React.KeyboardEvent<HTMLSpanElement>): void => {
+    const node = tagsRef.current
+    if (node === null) return
+    const max = Math.max(0, node.scrollWidth - node.clientWidth)
+    let next: number | null = null
+    if (event.key === 'ArrowLeft') next = node.scrollLeft - 24
+    else if (event.key === 'ArrowRight') next = node.scrollLeft + 24
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = max
+    else if (event.key === 'PageUp') next = node.scrollLeft - Math.max(24, node.clientWidth * 0.8)
+    else if (event.key === 'PageDown') next = node.scrollLeft + Math.max(24, node.clientWidth * 0.8)
+    if (next === null) return
+    event.preventDefault()
+    node.scrollLeft = Math.max(0, Math.min(max, next))
+    syncTagScroll()
+  }
+
+  useEffect(() => {
+    if (!open) return undefined
+    const onDown = (event: MouseEvent): void => {
+      const target = event.target
+      if (target instanceof Node && root.current?.contains(target) === true) return
+      setOpen(false)
+    }
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  /** Start dragging one all-workspaces row by its grip. */
+  const beginOrderDrag = (event: React.DragEvent<HTMLElement>, id: string): void => {
+    try {
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', id)
+    } catch {
+      // A synthetic drag may not carry a DataTransfer; the drag state below is
+      // what actually decides the move.
+    }
+    setOrderDrag({ id, overId: null, after: false })
+  }
+
+  /** Decide before/after from the halfway line of the hovered row. */
+  const orderDropAfter = (event: React.DragEvent<HTMLElement>): boolean => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    return event.clientY >= rect.top + rect.height / 2
+  }
+
+  const overOrderRow = (event: React.DragEvent<HTMLDivElement>, id: string): void => {
+    if (orderDrag === null || orderDrag.id === id) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    const after = orderDropAfter(event)
+    if (orderDrag.overId === id && orderDrag.after === after) return
+    setOrderDrag({ ...orderDrag, overId: id, after })
+  }
+
+  const dropOrderRow = (event: React.DragEvent<HTMLDivElement>, id: string): void => {
+    if (orderDrag === null || orderDrag.id === id) return
+    event.preventDefault()
+    const after = orderDrag.overId === id ? orderDrag.after : orderDropAfter(event)
+    onReorder(moveWorkspaceTag(allIds, orderDrag.id, id, after))
+    setOrderDrag(null)
+  }
+
+  return (
+    <span className={`db-wsstrip${open ? ' is-open' : ''}${resizing ? ' is-resizing' : ''}`} data-db="workspace-status-strip" ref={root}>
+      <span className="db-wsstrip-label">{t('workspacesZone')}</span>
+      <span
+        className="db-wsstrip-tagbox"
+        ref={tagBoxRef}
+        style={clampedWidth === undefined ? undefined : { width: `${clampedWidth}px`, maxWidth: `${clampedWidth}px` }}
+      >
+        <span className="db-wsstrip-tags" id={tagsId} ref={tagsRef} onScroll={syncTagScroll}>
+          {orderedTags.length === 0 ? (
+            <span className="db-wsstrip-empty">{t('workspaceTagEmpty')}</span>
+          ) : orderedTags.map(entry => (
+            <WorkspaceStatusTag
+              key={`strip:${entry.workspace.workspaceId}`}
+              t={t}
+              workspace={entry.workspace}
+              status={entry.status}
+              selected={filterSet.has(entry.workspace.workspaceId)}
+              where="strip"
+              onToggle={() => onToggle(entry.workspace.workspaceId)}
+            />
+          ))}
+        </span>
+        {tagScroll.overflow ? (
+          <span
+            className="db-wsstrip-scroll"
+            role="scrollbar"
+            aria-orientation="horizontal"
+            aria-label={t('wsFilterScroll')}
+            aria-controls={tagsId}
+            aria-valuemin={0}
+            aria-valuemax={tagScroll.max}
+            aria-valuenow={tagScroll.left}
+            tabIndex={0}
+            onPointerDown={beginScrollDrag}
+            onPointerMove={moveScrollDrag}
+            onPointerUp={endScrollDrag}
+            onPointerCancel={endScrollDrag}
+            onKeyDown={onScrollKeyDown}
+          >
+            <span
+              className="db-wsstrip-scroll-thumb"
+              aria-hidden
+              style={{ width: `${thumbWidth}px`, transform: `translateX(${thumbLeft}px)` }}
+            />
+          </span>
+        ) : null}
+      </span>
+      <span
+        className="db-wsstrip-resize"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={t('wsFilterResize')}
+        title={t('wsFilterResize')}
+        aria-controls={tagsId}
+        aria-valuemin={WORKSPACE_TAG_MIN_WIDTH}
+        aria-valuemax={tagMax ?? WORKSPACE_TAG_MAX_WIDTH}
+        aria-valuenow={shownWidth === undefined ? undefined : Math.round(shownWidth)}
+        tabIndex={0}
+        onPointerDown={beginResize}
+        onPointerMove={moveResize}
+        onPointerUp={endResize}
+        onPointerCancel={endResize}
+        onKeyDown={onResizeKeyDown}
+      />
+      <span className="db-wsstrip-rule" aria-hidden />
+      <button
+        type="button"
+        className="db-wsstrip-btn"
+        data-db="ws-filter-all"
+        disabled={allSelected || allIds.length === 0}
+        onClick={() => onSetFilter(allIds)}
+      >{t('wsFilterAll')}</button>
+      <button
+        type="button"
+        className="db-wsstrip-btn"
+        data-db="ws-filter-clear"
+        disabled={noSelection}
+        onClick={() => onSetFilter([])}
+      >{t('wsFilterClear')}</button>
+      <span className="db-wsstrip-morewrap">
+        <button
+          type="button"
+          className="db-wsstrip-more"
+          data-db="ws-filter-more"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-label={`${t('wsFilterPanel')} · ${selectedCount}/${allIds.length}`}
+          title={t('wsFilterPanelHint')}
+          onClick={() => setOpen(value => !value)}
+        >
+          <span className="db-wsstrip-count" aria-hidden>{selectedCount}/{allIds.length}</span>
+          <svg className="db-wsstrip-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <path d="m2.5 4.5 3.5 3.5 3.5-3.5" />
+          </svg>
+        </button>
+        {open ? (
+          <div className="db-wsdrop" role="dialog" aria-label={t('wsFilterPanel')} data-db="ws-filter-panel">
+            <header className="db-wsdrop-headbar">
+              <span className="db-wsdrop-headtitle">{t('wsFilterPanelTitle')}</span>
+              <span className="db-wsdrop-headsub">{t('wsFilterPanelSub')}</span>
+              <button
+                type="button"
+                className="db-wsdrop-close"
+                aria-label={t('close')}
+                onClick={() => setOpen(false)}
+              >
+                <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden>
+                  <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" />
+                </svg>
+              </button>
+            </header>
+            <div className="db-wsdrop-scroll">
+              {orderedTags.length > 0 ? (
+                <section className="db-wsorder" data-db="ws-order-module" aria-label={t('wsOrderTitle')}>
+                  <header className="db-wsorder-head">
+                    <span className="db-wsorder-title">{t('wsOrderTitle')}</span>
+                    <span className="db-wsorder-count">{orderedTags.length}</span>
+                    <span className="db-spacer" />
+                    {manualActive ? (
+                      <button
+                        type="button"
+                        className="db-wsdrop-act"
+                        data-db="ws-order-reset"
+                        title={t('wsOrderResetHint')}
+                        onClick={onResetOrder}
+                      >{t('wsOrderReset')}</button>
+                    ) : null}
+                  </header>
+                  <p className="db-wsorder-hint">{manualActive ? t('wsOrderManualHint') : t('wsOrderHint')}</p>
+                  <ol className="db-wsorder-list">
+                    {orderedTags.map(entry => {
+                      const id = entry.workspace.workspaceId
+                      const dragging = orderDrag?.id === id
+                      const drop = orderDrag?.overId === id
+                        ? (orderDrag.after ? ' is-drop-after' : ' is-drop-before')
+                        : ''
+                      return (
+                        <li
+                          key={`order:${id}`}
+                          className={`db-wsorder-row${dragging ? ' is-dragging' : ''}${drop}`}
+                          data-db="ws-order-row"
+                          data-workspace-id={id}
+                          onDragOver={event => overOrderRow(event, id)}
+                          onDrop={event => dropOrderRow(event, id)}
+                        >
+                          <span
+                            className="db-wsorder-grip"
+                            role="img"
+                            aria-label={t('wsOrderDrag')}
+                            title={t('wsOrderDrag')}
+                            draggable
+                            onDragStart={event => beginOrderDrag(event, id)}
+                            onDragEnd={() => setOrderDrag(null)}
+                          >
+                            <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden>
+                              <circle cx="2.5" cy="2.5" r="1.3" /><circle cx="7.5" cy="2.5" r="1.3" />
+                              <circle cx="2.5" cy="7" r="1.3" /><circle cx="7.5" cy="7" r="1.3" />
+                              <circle cx="2.5" cy="11.5" r="1.3" /><circle cx="7.5" cy="11.5" r="1.3" />
+                            </svg>
+                          </span>
+                          <WorkspaceStatusTag
+                            t={t}
+                            workspace={entry.workspace}
+                            status={entry.status}
+                            selected={filterSet.has(id)}
+                            where="order"
+                            onToggle={() => onToggle(id)}
+                          />
+                        </li>
+                      )
+                    })}
+                  </ol>
+                </section>
+              ) : null}
+              {groups.length === 0 ? (
+                <div className="db-wsdrop-empty">{t('workspaceTagEmpty')}</div>
+              ) : groups.map(group => {
+                const ids = group.workspaces.map(workspace => workspace.workspaceId)
+                const selectedInGroup = ids.reduce((count, id) => count + (filterSet.has(id) ? 1 : 0), 0)
+                return (
+                  <section
+                    key={group.status}
+                    className="db-wsdrop-group"
+                    data-db="ws-filter-group"
+                    data-status={group.status}
+                  >
+                    <header className="db-wsdrop-head">
+                      <span className={`db-wsdrop-title is-${group.status}`}>
+                        <span className={`db-dot ${workspaceTagDotClass(group.status)}`} aria-hidden />
+                        {workspaceTagLabel(group.status, t)}
+                        <span className="db-wsdrop-count">{group.workspaces.length}</span>
+                      </span>
+                      <span className="db-spacer" />
+                      <button
+                        type="button"
+                        className="db-wsdrop-act"
+                        data-db="ws-group-all"
+                        disabled={selectedInGroup === ids.length && selectedCount === ids.length}
+                        onClick={() => onSetFilter(ids)}
+                      >{t('wsFilterAll')}</button>
+                      <button
+                        type="button"
+                        className="db-wsdrop-act"
+                        data-db="ws-group-clear"
+                        disabled={selectedInGroup === 0}
+                        onClick={() => onSetFilter(removeWorkspaceFilterIds(filterIds, ids))}
+                      >{t('wsFilterClear')}</button>
+                    </header>
+                    <div className="db-wsdrop-list">
+                      {group.workspaces.map(workspace => (
+                        <WorkspaceStatusTag
+                          key={`panel:${workspace.workspaceId}`}
+                          t={t}
+                          workspace={workspace}
+                          status={group.status}
+                          selected={filterSet.has(workspace.workspaceId)}
+                          where="panel"
+                          onToggle={() => onToggle(workspace.workspaceId)}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )
+              })}
+            </div>
+            <footer className="db-wsdrop-foot">
+              <span className="db-wsdrop-total">{t('wsFilterSelected', { selected: selectedCount, total: allIds.length })}</span>
+              <span className="db-spacer" />
+              <button
+                type="button"
+                className="db-wsdrop-footbtn"
+                data-db="ws-filter-foot-all"
+                disabled={allSelected || allIds.length === 0}
+                onClick={() => onSetFilter(allIds)}
+              >{t('wsFilterAll')}</button>
+              <button
+                type="button"
+                className="db-wsdrop-footbtn"
+                data-db="ws-filter-foot-clear"
+                disabled={noSelection}
+                onClick={() => onSetFilter([])}
+              >{t('wsFilterClear')}</button>
+            </footer>
+          </div>
+        ) : null}
+      </span>
+    </span>
+  )
+}
+
 // ---------------------------------------------------------------------------
 // Workspace management (create, rename, attached directories, remove)
 // ---------------------------------------------------------------------------
@@ -21005,6 +22490,9 @@ function TodoCard(props: {
   )
 }
 
+/** The five native-looking selects in the todo editor, all using ControlPicker. */
+type TodoPickerName = 'workspace' | 'model' | 'effort' | 'agent' | 'permission'
+
 /** The add / edit form for one todo. All fields stay in this one dialog. */
 function TodoDialog(props: {
   t: Locale
@@ -21039,12 +22527,74 @@ function TodoDialog(props: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const goalRef = useRef<HTMLTextAreaElement | null>(null)
+  const [openPicker, setOpenPicker] = useState<TodoPickerName | null>(null)
+  const [workspaceQuery, setWorkspaceQuery] = useState('')
+  const [modelQuery, setModelQuery] = useState('')
+  const workspaceSearchRef = useRef<HTMLInputElement | null>(null)
+  const modelSearchRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => { goalRef.current?.focus() }, [])
+  useEffect(() => {
+    if (openPicker === 'workspace') workspaceSearchRef.current?.focus()
+    else if (openPicker === 'model') modelSearchRef.current?.focus()
+  }, [openPicker])
 
   const currentModel = models?.find(item => item.value === model)
   const modelOptions = models ?? []
   const effortOptions = currentModel?.efforts ?? []
+  const selectedWorkspace = workspaces.find(item => item.workspaceId === workspaceId)
+  const missingWorkspaceLabel = workspaceId.length > 0 && selectedWorkspace === undefined
+    ? `${todo?.workspacePath ?? workspaceId}（${t('todoWorkspaceUnavailable')}）`
+    : null
+  const workspaceValue = selectedWorkspace !== undefined
+    ? workspaceLabel(selectedWorkspace)
+    : missingWorkspaceLabel ?? t('todoWorkspaceNone')
+  const workspaceQueryText = workspaceQuery.trim()
+  const rankedWorkspaces = rankWorkspaces(workspaces, workspaceQueryText)
+  const defaultWorkspaceMatches = workspaceQueryText.length === 0
+    || fuzzyScore(t('todoWorkspaceNone'), workspaceQueryText) >= 0
+  const missingWorkspaceMatches = missingWorkspaceLabel !== null
+    && (workspaceQueryText.length === 0 || fuzzyScore(missingWorkspaceLabel, workspaceQueryText) >= 0)
+  const workspaceHasOptions = defaultWorkspaceMatches || missingWorkspaceMatches || rankedWorkspaces.length > 0
+
+  const modelValue = currentModel !== undefined
+    ? currentModel.name
+    : model.length > 0 ? `${model}（${t('todoOptionUnavailable')}）` : t('todoDefault')
+  const missingModelLabel = model.length > 0 && currentModel === undefined ? modelValue : null
+  const modelQueryText = modelQuery.trim()
+  const rankedModelOptions = rankModels(modelOptions, modelQueryText)
+  const modelGroups: { id: string; label: string; items: ModelChoice[] }[] = []
+  for (const item of rankedModelOptions) {
+    const last = modelGroups[modelGroups.length - 1]
+    if (last !== undefined && last.id === item.providerId) last.items.push(item)
+    else modelGroups.push({ id: item.providerId, label: item.provider ?? item.providerId, items: [item] })
+  }
+  const defaultModelMatches = modelQueryText.length === 0 || fuzzyScore(t('todoDefault'), modelQueryText) >= 0
+  const missingModelMatches = missingModelLabel !== null
+    && (modelQueryText.length === 0 || fuzzyScore(missingModelLabel, modelQueryText) >= 0)
+  const modelHasOptions = defaultModelMatches || missingModelMatches || rankedModelOptions.length > 0
+
+  const effortValue = effortOptions.find(level => level.id === effort)?.name
+    ?? (effort.length > 0 ? `${effort}（${t('todoOptionUnavailable')}）` : t('todoDefault'))
+  const missingEffort = effort.length > 0 && !effortOptions.some(level => level.id === effort)
+  const agentOptions = agents ?? []
+  const selectedAgent = agentOptions.find(item => item.id === agent)
+  const agentValue = selectedAgent !== undefined
+    ? presetName(t, 'agent', selectedAgent.id, selectedAgent.name)
+    : agent.length > 0 ? `${agent}（${t('todoOptionUnavailable')}）` : t('todoDefault')
+  const missingAgent = agent.length > 0 && selectedAgent === undefined
+  const permissionOptions = permissions ?? []
+  const selectedPermission = permissionOptions.find(item => item.value === permission)
+  const defaultPermissionLabel = permissionDefault.length > 0
+    ? t('todoDefaultWith', { name: presetName(t, 'permission', permissionDefault, permissionDefault) })
+    : t('todoDefault')
+  const permissionValue = permission === ''
+    ? defaultPermissionLabel
+    : selectedPermission !== undefined
+      ? presetName(t, 'permission', selectedPermission.value, selectedPermission.name)
+      : `${permission}（${t('todoOptionUnavailable')}）`
+  const missingPermission = permission.length > 0 && selectedPermission === undefined
+
   const templateId = todo?.policy.report.templateId ?? 'builtin:standard'
   const templateName = findTodoReportTemplate(templateId)?.name ?? templateId
   const autoAvailable = board.getSnapshot().todoAutoAvailable === true
@@ -21169,19 +22719,71 @@ function TodoDialog(props: {
               onChange={event => { setTitle(event.target.value); setError('') }}
             />
           </label>
-          <label className="db-field">
+          <div className="db-field db-todo-picker" data-db="todo-field-workspace">
             <span className="db-field-label">{t('todoFieldWorkspace')}</span>
-            <select data-db="todo-field-workspace" value={workspaceId} onChange={event => { setWorkspaceId(event.target.value); setError('') }}>
-              <option value="">{t('todoWorkspaceNone')}</option>
-              {workspaces.map(item => (
-                <option key={item.workspaceId} value={item.workspaceId}>{workspaceLabel(item)}</option>
-              ))}
-              {workspaceId.length > 0 && !workspaces.some(item => item.workspaceId === workspaceId) ? (
-                <option value={workspaceId}>{todo?.workspacePath ?? workspaceId}（{t('todoWorkspaceUnavailable')}）</option>
-              ) : null}
-            </select>
+            <ControlPicker
+              t={t}
+              label={t('todoFieldWorkspace')}
+              glyph={<FolderGlyph size={12} />}
+              value={workspaceValue}
+              hint={selectedWorkspace?.path ?? todo?.workspacePath}
+              wide
+              hideLabel
+              open={openPicker === 'workspace'}
+              onOpenChange={next => { setOpenPicker(next ? 'workspace' : null); if (next) setWorkspaceQuery('') }}
+            >
+              {close => (
+                <>
+                  <div className="db-popup-search">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+                      <circle cx="11" cy="11" r="6.5" />
+                      <path d="m16 16 4.5 4.5" />
+                    </svg>
+                    <input
+                      ref={workspaceSearchRef}
+                      value={workspaceQuery}
+                      placeholder={t('workspaceSearch')}
+                      aria-label={t('workspaceSearch')}
+                      onChange={event => setWorkspaceQuery(event.target.value)}
+                    />
+                    {workspaceQuery.length > 0 ? (
+                      <button type="button" aria-label={t('searchClear')} onClick={() => { setWorkspaceQuery(''); workspaceSearchRef.current?.focus() }}>×</button>
+                    ) : null}
+                  </div>
+                  <div className="db-popup-list">
+                    {!workspaceHasOptions ? <div className="db-popup-empty">{t('todoWorkspaceSearchEmpty')}</div> : null}
+                    {defaultWorkspaceMatches ? (
+                      <PickerOption
+                        active={workspaceId === ''}
+                        title={t('todoWorkspaceNone')}
+                        value=""
+                        onPick={() => { setWorkspaceId(''); setError(''); close() }}
+                      />
+                    ) : null}
+                    {rankedWorkspaces.map(item => (
+                      <PickerOption
+                        key={item.workspaceId}
+                        active={item.workspaceId === workspaceId}
+                        title={workspaceLabel(item)}
+                        description={item.path}
+                        value={item.workspaceId}
+                        onPick={() => { setWorkspaceId(item.workspaceId); setError(''); close() }}
+                      />
+                    ))}
+                    {missingWorkspaceLabel !== null && missingWorkspaceMatches ? (
+                      <PickerOption
+                        active
+                        title={missingWorkspaceLabel}
+                        value={workspaceId}
+                        onPick={() => { setError(''); close() }}
+                      />
+                    ) : null}
+                  </div>
+                </>
+              )}
+            </ControlPicker>
             <span className="db-field-hint">{t('todoFieldWorkspaceHint')}</span>
-          </label>
+          </div>
         </div>
         <label className="db-field">
           <span className="db-field-label">{t('todoFieldGoal')} <small>{t('todoRequired')}</small></span>
@@ -21307,57 +22909,183 @@ function TodoDialog(props: {
           </div>
         </div>
         <div className="db-todo-form-row">
-          <label className="db-field">
+          <div className="db-field db-todo-picker" data-db="todo-field-model">
             <span className="db-field-label">{t('todoFieldModel')}</span>
-            <select data-db="todo-field-model" value={model} onChange={event => { setModel(event.target.value); setEffort(''); setError('') }}>
-              <option value="">{t('todoDefault')}</option>
-              {modelOptions.map(item => <option key={item.value} value={item.value}>{item.name} ({item.provider})</option>)}
-              {model.length > 0 && !modelOptions.some(item => item.value === model) ? (
-                <option value={model}>{model}（{t('todoOptionUnavailable')}）</option>
-              ) : null}
-            </select>
-          </label>
-          <label className="db-field">
+            <ControlPicker
+              t={t}
+              label={t('todoFieldModel')}
+              glyph={<ModelGlyph size={12} />}
+              value={modelValue}
+              badge={resolvedBadgeOf(currentModel?.badge)}
+              hint={currentModel?.provider}
+              wide
+              hideLabel
+              open={openPicker === 'model'}
+              onOpenChange={next => { setOpenPicker(next ? 'model' : null); if (next) setModelQuery('') }}
+            >
+              {close => (
+                <>
+                  <div className="db-popup-search">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+                      <circle cx="11" cy="11" r="6.5" />
+                      <path d="m16 16 4.5 4.5" />
+                    </svg>
+                    <input
+                      ref={modelSearchRef}
+                      value={modelQuery}
+                      placeholder={t('modelSearch')}
+                      aria-label={t('modelSearch')}
+                      onChange={event => setModelQuery(event.target.value)}
+                    />
+                    {modelQuery.length > 0 ? (
+                      <button type="button" aria-label={t('searchClear')} onClick={() => { setModelQuery(''); modelSearchRef.current?.focus() }}>×</button>
+                    ) : null}
+                  </div>
+                  <div className="db-popup-list">
+                    {!modelHasOptions ? <div className="db-popup-empty">{t('modelSearchEmpty')}</div> : null}
+                    {defaultModelMatches ? (
+                      <PickerOption
+                        active={model === ''}
+                        title={t('todoDefault')}
+                        value=""
+                        onPick={() => { setModel(''); setEffort(''); setError(''); close() }}
+                      />
+                    ) : null}
+                    {modelGroups.map(group => (
+                      <div key={group.id}>
+                        <div className="db-popup-group">{group.label}</div>
+                        {group.items.map(item => (
+                          <PickerOption
+                            key={item.value}
+                            active={item.value === model}
+                            title={item.name}
+                            badge={resolvedBadgeOf(item.badge)}
+                            meta={(item.efforts?.length ?? 0) > 0 ? t('modelHasEffort') : undefined}
+                            value={item.value}
+                            onPick={() => { setModel(item.value); setEffort(''); setError(''); close() }}
+                          />
+                        ))}
+                      </div>
+                    ))}
+                    {missingModelLabel !== null && missingModelMatches ? (
+                      <PickerOption
+                        active
+                        title={missingModelLabel}
+                        value={model}
+                        onPick={() => { setError(''); close() }}
+                      />
+                    ) : null}
+                  </div>
+                </>
+              )}
+            </ControlPicker>
+          </div>
+          <div className="db-field db-todo-picker" data-db="todo-field-effort">
             <span className="db-field-label">{t('todoFieldEffort')}</span>
-            <select data-db="todo-field-effort" value={effort} onChange={event => setEffort(event.target.value)}>
-              <option value="">{t('todoDefault')}</option>
-              {effortOptions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              {effort.length > 0 && !effortOptions.some(item => item.id === effort) ? (
-                <option value={effort}>{effort}（{t('todoOptionUnavailable')}）</option>
-              ) : null}
-            </select>
-          </label>
+            <ControlPicker
+              t={t}
+              label={t('todoFieldEffort')}
+              glyph={<EffortGlyph size={12} />}
+              value={effortValue}
+              hideLabel
+              open={openPicker === 'effort'}
+              onOpenChange={next => setOpenPicker(next ? 'effort' : null)}
+            >
+              {close => (
+                <div className="db-popup-list">
+                  <PickerOption active={effort === ''} title={t('todoDefault')} value="" onPick={() => { setEffort(''); close() }} />
+                  {effortOptions.map(level => (
+                    <PickerOption
+                      key={level.id}
+                      active={level.id === effort}
+                      title={level.name}
+                      description={level.description}
+                      value={level.id}
+                      onPick={() => { setEffort(level.id); close() }}
+                    />
+                  ))}
+                  {missingEffort ? (
+                    <PickerOption active title={`${effort}（${t('todoOptionUnavailable')}）`} value={effort} onPick={close} />
+                  ) : null}
+                </div>
+              )}
+            </ControlPicker>
+          </div>
         </div>
         <div className="db-todo-form-row">
-          <label className="db-field">
+          <div className="db-field db-todo-picker" data-db="todo-field-agent">
             <span className="db-field-label">{t('todoFieldAgent')}</span>
-            <select data-db="todo-field-agent" value={agent} onChange={event => setAgent(event.target.value)}>
-              <option value="">{t('todoDefault')}</option>
-              {(agents ?? []).map(item => <option key={item.id} value={item.id}>{presetName(t, 'agent', item.id, item.name)}{item.isDefault ? `（${t('todoDefaultMark')}）` : ''}</option>)}
-              {agent.length > 0 && !(agents ?? []).some(item => item.id === agent) ? (
-                <option value={agent}>{agent}（{t('todoOptionUnavailable')}）</option>
-              ) : null}
-            </select>
-          </label>
-          <label className="db-field">
-            <span className="db-field-label">{t('todoFieldPermission')}</span>
-            <select
-              data-db="todo-field-permission"
-              value={permission}
-              onChange={event => {
-                setPermission(event.target.value)
-                // Changing the tier invalidates the earlier unattended opt-in.
-                setAllowHigh(false)
-                setError('')
-              }}
+            <ControlPicker
+              t={t}
+              label={t('todoFieldAgent')}
+              glyph={<AgentGlyph size={12} />}
+              value={agentValue}
+              hideLabel
+              open={openPicker === 'agent'}
+              onOpenChange={next => setOpenPicker(next ? 'agent' : null)}
             >
-              <option value="">{permissionDefault.length > 0 ? t('todoDefaultWith', { name: presetName(t, 'permission', permissionDefault, permissionDefault) }) : t('todoDefault')}</option>
-              {(permissions ?? []).map(item => <option key={item.value} value={item.value}>{presetName(t, 'permission', item.value, item.name)}</option>)}
-              {permission.length > 0 && !(permissions ?? []).some(item => item.value === permission) ? (
-                <option value={permission}>{permission}（{t('todoOptionUnavailable')}）</option>
-              ) : null}
-            </select>
-          </label>
+              {close => (
+                <div className="db-popup-list">
+                  <PickerOption active={agent === ''} title={t('todoDefault')} value="" onPick={() => { setAgent(''); close() }} />
+                  {agentOptions.map(item => (
+                    <PickerOption
+                      key={item.id}
+                      active={item.id === agent}
+                      title={presetName(t, 'agent', item.id, item.name)}
+                      description={item.description}
+                      meta={item.isDefault === true ? t('todoDefaultMark') : undefined}
+                      value={item.id}
+                      onPick={() => { setAgent(item.id); close() }}
+                    />
+                  ))}
+                  {missingAgent ? (
+                    <PickerOption active title={`${agent}（${t('todoOptionUnavailable')}）`} value={agent} onPick={close} />
+                  ) : null}
+                </div>
+              )}
+            </ControlPicker>
+          </div>
+          <div className="db-field db-todo-picker" data-db="todo-field-permission">
+            <span className="db-field-label">{t('todoFieldPermission')}</span>
+            <ControlPicker
+              t={t}
+              label={t('todoFieldPermission')}
+              glyph={<ShieldGlyph size={12} />}
+              value={permissionValue}
+              hideLabel
+              open={openPicker === 'permission'}
+              onOpenChange={next => setOpenPicker(next ? 'permission' : null)}
+            >
+              {close => (
+                <div className="db-popup-list">
+                  <PickerOption
+                    active={permission === ''}
+                    title={defaultPermissionLabel}
+                    value=""
+                    onPick={() => { setPermission(''); setAllowHigh(false); setError(''); close() }}
+                  />
+                  {permissionOptions.map(item => (
+                    <PickerOption
+                      key={item.value}
+                      active={item.value === permission}
+                      title={presetName(t, 'permission', item.value, item.name)}
+                      description={item.description}
+                      value={item.value}
+                      onPick={() => { setPermission(item.value); setAllowHigh(false); setError(''); close() }}
+                    />
+                  ))}
+                  {missingPermission ? (
+                    <PickerOption
+                      active
+                      title={`${permission}（${t('todoOptionUnavailable')}）`}
+                      value={permission}
+                      onPick={() => { setAllowHigh(false); setError(''); close() }}
+                    />
+                  ) : null}
+                </div>
+              )}
+            </ControlPicker>
+          </div>
         </div>
         <p className="db-todo-form-note">{t('todoFormNote')}</p>
       </div>
@@ -21537,6 +23265,12 @@ function Panel(props: any) {
   }, [])
 
   const ui = board.getUi()
+  // A dispatch bumps this nonce: drop the task search and put the status
+  // filter back on 全部, so the card it just created is actually visible.
+  useEffect(() => {
+    setTaskQuery('')
+    setStatusFilter('all')
+  }, [snapshot.taskFilterNonce])
   // A new tab borrows the selected workspace's storage partition, so its
   // session matches what the sidebar browser would open in that folder.
   useEffect(() => {
@@ -21550,20 +23284,16 @@ function Panel(props: any) {
   const replyFold = snapshot.replyFold ?? 0
   const repliesFolded = snapshot.repliesFolded === true
   const workspaces: WorkspaceRow[] = workspacesSnapshot?.items ?? []
+  // A workspace removed by someone else must not linger in the filter. Wait
+  // until the list has loaded, or the first paint would wipe a saved filter.
+  const workspacePhase = (workspacesSnapshot as any)?.phase
+  useEffect(() => {
+    if (workspacePhase === 'pending') return
+    board.pruneWorkspaceFilter(workspaces.map((item: WorkspaceRow) => item.workspaceId))
+  }, [board, workspaces, workspacePhase, ui.workspaceFilterIds, ui.workspaceTagOrder])
   const threads = snapshot.threads
   // Filing moves a card out of the feed; the folder strip above keeps it.
   const feedThreads = threads.filter(thread => !thread.filed)
-  // One pass over the feed for the header's tally: a filed card is done with
-  // and never counts, and a card still waiting in the queue reports as running.
-  const tally = { running: 0, waiting: 0, done: 0, failed: 0, stopped: 0 }
-  for (const thread of feedThreads) {
-    const status = threadStatus(thread)
-    if (status === 'queued' || status === 'running') tally.running += 1
-    else if (status === 'needs-input') tally.waiting += 1
-    else if (status === 'done') tally.done += 1
-    else if (status === 'failed') tally.failed += 1
-    else if (status === 'stopped') tally.stopped += 1
-  }
   const settings = board.getSettings()
 
   /** Open the dialog for one workspace action, with the counts its confirmation needs. */
@@ -21588,10 +23318,55 @@ function Panel(props: any) {
     })
   }
 
-  /** Cards the task header's search box and status filter leave visible. */
+  /**
+   * Workspace tag state: all unfiled tasks, independent of the task search
+   * and status filter. A workspace is in exactly one block, chosen by the
+   * highest-priority status any of its tasks has. A workspace with no unfiled
+   * task still gets a tag, in the quiet `idle` block.
+   */
+  const workspaceTagStatus = new Map<string, WorkspaceTagStatus>()
+  for (const thread of feedThreads) {
+    const bucket = workspaceTagBucket(threadStatus(thread))
+    if (bucket === null) continue
+    const merged = pickWorkspaceTagStatus(workspaceTagStatus.get(thread.workspaceId), bucket)
+    if (merged !== undefined) workspaceTagStatus.set(thread.workspaceId, merged)
+  }
+  /**
+   * The tag strip shows every workspace, not just the ones selected in the
+   * card filter or the ones that happen to have a task. Its automatic order
+   * leans on how recently and how often each workspace was used; once the
+   * user drags an order in the dropdown, that order replaces this default.
+   */
+  const workspaceTagUsage = new Map<string, WorkspaceTagUsage>()
+  for (const workspace of workspaces) {
+    let lastUsedAt = 0
+    let uses = 0
+    for (const id of workspace.sessionIds) {
+      const row = sessions.byId[id]
+      if (!row || row.blank) continue
+      uses += 1
+      lastUsedAt = Math.max(lastUsedAt, lastActiveOf(row))
+    }
+    for (const thread of threads) {
+      if (thread.workspaceId === workspace.workspaceId) lastUsedAt = Math.max(lastUsedAt, thread.updatedAt)
+    }
+    workspaceTagUsage.set(workspace.workspaceId, { lastUsedAt, uses })
+  }
+  const workspaceTagOrder = ui.workspaceTagOrder
+  const orderedWorkspaceTags: WorkspaceTagEntry[] = orderWorkspaceTags(workspaces, workspaceTagUsage, Date.now(), workspaceTagOrder)
+    .map(workspace => ({ workspace, status: workspaceTagStatus.get(workspace.workspaceId) ?? 'idle' }))
+  const workspaceTagGroups: WorkspaceTagGroup[] = []
+  for (const status of WORKSPACE_TAG_STATES) {
+    const members = orderedWorkspaceTags.filter(entry => entry.status === status).map(entry => entry.workspace)
+    if (members.length > 0) workspaceTagGroups.push({ status, workspaces: members })
+  }
+
+  const workspaceFilter = new Set(ui.workspaceFilterIds)
+  /** Cards the workspace filter, status filter, and search box leave visible. */
   const visibleThreads = (() => {
     const query = taskQuery.trim()
     return feedThreads.filter(thread => {
+      if (!workspaceFilter.has(thread.workspaceId)) return false
       if (statusFilter !== 'all') {
         const status = threadStatus(thread)
         const matchesStatus = statusFilter === 'running'
@@ -21602,6 +23377,18 @@ function Panel(props: any) {
       return threadMatches(thread, query)
     })
   })()
+  // One pass over what is left visible for the header's tally: a filed card is
+  // done with and never counts, and a card still waiting in the queue reports
+  // as running. It follows the same filters as the list beside it.
+  const tally = { running: 0, waiting: 0, done: 0, failed: 0, stopped: 0 }
+  for (const thread of visibleThreads) {
+    const status = threadStatus(thread)
+    if (status === 'queued' || status === 'running') tally.running += 1
+    else if (status === 'needs-input') tally.waiting += 1
+    else if (status === 'done') tally.done += 1
+    else if (status === 'failed') tally.failed += 1
+    else if (status === 'stopped') tally.stopped += 1
+  }
 
   /** Filed cards grouped by workspace; a workspace folder exists only after its first filing. */
   const folders = useMemo<FolderGroup[]>(() => {
@@ -22027,11 +23814,13 @@ function Panel(props: any) {
             sessions={sessions}
             statuses={statusSnapshot}
             collapsed={ui.workspaceCollapsed}
-            selectedId={ui.selectedWorkspaceId}
+            filterIds={ui.workspaceFilterIds}
+            targetId={ui.selectedWorkspaceId}
             query={workspaceQuery}
             onQuery={setWorkspaceQuery}
             onToggle={() => board.setWorkspaceCollapsed(!ui.workspaceCollapsed)}
-            onSelect={workspaceId => board.selectWorkspace(workspaceId)}
+            onTarget={workspaceId => board.selectWorkspace(workspaceId)}
+            onToggleFilter={workspaceId => board.toggleWorkspaceFilter(workspaceId)}
             roots={snapshot.roots}
             rootsSupported={snapshot.rootsSupported}
             onCreate={() => setWsDialog({ kind: 'create' })}
@@ -22105,6 +23894,19 @@ function Panel(props: any) {
                       </svg>
                     </button>
                   </div>
+                  <WorkspaceStatusStrip
+                    t={t}
+                    orderedTags={orderedWorkspaceTags}
+                    groups={workspaceTagGroups}
+                    filterIds={ui.workspaceFilterIds}
+                    tagWidth={ui.workspaceTagWidth}
+                    manualOrder={ui.workspaceTagOrder}
+                    onToggle={workspaceId => board.toggleWorkspaceFilter(workspaceId)}
+                    onSetFilter={ids => board.setWorkspaceFilter(ids)}
+                    onTagWidth={width => board.setWorkspaceTagWidth(width)}
+                    onReorder={ids => board.setWorkspaceTagOrder(ids)}
+                    onResetOrder={() => board.resetWorkspaceTagOrder()}
+                  />
                 </span>
               )}
             >
@@ -22131,7 +23933,12 @@ function Panel(props: any) {
               {snapshot.error ? <div className="db-error">{snapshot.error}</div> : null}
               {snapshot.storageNotice ? <div className="db-error is-storage">{snapshot.storageNotice}</div> : null}
 
-              {feedThreads.length === 0 ? (
+              {ui.workspaceFilterIds.length === 0 ? (
+                <div className="db-empty is-inline" data-db="workspace-filter-empty">
+                  <strong>{t('workspaceFilterEmptyTitle')}</strong>
+                  <span>{t('workspaceFilterEmptyBody')}</span>
+                </div>
+              ) : feedThreads.length === 0 ? (
                 <div className="db-empty">
                   <strong>{workspaces.length === 0 ? t('emptyWorkspaces') : threads.length === 0 ? t('emptyTitle') : t('emptyFiledTitle')}</strong>
                   {workspaces.length === 0 ? null : <span>{threads.length === 0 ? t('emptyBody') : t('emptyFiledBody')}</span>}
@@ -22139,7 +23946,7 @@ function Panel(props: any) {
               ) : visibleThreads.length === 0 ? (
                 <div className="db-empty is-inline">
                   <strong>{t('searchEmptyTasks')}</strong>
-                  <span>{`「${taskQuery.trim()}」`}</span>
+                  {taskQuery.trim().length > 0 ? <span>{`「${taskQuery.trim()}」`}</span> : null}
                 </div>
               ) : layout === 'grid' ? (
                 <div className="db-feed-grid">{visibleThreads.map(feedItem)}</div>

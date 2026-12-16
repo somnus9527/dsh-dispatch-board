@@ -776,6 +776,19 @@ const ctx = {
             },
           }
         }
+        // The delayed-ending case writes its log after mount; a re-read from
+        // the idle guard must see exactly what the Session stored.
+        if (sessionId === 's-late') {
+          const events = sessionLog(sessionId)
+          return {
+            ok: true,
+            value: {
+              records: events.map(event => ({ type: 'event', event })),
+              hasMore: false,
+              cursor: events.at(-1)?.seq ?? 0,
+            },
+          }
+        }
         const records = [
           { type: 'event', event: { type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: '支付重构：把回调改成分账后再落库' }] } } },
           { type: 'event', event: { type: 'tool/call', seq: 1, data: { name: 'edit', callId: 'c1', arguments: JSON.stringify({ path: '/repo/web-architecture-skeleton/src/pay/callback.ts' }) } } },
@@ -988,7 +1001,18 @@ function interpolate(key, params) {
     needsInputHint: '会话在等你处理，点「打开会话」',
     liveWaiting: '等你回答 · 已等 {elapsed}', pendingContext: '上文',
     mdCopy: '复制', mdCopied: '复制成功', mdCode: '代码块', mdWrap: '自动换行', mdUnwrap: '取消自动换行', mdFootnotes: '脚注',
-    workspacesZone: '工作区', workspacePickHint: '点一张卡片选中', filedZone: '已收纳',
+    workspacesZone: '工作区', workspacePickHint: '点卡片筛选 · 左侧 icon 设派发目标', filedZone: '已收纳',
+    wsTargetSet: '设为派发目标', wsTargetClear: '清除派发目标',
+    workspaceFilterEmptyTitle: '选择工作区查看任务',
+    workspaceFilterEmptyBody: '点上方的工作区卡片，筛选要查看的任务',
+    workspaceTagNeedsInput: '需要确认', workspaceTagRunning: '运行中', workspaceTagFailed: '异常',
+    workspaceTagDone: '已完成', workspaceTagStopped: '已停止', workspaceTagEmpty: '还没有未收纳任务',
+    workspaceTagIdle: '无任务',
+    wsOrderTitle: '全部 workspace', wsOrderHint: '拖动左侧手柄调整顺序',
+    wsOrderManualHint: '手动排序中 · 拖动可继续调整', wsOrderManual: '手动排序',
+    wsOrderReset: '恢复默认排序', wsOrderResetHint: '按最近使用与使用频率自动排序', wsOrderDrag: '拖动排序',
+    wsFilterAll: '全选', wsFilterClear: '清空', wsFilterPanel: '按状态筛选工作区',
+    wsFilterPanelHint: '按状态分块选择要查看任务的工作区',
     filedHint: '完成的任务点「收纳」后归到这里', folderCount: '{n} 个任务',
     folderSummary: '{n} 个任务 · 命中 {matched} 个', folderSearch: '按当时的提示词搜索',
     folderSearchEmpty: '没有匹配的已收纳任务', pagePrev: '上一页', pageNext: '下一页',
@@ -1537,13 +1561,15 @@ const dispatchInto = async (sessionTitle, task) => {
 await render()
 // The board subscribes to the Session UI status 800ms after start.
 await waitFor(() => statusListeners.size > 0, 'board status subscription')
-for (const expected of ['调度台', '前端骨架', 'b2b-web', '批量工作区', '任务都收纳好了', '先选一个工作区']) {
+for (const expected of ['调度台', '前端骨架', 'b2b-web', '批量工作区', '选择工作区查看任务', '先选一个工作区']) {
   expect(text().includes(expected), `missing initial text: ${expected}`)
 }
 expect(!document.querySelector('.db-rail'), 'the left workspace rail should be gone')
 expect(![...document.querySelectorAll('button')].some(node => node.textContent === '删除'), 'the delete action should be gone')
 expect(Boolean(document.querySelector('.db-badge.is-workspace') || document.querySelector('.db-empty')), 'workspace tags should carry their own style')
 expect(document.querySelectorAll('.db-ws-card').length === 3, 'every workspace should have a card')
+expect(text().includes('点卡片筛选 · 左侧 icon 设派发目标'), 'the hint should explain card filtering and the target icon')
+expect(document.querySelectorAll('[data-db="ws-target-toggle"]').length === 3, 'every workspace card should carry its own target icon')
 // With no workspace there is nothing to continue or hand off: the bar shows no
 // control, so the empty continuation picker from the old flow cannot appear.
 expect(!document.querySelector('.db-target-wrap'), 'no target control before a workspace is picked')
@@ -1620,12 +1646,28 @@ console.log('[smoke] after x click chips=', document.querySelectorAll('.db-anno-
 expect(document.querySelector('.db-anno-chip') === null, 'one click should remove the chip')
 expect(!composerValue().includes('<page_annotation>'), 'the block should leave with the chip')
 
-// 0a. A workspace card only targets its workspace; the feed keeps every workspace.
+// 0a. The workspace card body toggles the multi-select task filter; the target
+// icon left of its avatar is the separate dispatch-target control.
 const wsCards = () => [...document.querySelectorAll('.db-ws-card')]
 const skeletonCard = () => wsCards().find(card => card.textContent.includes('前端骨架'))
+const wsTargetButton = (card) => card.querySelector('[data-db="ws-target-toggle"]')
 await click(skeletonCard())
-expect(document.querySelector('.db-ws-card.is-selected')?.textContent.includes('前端骨架'), 'the card should show its selection')
-expect(text().includes('#前端骨架'), 'selecting a card should target the composer workspace')
+expect(document.querySelector('.db-ws-card.is-selected')?.textContent.includes('前端骨架'), 'the card should show its filter selection')
+expect(!text().includes('#前端骨架'), 'filtering a card must not make it the dispatch target')
+expect(!document.querySelector('[data-db="workspace-filter-empty"]'), 'a selected workspace leaves the filter empty state')
+const secondFilterCard = wsCards().find(card => card.textContent.includes('b2b-web'))
+await click(secondFilterCard)
+expect(document.querySelectorAll('.db-ws-card.is-selected').length === 2, 'workspace cards should multi-select as a union')
+await click(secondFilterCard)
+expect(document.querySelectorAll('.db-ws-card.is-selected').length === 1, 'unclicking one card keeps the other selection')
+await click(skeletonCard())
+expect(!document.querySelector('.db-ws-card.is-selected'), 'clicking the selected card should remove it from the filter')
+expect(document.querySelector('[data-db="workspace-filter-empty"]')?.textContent.includes('选择工作区查看任务'),
+  'an empty filter should show the pick-a-workspace empty state')
+await click(wsTargetButton(skeletonCard()))
+expect(text().includes('#前端骨架'), 'the target icon should target the composer workspace')
+expect(document.querySelectorAll('.db-ws-card.is-selected').length === 0, 'the target and the filter must stay separate')
+expect(document.querySelector('[data-db="ws-target-toggle"][aria-pressed="true"]') !== null, 'the target icon should show its active state')
 // The composer is ordered by what each control decides: the mode tabs and the
 // Agent preset head the box, the target row carries the workspace and the
 // handoff chip, and the control row starts with the + attach circle.
@@ -1637,8 +1679,8 @@ expect(bar?.firstElementChild?.classList.contains('db-add'), 'the attach circle 
 expect(Boolean(document.querySelector('.db-target .db-handoff-chip')), 'the handoff control should ride the target row')
 expect(!bar?.querySelector('.db-handoff-chip'), 'the control row should no longer carry the handoff control')
 expect(!bar?.querySelector('.db-modes'), 'the control row should no longer carry the mode tabs')
-await click(document.querySelector('.db-ws-card.is-selected'))
-expect(!document.querySelector('.db-ws-card.is-selected'), 'clicking the selected card should clear the target')
+await click(wsTargetButton(skeletonCard()))
+expect(!text().includes('#前端骨架'), 'clicking the active target icon should clear the dispatch target')
 
 // 0b. The workspace zone collapses and remembers that choice.
 const zone = () => document.querySelector('.db-zone')
@@ -1652,7 +1694,7 @@ await click(document.querySelector('.db-zone-toggle'))
 expect(!zone().classList.contains('is-collapsed'), 'the zone should expand again')
 
 // 0b2. The continuation picker searches titles and pages 20 rows per batch.
-await click(wsCards().find(card => card.textContent.includes('前端骨架')))
+await click(wsTargetButton(wsCards().find(card => card.textContent.includes('前端骨架'))))
 await click(modeButton('续接'))
 await click(document.querySelector('.db-target-btn'))
 const pickerRows = () => [...document.querySelectorAll('.db-picker-target .db-mention-item.is-session')]
@@ -1678,7 +1720,7 @@ expect(pickerRows().length === continuableCount, `load more should reveal every 
 await act(async () => { document.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
 await flush()
 expect(!document.querySelector('.db-picker-target'), 'an outside click should close the picker')
-await click(document.querySelector('.db-ws-card.is-selected'))
+await click(wsTargetButton(wsCards().find(card => card.textContent.includes('前端骨架'))))
 
 // 0c. A workspace folder pages the filed tasks 20 at a time and searches the prompt.
 const folderFor = (name) => [...document.querySelectorAll('.db-folder')].find(node => node.textContent.includes(name))
@@ -2536,13 +2578,13 @@ expect(fileChip.textContent === 'app.ts', `the chip should read as the file name
 await typeInto(composerTextarea(), '改一下 @src/app.ts，保留这句')
 const b2bWorkspaceCard = [...document.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('b2b-web'))
 expect(Boolean(b2bWorkspaceCard), 'the b2b workspace card should exist')
-await click(b2bWorkspaceCard)
+await click(wsTargetButton(b2bWorkspaceCard))
 await flush()
 expect(!composerValue().includes('@'), `a workspace switch must drop @ references, saw ${JSON.stringify(composerValue())}`)
 expect(composerValue().includes('改一下') && composerValue().includes('保留这句'),
   'a workspace switch must keep the prose')
 const frontWorkspaceCard = [...document.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('前端骨架'))
-await click(frontWorkspaceCard)
+await click(wsTargetButton(frontWorkspaceCard))
 await typeInto(composerTextarea(), '')
 
 // 24. `/` lists host commands and skills; a bare command executes without a
@@ -2883,9 +2925,9 @@ await flush()
 // 6d3. Selecting card text offers 引用文本; the quote becomes a removable chip in
 //      the composer and travels as a Markdown blockquote ahead of the ask.
 const composerRail = () => document.querySelector('.db-composer .db-quote-chip')
-const quoteWorkspace = wsCards().find(card => card.textContent.includes('前端骨架'))
-// A workspace card toggles: clicking the selected one clears the target.
-if (!quoteWorkspace.classList.contains('is-selected')) await click(quoteWorkspace)
+const quoteWorkspaceTarget = wsTargetButton(wsCards().find(card => card.textContent.includes('前端骨架')))
+// The target icon toggles the dispatch target, independently from the filter.
+if (quoteWorkspaceTarget.getAttribute('aria-pressed') !== 'true') await click(quoteWorkspaceTarget)
 await selectIn(unlandedCard.querySelector('.db-task'))
 await waitFor(() => Boolean(quotePill()), 'the quote action to appear over the selection')
 await click(quotePill())
@@ -2979,14 +3021,19 @@ await act(async () => {
   }))
 })
 await flush()
+// Old ledgers carry no workspace filter: normalization gives an empty filter,
+// so the task area starts with the pick-a-workspace hint.
+expect(legacyHost.textContent.includes('选择工作区查看任务'), 'an old ledger should default to the empty filter state')
+// Selecting a workspace card is the filter action that reveals its tasks, and
+// it also persists the ledger, now in the turn format.
+await click([...legacyHost.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('前端骨架')))
+await flush()
 expect(legacyHost.textContent.includes('旧的第一次任务'), 'a pre-v4 prompt should survive the upgrade')
 expect(legacyHost.textContent.includes('旧的回复'), 'its reply should survive too')
 const migratedCard = legacyHost.querySelector('.db-card')
 expect(Boolean(migratedCard), 'the migrated card should render')
 expect(migratedCard.querySelector('.db-card-title')?.textContent === '旧的卡片', 'the stored title should be kept')
 expect(migratedCard.querySelectorAll('.db-attach-chip').length === 1, 'the pre-v4 attachments should become turn 1\'s')
-// Selecting anything persists the ledger, now in the turn format.
-await click([...legacyHost.querySelectorAll('.db-ws-card')].find(node => node.textContent.includes('前端骨架')))
 await waitFor(() => {
   const turn = hostTurns().find(row => row.threadId === 'legacy-1')
   return boardHost.importedAt !== null && turn?.task === '旧的第一次任务'
@@ -3019,7 +3066,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
     }],
   }],
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: ['w1'] },
 }))
 exported.apply(ctx)
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
@@ -3071,7 +3118,7 @@ const reseed = async (payload) => {
 }
 const LEDGER_SHELL = {
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: ['w1', 'w2', 'w3'] },
 }
 
 // A v3 card left `running` by the old watcher carries no prompt identity, so no
@@ -3147,6 +3194,43 @@ await waitFor(() => idleCase.host.querySelector('.db-card')?.getAttribute('data-
   'an idle Session with no recoverable ending to settle as stopped', 7000)
 expect(idleCase.host.textContent.includes('面板重载后没追上'), 'the idle fallback should say why the turn was closed')
 expect(!idleCase.host.textContent.includes('已派发，等待结果'), 'the idle fallback must stop the clock')
+
+// 6g-bis. The mount scan could miss an ending written a moment later. Now that
+// the Session is idle, the guard reads the log once more before calling the
+// ending lost: the real reply and "done" state win over the reload notice.
+// The raw log push deliberately skips the event followers, mirroring a stream
+// that went quiet; only the idle guard can rescue this turn.
+publishStatus('s-late', undefined, true)
+const lateSeed = Date.now()
+const lateCase = await reseed({
+  v: 4,
+  threads: [{
+    id: 'late-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '空闲前补读收尾',
+    mode: 'continue', createdAt: lateSeed - 600_000, updatedAt: lateSeed, sessionId: 's-late',
+    turns: [{
+      id: 'late-1:3', task: '日志晚一秒才有收尾的一轮', status: 'running',
+      createdAt: lateSeed - 600_000, startedAt: lateSeed - 600_000,
+      requestId: 'rq-late', promptSeq: 20, agentTurn: 3,
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+await waitFor(() => lateCase.host.querySelector('.db-card')?.getAttribute('data-status') === 'running',
+  'the inherited turn should be running before its delayed ending arrives')
+const lateAt = Date.now()
+sessionLog('s-late').push(
+  {
+    type: 'assistant/message', seq: 700, time: lateAt,
+    data: { turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '迟到的收尾回复' }] } },
+  },
+  { type: 'turn/end', seq: 701, time: lateAt + 1, data: { turn: 3, reason: { kind: 'completed' } } },
+)
+eventSeq = Math.max(eventSeq, 702)
+await act(async () => { publishStatus('s-late', undefined, false) })
+await waitFor(() => lateCase.host.querySelector('.db-card')?.getAttribute('data-status') === 'done',
+  'the idle guard should re-read the log and recover the delayed ending', 7000)
+expect(lateCase.host.textContent.includes('迟到的收尾回复'), 'the delayed ending should bring its real reply')
+expect(!lateCase.host.textContent.includes('面板重载后没追上'), 'a recoverable ending must not show the reload notice')
 
 // 6h. A context message the runtime injects mid-turn keeps the turn attached to
 //     its card, so its reply and its `turn/end` still land there.
@@ -4187,9 +4271,16 @@ await click(mgmtPrimary())
 expect(mgmtCards().length === 4, 'creating a workspace should add a card')
 expect(boardHost.roots['/repo/new-app']?.length === 2, 'both attached directories should be saved')
 expect(mgmtCards().some(card => card.textContent.includes('新项目')), 'the display name should apply')
-expect(document.querySelector('.db-ws-card.is-selected')?.textContent.includes('新项目') === true,
-  'the new workspace should be selected')
+expect(mgmtCards().find(card => card.querySelector('[data-db="ws-target-toggle"]')?.getAttribute('aria-pressed') === 'true')?.textContent.includes('新项目') === true,
+  'the new workspace should become the dispatch target')
 expect(document.querySelector('.db-ws-dirs') !== null, 'the card should mark attached directories')
+// The filter is a separate state: adding the new card to it is a card-body
+// click, and the choice persists like every other workspace filter change.
+const newWorkspaceCard = () => mgmtCards().find(card => card.textContent.includes('新项目'))
+const newWorkspaceId = newWorkspaceCard().dataset.workspaceId
+await click(newWorkspaceCard())
+await waitFor(() => (hostGlobal().ui?.workspaceFilterIds ?? []).includes(newWorkspaceId),
+  'the new workspace filter selection to persist')
 
 // The card menu renames the workspace and keeps the dialog open on conflict.
 await click([...document.querySelectorAll('.db-ws-cell')].at(-1).querySelector('.db-ws-more'))
@@ -4220,7 +4311,12 @@ await click(mgmtMenuRows().at(-1))
 expect(mgmtDialog() !== null, 'remove should ask for confirmation')
 await click(mgmtPrimary())
 expect(mgmtCards().length === 3, 'removing the workspace should drop its card')
-expect(document.querySelector('.db-ws-card.is-selected') === null, 'removing the selected workspace should clear the selection')
+expect(document.querySelector(`.db-ws-card[data-workspace-id="${newWorkspaceId}"]`) === null,
+  'removing the workspace should drop its card')
+await waitFor(() => !(hostGlobal().ui?.workspaceFilterIds ?? []).includes(newWorkspaceId),
+  'removing a workspace should clear its filter id')
+expect(document.querySelector('[data-db="ws-target-toggle"][aria-pressed="true"]') === null,
+  'removing the targeted workspace should clear the dispatch target')
 expect(boardHost.roots['/repo/new-app'] !== undefined, 'removing a workspace should keep its directory list')
 
 // The management list offers the same actions in one place.
@@ -4247,14 +4343,21 @@ expect(
 // Todo view (B3/B4): CRUD, preview, direct implementation, report snapshots
 // ---------------------------------------------------------------------------
 
-/** Set a native select the way a real choice does (React listens for change). */
-const chooseOption = async (element, value) => {
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set
-    setter.call(element, value)
-    element.dispatchEvent(new window.Event('change', { bubbles: true }))
-  })
-  await flush()
+/** The open todo-dialog popup, or null when the dialog owns no open picker. */
+const todoPopup = () => document.querySelector('.db-popup')
+const todoPickerTrigger = (name) => todoField(name)?.querySelector('.db-control-btn')
+/** Pick a value through the same ControlPicker path a click uses. */
+const chooseTodo = async (name, value) => {
+  const trigger = todoPickerTrigger(name)
+  expect(Boolean(trigger), `the todo ${name} field should be a ControlPicker`)
+  await click(trigger)
+  const popup = todoPopup()
+  expect(Boolean(popup), `opening the todo ${name} picker should mount its popup`)
+  const row = [...popup.querySelectorAll('[role="option"]')]
+    .find(node => node.getAttribute('data-value') === value)
+  expect(Boolean(row), `the todo ${name} picker should offer ${value}`)
+  await click(row)
+  expect(!todoPopup(), `picking ${name}=${value} should close the popup`)
 }
 
 /** Toggle a checkbox through the click React listens for. */
@@ -4291,12 +4394,63 @@ await typeInto(todoField('title'), '修复登录流程')
 await typeInto(todoField('context'), '错误在 src/auth.ts，最近改动了 token 校验')
 await typeInto(todoField('prohibitions'), '不要改 DSH 源码')
 await typeInto(todoField('acceptance'), 'npm test 全绿')
-await chooseOption(todoField('workspace'), 'w1')
-await chooseOption(todoField('model'), 'deepseek/deepseek-v4.1-pro')
-await waitFor(() => todoField('effort')?.querySelector('option[value="high"]') !== null, 'the model efforts should load')
-await chooseOption(todoField('effort'), 'high')
-await chooseOption(todoField('permission'), 'workspace-write')
-await chooseOption(todoField('agent'), 'standard')
+expect(todoDialog().querySelectorAll('select').length === 0,
+  'the todo editor should replace every native select with the shared picker')
+for (const name of ['workspace', 'model', 'effort', 'agent', 'permission']) {
+  expect(Boolean(todoPickerTrigger(name)), `the todo ${name} field should use the panel picker trigger`)
+}
+
+// Workspace: the picker searches the label and the path as an in-order subsequence.
+await click(todoPickerTrigger('workspace'))
+expect(todoPopup()?.getAttribute('aria-label') === 'todoFieldWorkspace', 'the workspace picker should carry its listbox name')
+expect(Boolean(todoPopup()?.querySelector('.db-popup-search input')), 'the workspace picker should expose fuzzy search')
+// The modal stops mousedown in React's bubble phase; blank clicks inside it
+// still have to dismiss an open picker through the capture listener.
+await act(async () => { todoDialog().dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })) })
+await flush()
+expect(!todoPopup(), 'clicking blank space inside the todo modal should close the picker')
+expect(todoDialog() !== null, 'dismissing the picker must not close the todo dialog')
+await click(todoPickerTrigger('workspace'))
+await typeInto(todoPopup().querySelector('.db-popup-search input'), '前骨')
+await flush()
+let workspaceRows = [...todoPopup().querySelectorAll('[role="option"]')]
+expect(workspaceRows.length === 1 && workspaceRows[0].getAttribute('data-value') === 'w1',
+  'an in-order character query like 前骨 should fuzzy-match 前端骨架')
+await typeInto(todoPopup().querySelector('.db-popup-search input'), 'skel')
+await flush()
+workspaceRows = [...todoPopup().querySelectorAll('[role="option"]')]
+expect(workspaceRows.length === 1 && workspaceRows[0].getAttribute('data-value') === 'w1',
+  'a path fragment should match the workspace path')
+await typeInto(todoPopup().querySelector('.db-popup-search input'), 'zzzz')
+await flush()
+expect(todoPopup()?.querySelector('.db-popup-empty')?.textContent.includes('todoWorkspaceSearchEmpty') === true,
+  'an unmatched workspace query should say so')
+await typeInto(todoPopup().querySelector('.db-popup-search input'), '')
+await flush()
+await click([...todoPopup().querySelectorAll('[role="option"]')].find(row => row.getAttribute('data-value') === 'w1'))
+expect(!todoPopup(), 'picking the workspace should close the popup')
+expect(todoPickerTrigger('workspace')?.textContent.includes('前端骨架') === true,
+  'the workspace trigger should show the picked workspace')
+
+// Model: the same in-order fuzzy rule as the composer catalog.
+await click(todoPickerTrigger('model'))
+expect(todoPopup()?.getAttribute('aria-label') === 'todoFieldModel', 'the model picker should carry its listbox name')
+expect(Boolean(todoPopup()?.querySelector('.db-popup-search input')), 'the model picker should expose fuzzy search')
+await typeInto(todoPopup().querySelector('.db-popup-search input'), 'v4pro')
+await flush()
+const modelRows = [...todoPopup().querySelectorAll('[role="option"]')]
+expect(modelRows.length === 1 && modelRows[0].getAttribute('data-value') === 'deepseek/deepseek-v4.1-pro',
+  'an in-order model query like v4pro should find the Pro route')
+await click(modelRows[0])
+expect(!todoPopup(), 'picking the model should close the popup')
+expect(todoPickerTrigger('model')?.textContent.includes('DeepSeek V4.1 Pro') === true,
+  'the model trigger should show the picked model')
+
+await chooseTodo('effort', 'high')
+expect(todoPickerTrigger('effort')?.textContent.includes('High') === true,
+  'the effort trigger should show the picked level')
+await chooseTodo('permission', 'workspace-write')
+await chooseTodo('agent', 'standard')
 expect(todoField('report').checked === true, 'the report switch should default to on')
 await click(todoDialog().querySelector('[data-db="todo-save"]'))
 await waitFor(() => todoDialog() === null, 'the dialog should close after the todo is saved')
@@ -4494,7 +4648,7 @@ expect(todoAction(noWorkspaceCard, 'todo-blocked').textContent.includes('todoErr
 
 await click(todoAction(noWorkspaceCard, 'todo-edit'))
 await waitFor(() => todoDialog() !== null, 'the no-workspace todo should be editable')
-await chooseOption(todoField('workspace'), 'w2')
+await chooseTodo('workspace', 'w2')
 await click(todoDialog().querySelector('[data-db="todo-save"]'))
 await waitFor(() => todoDialog() === null, 'saving the workspace should close the dialog')
 await waitFor(() => todoAction(todoCard(noWorkspaceTodo.id), 'todo-launch').disabled === false,
@@ -4574,7 +4728,7 @@ expect(todoField('schedule') !== null && todoField('retry') !== null && todoFiel
 expect(todoField('schedule').disabled === false, 'the schedule field should be enabled when automation is available')
 await typeInto(todoField('goal'), '自动巡检构建状态')
 await typeInto(todoField('title'), '自动巡检')
-await chooseOption(todoField('workspace'), 'w1')
+await chooseTodo('workspace', 'w1')
 await typeInto(todoField('schedule'), autoWhenInput)
 await typeInto(todoField('retry'), '2')
 await typeInto(todoField('timeout'), '45')
@@ -4809,6 +4963,375 @@ await waitFor(() => composerModelTrigger()?.textContent.includes('GPT-6'),
   'the composer should keep the live default after the panel remounts')
 expect(!composerModelTrigger()?.textContent.includes('V4.1 Flash'),
   `the stale startup default must not return after remount, saw ${composerModelTrigger()?.textContent}`)
+
+// --- workspace task filter, status tag strip, and dispatch auto-select ------
+workspaces.push(
+  { workspaceId: 'w4', title: '完成区', path: '/repo/done-ops', sessionIds: [], createdAt: '', updatedAt: '' },
+  { workspaceId: 'w5', title: '取消区', path: '/repo/stopped-ops', sessionIds: [], createdAt: '', updatedAt: '' },
+)
+const wfStamp = Date.now() - 600_000
+const wfThread = (id, workspaceId, title, status, extra = {}) => {
+  const code = id.replace(/[^a-z0-9]/gi, '')
+  return {
+    id,
+    workspaceId,
+    workspaceTitle: workspaces.find(item => item.workspaceId === workspaceId)?.title ?? workspaceId,
+    title,
+    mode: 'new',
+    createdAt: wfStamp,
+    updatedAt: wfStamp + 10,
+    // Live turns carry a Session and a request id so the boot guards do not
+    // close them as unattributed while the filter cases run. The needs-input
+    // one is seeded running and flipped by a pending approval right below.
+    ...(status === 'running' || status === 'needs-input' ? { sessionId: `wf-s-${code}` } : {}),
+    turns: [{
+      id: `${id}:1`, task: title, status: status === 'needs-input' ? 'running' : status, createdAt: wfStamp,
+      ...(status === 'running' || status === 'needs-input' ? { startedAt: wfStamp, requestId: `rq-${code}` } : {}),
+      ...(status === 'done' ? { report: '完成' } : {}),
+      ...(status === 'failed' ? { error: '出错了' } : {}),
+    }],
+    ...extra,
+  }
+}
+const wfCase = await reseed({
+  v: 4,
+  threads: [
+    wfThread('wf-needs', 'w1', '待确认的卡', 'needs-input'),
+    wfThread('wf-failed-w1', 'w1', '前端异常卡', 'failed'),
+    wfThread('wf-running-w1', 'w1', '前端运行卡', 'running'),
+    wfThread('wf-done-w1', 'w1', '前端完成卡', 'done'),
+    wfThread('wf-failed-w2', 'w2', '外部异常卡', 'failed'),
+    wfThread('wf-running-w2', 'w2', '外部运行卡', 'running'),
+    wfThread('wf-running-w3', 'w3', '批量运行卡', 'running'),
+    wfThread('wf-done-w4', 'w4', '完成区卡', 'done'),
+    wfThread('wf-stopped-w5', 'w5', '取消区卡', 'stopped'),
+    // A filed failed card must not colour its workspace red: filed cards never
+    // count toward the tag strip (w4 stays 已完成).
+    wfThread('wf-filed-w4', 'w4', '已收纳异常卡', 'failed', { filed: true, filedAt: wfStamp }),
+  ],
+  settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [] },
+})
+const wfHost = wfCase.host
+const wfCards = () => [...wfHost.querySelectorAll('.db-card')]
+const wfTags = () => [...wfHost.querySelectorAll('[data-db="workspace-status-tag"]')]
+const wfStrip = () => wfHost.querySelector('[data-db="workspace-status-strip"]')
+const wfGroups = () => [...wfHost.querySelectorAll('[data-db="ws-filter-group"]')]
+const wfGroup = (status) => wfGroups().find(node => node.dataset.status === status)
+const wfCount = () => wfHost.querySelector('.db-feedzone .db-zone-count')?.textContent
+const wfTally = () => [...wfHost.querySelectorAll('.db-tally-item')].map(node => node.getAttribute('title') ?? '')
+const wfSearch = () => wfHost.querySelector('.db-feedzone .db-search input')
+const wfStatusTrigger = () => wfHost.querySelector('.db-feedzone .db-zone-head .db-control-btn')
+const wfFilter = () => hostGlobal().ui?.workspaceFilterIds ?? []
+const wfTarget = (id) => wfHost.querySelector(`.db-ws-card[data-workspace-id="${id}"] [data-db="ws-target-toggle"]`)
+
+// Keep the seeded live turns live: mark the running Sessions as running, and
+// publish a pending approval on w1's card so its status becomes 需要确认.
+publishStatus('wf-s-wfrunningw1', undefined, true)
+publishStatus('wf-s-wfrunningw2', undefined, true)
+publishStatus('wf-s-wfrunningw3', undefined, true)
+const wfApproval = makeApproval('wf-s-wfneeds', 'Bash')
+await act(async () => { publishStatus('wf-s-wfneeds', wfApproval, true) })
+await flush()
+
+expect(wfCards().length === 0, 'an empty workspace filter renders no task card')
+expect(wfHost.querySelector('[data-db="workspace-filter-empty"]')?.textContent.includes('选择工作区查看任务') === true,
+  'an empty workspace filter should show the pick-a-workspace empty state')
+expect(Boolean(wfStrip()), 'the workspace status tag strip should always be shown')
+
+expect(wfTags().map(node => node.dataset.workspaceId).join(',') === 'w1,w2,w3,w4,w5',
+  `the strip should list every workspace once, ordered by recent use and frequency, saw ${wfTags().map(node => node.dataset.workspaceId).join(',')}`)
+expect(wfTags().map(node => node.dataset.status).join(',') === 'needs-input,failed,running,done,stopped',
+  `a multi-status workspace takes the highest status once, saw ${wfTags().map(node => node.dataset.status).join(',')}`)
+expect(wfTags().every(node => node.classList.contains(`is-${node.dataset.status}`)),
+  'each tag should carry its status colour class')
+const wfFlat = [...wfStrip().children].filter(node => node.classList.contains('db-wsstrip-btn')).map(node => node.textContent)
+expect(JSON.stringify(wfFlat) === JSON.stringify(['全选', '清空']),
+  `the flat right side should carry only 全选 and 清空, saw ${JSON.stringify(wfFlat)}`)
+expect(Boolean(wfHost.querySelector('[data-db="ws-filter-more"]')), 'the ▾ dropdown toggle is always shown')
+expect(!wfStrip().textContent.includes('全选需要确认的'),
+  'the flat strip must not grow a needs-input-only select button')
+expect(wfHost.querySelector('.db-wsstrip-count')?.textContent === '0/5',
+  'the rail should show the selected count beside the dropdown trigger')
+expect(wfHost.querySelector('[data-db="ws-filter-clear"]').disabled === true,
+  'an empty selection disables the rail clear action')
+expect(wfHost.querySelector('[data-db="ws-filter-all"]').disabled === false,
+  'an empty selection keeps the rail select-all action available')
+expect(Boolean(wfHost.querySelector('.db-wsstrip-tagbox > .db-wsstrip-tags')),
+  'the strip tags should sit in their own scroll viewport')
+const wfResizeHandle = wfHost.querySelector('.db-wsstrip-resize')
+expect(wfResizeHandle?.getAttribute('role') === 'separator', 'the tag rail should expose a focusable resize separator')
+expect(wfResizeHandle?.getAttribute('aria-orientation') === 'vertical', 'the resize handle should be vertical')
+expect(wfResizeHandle?.getAttribute('aria-valuemin') === '200', 'the resize handle should advertise the 200px floor')
+
+// A strip tag toggles the same multi-select filter the workspace cards use.
+await click(wfTags().find(node => node.dataset.workspaceId === 'w1'))
+expect(wfCards().length === 4, `clicking a tag filters to that workspace, saw ${wfCards().length} cards`)
+expect(wfCount() === '4', `the task count follows the filter, saw ${wfCount()}`)
+expect(wfTally().length === 4, `the status tally follows the filter, saw ${JSON.stringify(wfTally())}`)
+expect(wfTally().some(line => line.startsWith('需要你确认') && line.endsWith(' 1')),
+  `the tally should count the filtered needs-input card, saw ${JSON.stringify(wfTally())}`)
+await waitFor(() => JSON.stringify(wfFilter()) === '["w1"]', 'the tag filter to persist')
+expect(wfHost.querySelector('.db-wsstrip-count')?.textContent === '1/5', 'the rail count follows a tag selection')
+await click(wfTags().find(node => node.dataset.workspaceId === 'w2'))
+expect(wfCards().length === 6, `a second tag unions its workspace in, saw ${wfCards().length} cards`)
+await waitFor(() => JSON.stringify(wfFilter()) === '["w1","w2"]', 'the union filter to persist')
+expect(wfHost.querySelector('.db-wsstrip-count')?.textContent === '2/5', 'the rail count follows the union filter')
+
+// Task search and the status filter stack on top of the workspace filter;
+// neither changes the tag strip, which always counts all unfiled tasks.
+await typeInto(wfSearch(), '外部')
+await flush()
+expect(wfCards().length === 2, `the task search narrows the union, saw ${wfCards().length} cards`)
+expect(wfCount() === '2', `the task count follows the search, saw ${wfCount()}`)
+expect(wfTags().length === 5, 'the tag strip ignores the task search')
+expect(wfTags().map(node => node.dataset.status).join(',') === 'needs-input,failed,running,done,stopped',
+  'the tag statuses ignore the task search')
+await typeInto(wfSearch(), '')
+await flush()
+await click(wfStatusTrigger())
+await click([...document.querySelectorAll('.db-popup [role="option"]')].find(row => row.textContent.includes('已完成')))
+await flush()
+expect(wfCards().length === 1, `the status filter stacks on the workspace filter, saw ${wfCards().length} cards`)
+expect(wfCount() === '1', `the task count follows the status filter, saw ${wfCount()}`)
+expect(wfTags().length === 5, 'the tag strip ignores the status filter')
+await click(wfStatusTrigger())
+await click([...document.querySelectorAll('.db-popup [role="option"]')].find(row => row.textContent.includes('statusAll')))
+await flush()
+expect(wfCards().length === 6, 'resetting the status filter restores the filtered feed')
+
+// 清空 leaves a real empty state, not "show everything".
+await click(wfHost.querySelector('[data-db="ws-filter-clear"]'))
+await flush()
+expect(wfCards().length === 0, '清空 removes every card')
+expect(Boolean(wfHost.querySelector('[data-db="workspace-filter-empty"]')), '清空 returns to the pick-a-workspace hint')
+await waitFor(() => wfFilter().length === 0, 'the cleared filter to persist')
+
+// The ▾ opens the grouped, scrollable panel; every block has 全选 / 清空 and
+// the footer has the global pair. A block 全选 replaces; a block 清空 removes
+// only what that block owns.
+await click(wfHost.querySelector('[data-db="ws-filter-more"]'))
+expect(Boolean(wfHost.querySelector('[data-db="ws-filter-panel"]')), 'the ▾ should open the grouped filter panel')
+expect(wfGroups().map(node => node.dataset.status).join(',') === 'needs-input,running,failed,done,stopped',
+  `the dropdown groups should follow the five-block order, saw ${wfGroups().map(node => node.dataset.status).join(',')}`)
+for (const [status, label] of [['needs-input', '需要确认'], ['running', '运行中'], ['failed', '异常'], ['done', '已完成'], ['stopped', '已停止']]) {
+  expect(wfGroup(status)?.textContent.includes(label) === true, `the ${status} block should be named ${label}`)
+  expect(wfGroup(status).querySelectorAll('[data-db="ws-group-all"]').length === 1, `the ${status} block should offer 全选`)
+  expect(wfGroup(status).querySelectorAll('[data-db="ws-group-clear"]').length === 1, `the ${status} block should offer 清空`)
+  expect(wfGroup(status).querySelectorAll('[data-db="ws-filter-tag"]').length === 1,
+    `the ${status} block should list its own workspace once`)
+}
+expect(Boolean(wfHost.querySelector('[data-db="ws-filter-foot-all"]')) && Boolean(wfHost.querySelector('[data-db="ws-filter-foot-clear"]')),
+  'the dropdown footer should carry the global 全选 / 清空')
+const wfStyleText = [...document.querySelectorAll('style[data-dsh-plugin="dsh-dispatch-board"]')]
+  .map(node => node.textContent).join('\n')
+expect(/\.db-wsdrop-list\s*\{[^}]*overflow:\s*auto/.test(wfStyleText), 'the block tag list should scroll when it overflows')
+expect(/\.db-wsstrip-tags\s*\{[^}]*overflow-x:\s*auto/.test(wfStyleText),
+  'the workspace tag row should scroll horizontally instead of clipping its labels')
+expect(!/\.db-wstag\s*\{[^}]*max-width/.test(wfStyleText),
+  'a workspace tag should not cap its own width and lose its name')
+expect(!/\.db-wstag-name\s*\{[^}]*text-overflow:\s*ellipsis/.test(wfStyleText),
+  'a workspace tag name should be shown in full')
+expect(/\.db-wstag\s*\{[^}]*border:\s*1px solid var\(--dsw-alias-border-l3\)/.test(wfStyleText),
+  'an unselected workspace tag should keep a quiet dark border')
+expect(/\.db-wsstrip-tagbox\s*\{[^}]*flex-direction:\s*column/.test(wfStyleText),
+  'the custom scrollbar should sit below the tags, not overlay them')
+expect(/\.db-wsstrip-scroll\s*\{[^}]*height:\s*5px/.test(wfStyleText),
+  'the always-visible tag scrollbar should stay slim')
+expect(/\.db-wsstrip-tags::-webkit-scrollbar\s*\{\s*display:\s*none/.test(wfStyleText),
+  'the OS scrollbar should be hidden in favour of the fixed custom bar')
+expect(/\.db-wsstrip-resize\s*\{[^}]*cursor:\s*col-resize/.test(wfStyleText),
+  'the tag-rail grip should use a horizontal resize cursor')
+
+await click(wfGroup('needs-input').querySelector('[data-db="ws-filter-tag"]'))
+expect(wfCards().length === 4, 'clicking a panel tag toggles the same filter')
+expect(Boolean(wfHost.querySelector('[data-db="ws-filter-panel"]')), 'the panel stays open for another change')
+await click(wfGroup('failed').querySelector('[data-db="ws-group-all"]'))
+await flush()
+expect(wfCards().length === 2, 'a block 全选 replaces the filter with that block’s workspaces')
+await waitFor(() => JSON.stringify(wfFilter()) === '["w2"]', 'the block 全选 to replace the filter')
+await click(wfGroup('needs-input').querySelector('[data-db="ws-filter-tag"]'))
+await click(wfGroup('running').querySelector('[data-db="ws-filter-tag"]'))
+await waitFor(() => wfFilter().length === 3, 'the extra workspaces to join the filter')
+await click(wfGroup('running').querySelector('[data-db="ws-group-clear"]'))
+await waitFor(() => JSON.stringify(wfFilter()) === '["w2","w1"]', 'block 清空 removes only that block’s workspaces')
+expect(wfCards().length === 6, 'the other block’s selection survives the block 清空')
+await click(wfGroup('needs-input').querySelector('[data-db="ws-group-all"]'))
+await waitFor(() => JSON.stringify(wfFilter()) === '["w1"]', 'the needs-input block 全选 to replace the filter')
+expect(wfCards().length === 4, 'the needs-input block 全选 shows its needs-input workspace')
+await click(wfHost.querySelector('[data-db="ws-filter-foot-all"]'))
+await waitFor(() => wfFilter().length === 5, 'the footer 全选 to select every tagged workspace')
+expect(wfCards().length === 9, `all unfiled tasks should show after the global 全选, saw ${wfCards().length}`)
+expect(wfHost.querySelector('.db-wsstrip-count')?.textContent === '5/5', 'the rail reaches its full count')
+expect(wfHost.querySelector('[data-db="ws-filter-all"]').disabled === true,
+  'a full selection disables the rail select-all action')
+await click(wfHost.querySelector('[data-db="ws-filter-foot-clear"]'))
+await waitFor(() => wfFilter().length === 0, 'the footer 清空 to clear the filter')
+expect(wfCards().length === 0, 'the footer 清空 returns to the empty state')
+await act(async () => { document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+await flush()
+expect(!wfHost.querySelector('[data-db="ws-filter-panel"]'), 'Escape closes the dropdown panel')
+await click(wfHost.querySelector('[data-db="ws-filter-all"]'))
+await flush()
+expect(wfCards().length === 9, 'the flat 全选 selects every tagged workspace')
+await click(wfHost.querySelector('[data-db="ws-filter-clear"]'))
+await flush()
+expect(wfCards().length === 0, 'the flat 清空 returns to the empty state')
+
+// A dispatch from the composer joins the workspace filter as a union, clears
+// the task search, resets the status filter to 全部, and leaves its new card on
+// top — even when the dispatch fails after the card was created.
+await typeInto(wfSearch(), '不会匹配')
+await flush()
+await click(wfStatusTrigger())
+await click([...document.querySelectorAll('.db-popup [role="option"]')].find(row => row.textContent.includes('已完成')))
+await flush()
+await click(wfTags().find(node => node.dataset.workspaceId === 'w1'))
+await flush()
+expect(wfCards().length === 0, 'the leftover search and status filter hide the w1 cards')
+await click(wfTarget('w4'))
+expect(wfHost.querySelector('.db-composer .db-target')?.textContent.includes('完成区') === true,
+  'the target icon should point the composer at that workspace')
+await typeIntoEditor(composerTextarea(), '派发自动筛选测试')
+await click(button('派发'))
+await waitFor(() => wfCards().some(card => card.textContent.includes('派发自动筛选测试')),
+  'the newly dispatched card to be visible')
+await waitFor(() => wfFilter().includes('w1') && wfFilter().includes('w4'),
+  'the dispatch filter union to persist')
+expect(wfFilter().includes('w1') && wfFilter().includes('w4'),
+  'a dispatch joins the filter union without dropping other workspaces')
+expect(wfSearch().value === '', 'a dispatch clears the task search')
+expect(wfStatusTrigger().textContent.includes('statusAll'), 'a dispatch resets the status filter to 全部')
+expect(wfCards()[0].textContent.includes('派发自动筛选测试'), 'the newest dispatched card stays at the top')
+
+await click(wfHost.querySelector('[data-db="ws-filter-clear"]'))
+await flush()
+await click(wfTarget('w5'))
+const wfCreate = ctx.sessions.create
+ctx.sessions.create = async () => { throw new Error('模拟创建会话失败') }
+try {
+  await typeIntoEditor(composerTextarea(), '派发失败也选中的测试')
+  await click(button('派发'))
+  await waitFor(() => wfCards().some(card => card.textContent.includes('派发失败也选中的测试')),
+    'the failed dispatch to leave its card visible')
+  await waitFor(() => wfFilter().includes('w5'), 'the failed dispatch filter selection to persist')
+  expect(wfFilter().includes('w5'), 'a dispatch that failed after creating its card still selects the workspace')
+  expect(wfCards()[0].textContent.includes('派发失败也选中的测试'), 'the failed new card is on top')
+} finally {
+  ctx.sessions.create = wfCreate
+}
+// A card retry is a dispatch too: it reveals its workspace and clears the
+// task search, even when the retried card was hidden by the filters.
+await click(wfHost.querySelector('[data-db="ws-filter-clear"]'))
+await flush()
+await typeInto(wfSearch(), '不会匹配的重试搜索')
+await flush()
+const wfBoard = wfCase.injected.runtime.board
+const wfFailedThread = wfBoard.getThreads().find(thread => thread.title.includes('派发失败也选中的测试'))
+expect(Boolean(wfFailedThread), 'the failed dispatch card should still be in the ledger')
+wfBoard.retry(wfFailedThread)
+await waitFor(() => wfCards().some(card => card.textContent.includes('派发失败也选中的测试')),
+  'a retry to reveal its new card')
+await waitFor(() => wfFilter().includes('w5'), 'the retry filter selection to persist')
+expect(wfSearch().value === '', 'a retry clears the task search')
+wfBoard.setWorkspaceTagWidth(340)
+await waitFor(() => hostGlobal().ui?.workspaceTagWidth === 340, 'the dragged workspace tag width to be remembered')
+expect(wfBoard.getUi().workspaceTagWidth === 340, 'the board should keep the settled tag-row width')
+wfBoard.setWorkspaceTagWidth(80)
+await flush()
+expect(wfBoard.getUi().workspaceTagWidth === 200, 'the persisted tag-row width should clamp at the 200px floor')
+
+// --- every workspace tag, usage ordering, and the manual drag order --------
+const wfTagIds = () => wfTags().map(node => node.dataset.workspaceId).join(',')
+const wfAutoOrder = wfTagIds()
+workspaces.push({
+  workspaceId: 'w6', title: '空白工作区', path: '/repo/idle-ops', sessionIds: [],
+  createdAt: '', updatedAt: '',
+})
+await act(async () => { wfBoard.setWorkspaceTagWidth(260) })
+await flush()
+expect(wfTagIds() === `${wfAutoOrder},w6`,
+  `a workspace with no unfiled task still gets a tag, appended after the used ones, saw ${wfTagIds()}`)
+expect(wfTags().find(node => node.dataset.workspaceId === 'w6')?.dataset.status === 'idle',
+  'a workspace with no unfiled task should wear the quiet idle state')
+
+await click(wfHost.querySelector('[data-db="ws-filter-more"]'))
+const wfOrderRows = () => [...wfHost.querySelectorAll('[data-db="ws-order-row"]')]
+expect(Boolean(wfHost.querySelector('[data-db="ws-order-module"]')),
+  'the dropdown should carry the all-workspace ordering module')
+expect(wfOrderRows().map(node => node.dataset.workspaceId).join(',') === wfTagIds(),
+  'the ordering module should list every workspace in the strip order')
+expect(wfHost.querySelectorAll('[data-db="ws-order-tag"]').length === wfTags().length,
+  'the ordering module should show one tag per workspace')
+expect(!wfHost.querySelector('[data-db="ws-order-reset"]'),
+  'the reset action stays hidden while the automatic order is in charge')
+expect(wfGroup('idle')?.textContent.includes('无任务') === true
+  && wfGroup('idle').querySelectorAll('[data-db="ws-filter-tag"]').length === 1,
+  'the grouped panel should carry the idle block with the no-task workspace')
+
+await act(async () => { wfBoard.setWorkspaceTagOrder(['w5', 'w4', 'w3', 'w2', 'w1']) })
+await flush()
+expect(wfTagIds() === 'w5,w4,w3,w2,w1,w6',
+  `a manual order should win and append the new workspace after it, saw ${wfTagIds()}`)
+expect(wfOrderRows().map(node => node.dataset.workspaceId).join(',') === 'w5,w4,w3,w2,w1,w6',
+  'the ordering module should follow the manual order as well')
+expect(Boolean(wfHost.querySelector('[data-db="ws-order-reset"]')),
+  'a manual order should offer the way back to the automatic one')
+await waitFor(() => JSON.stringify(hostGlobal().ui?.workspaceTagOrder) === JSON.stringify(['w5', 'w4', 'w3', 'w2', 'w1']),
+  'the manual workspace tag order should persist in the ledger')
+
+// Dragging the last row after the first one: the grip starts the drag, the
+// row's upper/lower half picks before/after, and the whole current order is
+// saved (the new w6 included).
+const orderRowsBeforeDrag = wfOrderRows()
+const dragData = { effectAllowed: '', dropEffect: '', setData() {}, getData: () => '' }
+const dragStart = new window.Event('dragstart', { bubbles: true, cancelable: true })
+Object.defineProperty(dragStart, 'dataTransfer', { value: dragData })
+await act(async () => { orderRowsBeforeDrag.at(-1).querySelector('.db-wsorder-grip').dispatchEvent(dragStart) })
+const dragOver = new window.Event('dragover', { bubbles: true, cancelable: true })
+Object.defineProperty(dragOver, 'dataTransfer', { value: dragData })
+Object.defineProperty(dragOver, 'clientY', { value: 10 })
+await act(async () => { orderRowsBeforeDrag[0].dispatchEvent(dragOver) })
+const drop = new window.Event('drop', { bubbles: true, cancelable: true })
+Object.defineProperty(drop, 'dataTransfer', { value: dragData })
+Object.defineProperty(drop, 'clientY', { value: 10 })
+await act(async () => { orderRowsBeforeDrag[0].dispatchEvent(drop) })
+await flush()
+expect(wfTagIds() === 'w5,w6,w4,w3,w2,w1',
+  `dragging the last tag after the first should move it there, saw ${wfTagIds()}`)
+
+await click(wfHost.querySelector('[data-db="ws-order-reset"]'))
+await flush()
+expect(wfBoard.getUi().workspaceTagOrder === undefined, 'reset should clear the manual order')
+expect(wfTagIds() === `${wfAutoOrder},w6`,
+  `reset should bring the recency + frequency order back, saw ${wfTagIds()}`)
+await waitFor(() => hostGlobal().ui?.workspaceTagOrder === undefined,
+  'the reset order should persist in the ledger')
+
+// The ledger is read more than once at startup (and again on a revision
+// conflict). Adopting that snapshot must not swap out the Thread/Turn objects
+// a live event watcher holds, or its ending lands in a detached copy and the
+// idle guard reports "panel reloaded ... missed this ending".
+const heldThread = wfBoard.getThreads().find(thread => thread.id === 'wf-needs')
+const heldTurn = heldThread?.turns[0]
+expect(Boolean(heldThread) && Boolean(heldTurn), 'the live thread fixture should be present')
+wfBoard.applyLedgerState(boardHostState())
+expect(wfBoard.getThreads().find(thread => thread.id === 'wf-needs') === heldThread,
+  'a fresh ledger snapshot should adopt the existing thread object, not detach live watchers')
+expect(wfBoard.getThreads().find(thread => thread.id === 'wf-needs')?.turns[0] === heldTurn,
+  'a fresh ledger snapshot should adopt the existing turn object as well')
+
+expect(/\.db-wstag\.is-stopped\s*\{[^}]*border-color/.test(wfStyleText)
+  && /\.db-wstag\.is-stopped[^{]*\.db-dot\s*\{[^}]*border-radius:\s*2px/.test(wfStyleText)
+  && /\.db-wstag-state\s*\{/.test(wfStyleText),
+  'a stopped tag should get its own square mark and spelled-out state, not the quiet empty look')
+expect(/\.db-wstag\.is-idle\s*\{[^}]*border-style:\s*dashed/.test(wfStyleText),
+  'the no-task tag should stay visually quiet with a dashed border')
+expect(/\.db-turn-rail-toggle\s*\{[^}]*width:\s*20px/.test(wfStyleText)
+  && /\.db-turn-mark::before\s*\{[^}]*width:\s*18px[^}]*height:\s*3px/.test(wfStyleText),
+  'the turn rail marks and the all-turns toggle should be larger')
+expect(/\.db-turn-rail-toggle svg\s*\{[^}]*width:\s*16px[^}]*height:\s*16px/.test(wfStyleText),
+  'the all-turns toggle glyph should be 16px instead of the old 10px')
 
 console.log(JSON.stringify({
   ok: true,
