@@ -16,6 +16,7 @@ import {
   mapTodoRunStatus,
   normalizeTodo,
   normalizeTodoRun,
+  normalizeTodoSchedule,
   registerTodoReportTemplate,
   resolveTodoPolicy,
 } from '../src/todo.ts'
@@ -268,4 +269,34 @@ test('normalizers fill defaults, keep unknown fields, and drop invalid records',
   assert.equal(runValue.policy.report.template, null)
   assert.equal(runValue.sentinel, true)
   assert.equal(normalizeTodoRun({ id: 'r' }), undefined)
+})
+
+
+test('phase-two policy, schedule and run fields normalize with safe defaults', () => {
+  const normalized = normalizeTodo({ id: 'x', goal: 'g' })
+  assert.deepEqual(normalized.policy.retry, { max: 0 })
+  assert.equal(normalized.policy.timeoutMs, 3_600_000)
+  assert.deepEqual(normalized.policy.unattended, { allowHighPermission: false })
+  const custom = normalizeTodo({ id: 'x', goal: 'g', policy: { retry: { max: 999 }, timeoutMs: 5, unattended: { allowHighPermission: true } } })
+  assert.deepEqual(custom.policy.retry, { max: 20 })
+  assert.equal(custom.policy.timeoutMs, 3_600_000, 'out-of-range timeout falls back')
+  assert.deepEqual(custom.policy.unattended, { allowHighPermission: true })
+
+  const run = normalizeTodoRun({
+    id: 'r', todoId: 't', trigger: 'retry', scheduledFor: 11, retryOf: 'r0', retryIndex: 2,
+    nextRetryAt: 22, steps: [{ kind: 'tool', name: 'bash', summary: 'x'.repeat(300) }, { kind: 'bogus', summary: 'no' }],
+  })
+  assert.equal(run.trigger, 'retry')
+  assert.equal(run.scheduledFor, 11)
+  assert.equal(run.retryOf, 'r0')
+  assert.equal(run.retryIndex, 2)
+  assert.equal(run.nextRetryAt, 22)
+  assert.deepEqual(run.steps, [{ kind: 'tool', name: 'bash', summary: 'x'.repeat(200) }])
+  assert.equal(normalizeTodoRun({ id: 'r', todoId: 't', trigger: 'weird' }).trigger, 'manual')
+
+  const schedule = normalizeTodoSchedule({ todoId: 't', at: 123, state: 'armed', createdAt: 1, updatedAt: 2 })
+  assert.equal(schedule.state, 'armed')
+  assert.equal(schedule.createdAt, 1)
+  assert.equal(normalizeTodoSchedule({ todoId: 't', at: 123, state: 'nope' }), undefined)
+  assert.equal(normalizeTodoSchedule({ todoId: 't', at: 'soon', state: 'armed' }), undefined)
 })

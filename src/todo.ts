@@ -9,6 +9,8 @@
 export type TodoStage = 'open' | 'done' | 'dropped'
 export type TodoRunStatus = 'queued' | 'running' | 'needs-input' | 'succeeded' | 'failed' | 'cancelled'
 export type TodoDerivedState = 'done' | 'dropped' | 'running' | 'waiting' | 'failed' | 'implemented' | 'cancelled' | 'idle'
+export type TodoRunTrigger = 'manual' | 'schedule' | 'retry'
+export type TodoScheduleState = 'armed' | 'blocked' | 'fired' | 'missed' | 'cancelled'
 
 export interface TodoSource {
   kind: 'session' | 'manual' | 'im'
@@ -26,9 +28,14 @@ export interface TodoPolicy {
   permission: string
   agentPreset: string
   report: { enabled: boolean; templateId: string }
-  /** Reserved; not read or written in phase one. */
+  /** Failure retries for automatic runs (0 means never retry). */
+  retry: { max: number }
+  /** Timeout of one automatic run in milliseconds. */
+  timeoutMs: number
+  /** Explicit opt-in for the two high-permission presets. */
+  unattended: { allowHighPermission: boolean }
+  /** Reserved; scheduling state lives outside the editable policy. */
   schedule?: unknown
-  retry?: unknown
   notify?: unknown
   approval?: unknown
 }
@@ -74,7 +81,30 @@ export interface ResolvedTodoPolicy {
   effort: string
   permission: string
   agentPreset: string
+  retry: { max: number }
+  timeoutMs: number
+  unattended: { allowHighPermission: boolean }
   report: { enabled: boolean; template: TodoReportTemplate | null }
+}
+
+/** One bounded excerpt kept beside an automatic run. */
+export interface TodoRunStep {
+  kind: 'tool' | 'note'
+  name?: string
+  summary: string
+}
+
+/** One durable one-shot schedule (one per todo at most). */
+export interface TodoSchedule {
+  v: 1
+  todoId: string
+  at: number
+  state: TodoScheduleState
+  createdAt: number
+  updatedAt: number
+  firedAt?: number
+  runId?: string
+  reason?: { code: string; message: string }
 }
 
 export interface TodoFailure {
@@ -86,7 +116,7 @@ export interface TodoRun {
   v: 1
   id: string
   todoId: string
-  trigger: string
+  trigger: TodoRunTrigger
   launch: 'direct' | 'composer'
   createdAt: number
   status: TodoRunStatus
@@ -100,14 +130,24 @@ export interface TodoRun {
   failure?: TodoFailure
   startedAt?: number
   endedAt?: number
+  scheduledFor?: number
+  retryOf?: string
+  retryIndex?: number
+  nextRetryAt?: number
+  steps?: TodoRunStep[]
 }
 
 export const TODO_STAGES: readonly TodoStage[] = ['open', 'done', 'dropped']
 export const TODO_RUN_STATUSES: readonly TodoRunStatus[] = ['queued', 'running', 'needs-input', 'succeeded', 'failed', 'cancelled']
+export const TODO_SCHEDULE_STATES: readonly TodoScheduleState[] = ['armed', 'blocked', 'fired', 'missed', 'cancelled']
 export const ACTIVE_TODO_RUN_STATUSES: ReadonlySet<TodoRunStatus> = new Set(['queued', 'running', 'needs-input'] as TodoRunStatus[])
 export const DEFAULT_REPORT_TEMPLATE_ID = 'builtin:standard'
 export const MAX_TODO_TITLE = 72
 export const TODO_LIST_LIMIT = 20
+export const TODO_DEFAULT_TIMEOUT_MS = 60 * 60 * 1000
+export const TODO_MIN_TIMEOUT_MS = 1000
+export const TODO_MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000
+export const TODO_RETRY_MAX_LIMIT = 20
 
 /** The built-in standard report template (plan §7.3). */
 export const STANDARD_REPORT_TEMPLATE: TodoReportTemplate = {
@@ -180,7 +220,24 @@ export function normalizeTodoPolicy(raw: any): TodoPolicy {
     ? report.templateId
     : DEFAULT_REPORT_TEMPLATE_ID
   out.report = report
+  normalizePolicyExtras(out)
   return out as TodoPolicy
+}
+
+/** Fill the phase-two policy defaults on an already-cloned policy object. */
+function normalizePolicyExtras(out: any): void {
+  const retry = out.retry !== null && typeof out.retry === 'object' && !Array.isArray(out.retry) ? out.retry : {}
+  out.retry = {
+    max: Number.isInteger(retry.max) && retry.max >= 0 ? Math.min(retry.max, TODO_RETRY_MAX_LIMIT) : 0,
+  }
+  out.timeoutMs = Number.isInteger(out.timeoutMs)
+    && out.timeoutMs >= TODO_MIN_TIMEOUT_MS && out.timeoutMs <= TODO_MAX_TIMEOUT_MS
+    ? out.timeoutMs
+    : TODO_DEFAULT_TIMEOUT_MS
+  const unattended = out.unattended !== null && typeof out.unattended === 'object' && !Array.isArray(out.unattended)
+    ? out.unattended
+    : {}
+  out.unattended = { allowHighPermission: unattended.allowHighPermission === true }
 }
 
 /** Normalize one stored todo from a Host snapshot; invalid records are dropped. */
@@ -221,6 +278,7 @@ export function normalizeResolvedPolicy(raw: any): ResolvedTodoPolicy {
   report.enabled = typeof report.enabled === 'boolean' ? report.enabled : true
   report.template = report.template !== null && typeof report.template === 'object' ? { ...report.template } : null
   out.report = report
+  normalizePolicyExtras(out)
   return out as ResolvedTodoPolicy
 }
 
@@ -233,7 +291,7 @@ export function normalizeTodoRun(raw: any): TodoRun | undefined {
   out.v = 1
   out.id = raw.id
   out.todoId = raw.todoId
-  out.trigger = typeof raw.trigger === 'string' && raw.trigger.length > 0 ? raw.trigger : 'manual'
+  out.trigger = raw.trigger === 'schedule' || raw.trigger === 'retry' ? raw.trigger : 'manual'
   out.launch = raw.launch === 'composer' ? 'composer' : 'direct'
   out.createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now()
   out.status = TODO_RUN_STATUSES.includes(raw.status) ? raw.status : 'queued'
@@ -262,22 +320,65 @@ export function normalizeTodoRun(raw: any): TodoRun | undefined {
   } else {
     delete out.failure
   }
-  for (const field of ['startedAt', 'endedAt']) {
+  for (const field of ['startedAt', 'endedAt', 'scheduledFor', 'nextRetryAt']) {
     if (!(typeof raw[field] === 'number' && Number.isFinite(raw[field]))) delete out[field]
+  }
+  if (!(Number.isInteger(raw.retryIndex) && raw.retryIndex >= 0)) delete out.retryIndex
+  if (typeof raw.retryOf !== 'string' || raw.retryOf.length === 0) delete out.retryOf
+  if (Array.isArray(raw.steps)) {
+    const steps: TodoRunStep[] = []
+    for (const item of raw.steps.slice(0, 20)) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+      if (typeof item.summary !== 'string') continue
+      const kind = item.kind === 'note' ? 'note' : item.kind === 'tool' ? 'tool' : undefined
+      if (kind === undefined) continue
+      steps.push({
+        kind,
+        ...(typeof item.name === 'string' && item.name.length > 0 ? { name: item.name } : {}),
+        summary: item.summary.slice(0, 200),
+      })
+    }
+    out.steps = steps
+  } else {
+    delete out.steps
   }
   return out as TodoRun
 }
 
+/** Normalize one schedule snapshot; malformed records are ignored. */
+export function normalizeTodoSchedule(raw: any): TodoSchedule | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  if (typeof raw.todoId !== 'string' || raw.todoId.length === 0) return undefined
+  if (typeof raw.at !== 'number' || !Number.isFinite(raw.at)) return undefined
+  if (!TODO_SCHEDULE_STATES.includes(raw.state)) return undefined
+  const out: any = { ...raw, v: 1, todoId: raw.todoId, at: raw.at, state: raw.state }
+  out.createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now()
+  out.updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : out.createdAt
+  if (!(typeof raw.firedAt === 'number' && Number.isFinite(raw.firedAt))) delete out.firedAt
+  if (typeof raw.runId !== 'string' || raw.runId.length === 0) delete out.runId
+  if (raw.reason !== null && typeof raw.reason === 'object' && !Array.isArray(raw.reason)
+    && typeof raw.reason.code === 'string' && typeof raw.reason.message === 'string') {
+    out.reason = { code: raw.reason.code, message: raw.reason.message }
+  } else {
+    delete out.reason
+  }
+  return out as TodoSchedule
+}
+
 /** Resolve a Todo's default policy into the run snapshot, including the template body. */
 export function resolveTodoPolicy(policy: TodoPolicy): ResolvedTodoPolicy {
+  const normalized = normalizeTodoPolicy(policy)
   return {
-    model: policy.model,
-    effort: policy.effort,
-    permission: policy.permission,
-    agentPreset: policy.agentPreset,
+    model: normalized.model,
+    effort: normalized.effort,
+    permission: normalized.permission,
+    agentPreset: normalized.agentPreset,
+    retry: { max: normalized.retry.max },
+    timeoutMs: normalized.timeoutMs,
+    unattended: { allowHighPermission: normalized.unattended.allowHighPermission },
     report: {
-      enabled: policy.report.enabled,
-      template: findTodoReportTemplate(policy.report.templateId) ?? null,
+      enabled: normalized.report.enabled,
+      template: findTodoReportTemplate(normalized.report.templateId) ?? null,
     },
   }
 }

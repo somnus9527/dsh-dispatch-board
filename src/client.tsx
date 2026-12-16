@@ -29,6 +29,10 @@ import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
 import type { RecoveredOutcome } from './turn-recovery.ts'
 import {
   ACTIVE_TODO_RUN_STATUSES,
+  TODO_DEFAULT_TIMEOUT_MS,
+  TODO_MAX_TIMEOUT_MS,
+  TODO_MIN_TIMEOUT_MS,
+  TODO_RETRY_MAX_LIMIT,
   briefFromTodo,
   composeTodoPrompt,
   deriveTodoRunPatch,
@@ -36,6 +40,7 @@ import {
   findTodoReportTemplate,
   normalizeTodo,
   normalizeTodoRun,
+  normalizeTodoSchedule,
   resolveTodoPolicy,
   todoReady,
 } from './todo.ts'
@@ -44,6 +49,8 @@ import type {
   TodoBriefSnapshot,
   TodoRun,
   TodoRunStatus,
+  TodoRunTrigger,
+  TodoSchedule,
   TodoStage,
 } from './todo.ts'
 
@@ -588,6 +595,9 @@ interface Snapshot {
   /** Durable todos and their implementation runs, read from the Host. */
   todos: Todo[]
   todoRuns: TodoRun[]
+  todoSchedules: TodoSchedule[]
+  /** Whether the Host composed the Session-controller services automation needs. */
+  todoAutoAvailable: boolean
   todoStorage: TodoStorageState
   todoError?: string | null
 }
@@ -1666,6 +1676,57 @@ const ZH: Dict = {
   todoFieldPermission: '权限档',
   todoOptionUnavailable: '不可用',
   todoFormNote: '模型、预设、权限留空表示沿用派单时的默认；权限沿用 DSH 原生四档，手动实施仍走原生审批。',
+  todoAutoSection: '自动实施',
+  todoAutoScheduleAt: '执行时间',
+  todoAutoScheduleHint: '只执行一次。到点时若 DSH 没在运行，24 小时内启动会补跑；超过则记为已错过。',
+  todoAutoScheduleNone: '留空表示不自动实施。',
+  todoAutoSetupHint: '面板关闭也会由 Host 到点自动新建会话实施。',
+  todoAutoUnavailable: '自动实施不可用：Host 的 Session 服务未就绪；定时设置已禁用，手动实施仍可用。',
+  todoAutoRetry: '失败自动重试',
+  todoAutoRetrySuffix: '次',
+  todoAutoRetryHint: '0 表示不重试；每次重试都是新的实施记录。',
+  todoAutoTimeout: '单次超时（分钟）',
+  todoAutoTimeoutHint: '超时会取消本轮并记为超时，不自动重试。',
+  todoAutoAllowHigh: '允许该权限档无人值守执行',
+  todoAutoAllowHighHint: '自动审查与完全权限会绕过默认的安全档位，换档后需要重新勾选。',
+  todoAutoArmed: '已定时',
+  todoAutoFired: '已触发',
+  todoAutoMissed: '已错过',
+  todoAutoBlocked: '已阻止',
+  todoAutoCancelled: '已取消',
+  todoAutoAt: '自动实施：{time}',
+  todoAutoRemainingMinutes: '还有约 {n} 分钟',
+  todoAutoRemainingHours: '还有约 {n} 小时',
+  todoAutoCancel: '取消定时',
+  todoAutoReschedule: '改期',
+  todoAutoNextRetry: '下次自动重试：{time}',
+  todoAutoRetryMeta: '第 {n} 次重试',
+  todoAutoRunTriggerSchedule: '定时',
+  todoAutoRunTriggerRetry: '自动重试',
+  todoAutoWorkspaceBusy: '同一工作区有自动任务在跑；手动实施不受影响。',
+  todoAutoMissedHint: '已超过计划时间 24 小时，没有自动执行；仍可手动实施。',
+  todoAutoFiredHint: '已按计划触发，见下方实施记录。',
+  todoAutoCancelHint: '取消后不会自动实施，仍可手动实施。',
+  todoAutoTimeoutFailure: '自动实施超时',
+  todoAutoNeedsHuman: '需要人工输入，已停止自动实施',
+  todoAutoInterrupted: 'Host 重启后回合已停止',
+  todoAutoSteps: '关键步骤',
+  todoAutoStepsHint: '只保留有限的关键步骤摘录，完整过程看会话。',
+  todoErrRetryInvalid: '失败自动重试次数需为 0–20 的整数。',
+  todoErrTimeoutInvalid: '单次超时需为 1–1440 分钟的整数。',
+  todoErrScheduleNeedsWorkspace: '先选择工作区，才能设定时自动实施。',
+  todoErrSchedulePast: '执行时间必须晚于当前时间。',
+  todoReasonTodoMissing: '待办不存在，计划无法执行。',
+  todoReasonNotOpen: '待办不在未完成阶段，计划无法执行。',
+  todoReasonWorkspace: '工作区未就绪（未选择或已从注册表移除）。',
+  todoReasonPermission: '权限档不可用。',
+  todoReasonHighPermission: '该权限档需要先勾选「允许无人值守执行」。',
+  todoReasonAutoReview: '自动审查不可用，无法使用 auto 权限档。',
+  todoReasonNotRerunnable: '待办已成功实施过，需先开启「可重复执行」。',
+  todoReasonMissed: '距计划时间超过 24 小时，已错过。',
+  todoReasonRetryLimit: '已达到失败自动重试次数上限。',
+  todoReasonSuperseded: '已有更新的实施记录。',
+  todoReasonGeneric: '计划无法执行。',
 }
 
 const EN: Dict = {
@@ -2329,6 +2390,57 @@ const EN: Dict = {
   todoFieldPermission: 'Permission',
   todoOptionUnavailable: 'unavailable',
   todoFormNote: 'Empty model, preset, and permission fields keep the dispatch defaults; permission uses the native DSH presets and manual runs keep native approvals.',
+  todoAutoSection: 'Automatic runs',
+  todoAutoScheduleAt: 'Run at',
+  todoAutoScheduleHint: 'Runs once. If DSH is not running then, the next start within 24h catches up; later it is marked missed.',
+  todoAutoScheduleNone: 'Leave empty to turn automatic runs off.',
+  todoAutoSetupHint: 'The Host creates a fresh Session at the scheduled time even when this panel is closed.',
+  todoAutoUnavailable: 'Automatic runs are unavailable: the Host Session services are not ready. Scheduling is disabled; manual runs still work.',
+  todoAutoRetry: 'Automatic retries',
+  todoAutoRetrySuffix: 'times',
+  todoAutoRetryHint: '0 means no retry; each retry is a new run record.',
+  todoAutoTimeout: 'Run timeout (minutes)',
+  todoAutoTimeoutHint: 'A timeout cancels the turn and records a timeout; it is not retried.',
+  todoAutoAllowHigh: 'Allow this permission at unattended time',
+  todoAutoAllowHighHint: 'Auto review and Full access bypass the default safe tiers; check this again after changing permission.',
+  todoAutoArmed: 'Scheduled',
+  todoAutoFired: 'Fired',
+  todoAutoMissed: 'Missed',
+  todoAutoBlocked: 'Blocked',
+  todoAutoCancelled: 'Cancelled',
+  todoAutoAt: 'Auto run: {time}',
+  todoAutoRemainingMinutes: 'in about {n} min',
+  todoAutoRemainingHours: 'in about {n} h',
+  todoAutoCancel: 'Cancel schedule',
+  todoAutoReschedule: 'Reschedule',
+  todoAutoNextRetry: 'Next automatic retry: {time}',
+  todoAutoRetryMeta: 'retry #{n}',
+  todoAutoRunTriggerSchedule: 'Scheduled',
+  todoAutoRunTriggerRetry: 'Auto retry',
+  todoAutoWorkspaceBusy: 'Another automatic task is running in this workspace; manual runs are not blocked.',
+  todoAutoMissedHint: 'More than 24h past its time, so it was not run; a manual run is still possible.',
+  todoAutoFiredHint: 'Fired on schedule; see the run history below.',
+  todoAutoCancelHint: 'Cancelling stops the automatic run; a manual run is still possible.',
+  todoAutoTimeoutFailure: 'Automatic run timed out',
+  todoAutoNeedsHuman: 'Needed human input; automation stopped',
+  todoAutoInterrupted: 'The turn stopped after a Host restart',
+  todoAutoSteps: 'Key steps',
+  todoAutoStepsHint: 'Only a bounded excerpt of key steps is kept; open the Session for the full process.',
+  todoErrRetryInvalid: 'Automatic retries must be an integer from 0 to 20.',
+  todoErrTimeoutInvalid: 'Run timeout must be an integer from 1 to 1440 minutes.',
+  todoErrScheduleNeedsWorkspace: 'Choose a workspace before scheduling an automatic run.',
+  todoErrSchedulePast: 'The run time must be in the future.',
+  todoReasonTodoMissing: 'The todo no longer exists; the plan cannot run.',
+  todoReasonNotOpen: 'The todo is not open; the plan cannot run.',
+  todoReasonWorkspace: 'The workspace is not ready (unset or removed from the registry).',
+  todoReasonPermission: 'The permission preset is unavailable.',
+  todoReasonHighPermission: 'Check “Allow this permission at unattended time” first.',
+  todoReasonAutoReview: 'Auto review is unavailable, so the auto permission cannot be used.',
+  todoReasonNotRerunnable: 'This todo already succeeded; enable rerunnable first.',
+  todoReasonMissed: 'More than 24h past its time; it was missed.',
+  todoReasonRetryLimit: 'The automatic retry limit was reached.',
+  todoReasonSuperseded: 'A newer run has superseded this retry.',
+  todoReasonGeneric: 'The plan cannot run.',
 }
 
 const DICTS: Record<string, Dict> = {
@@ -3818,6 +3930,8 @@ class Board {
     rootsSupported: false,
     todos: [],
     todoRuns: [],
+    todoSchedules: [],
+    todoAutoAvailable: false,
     todoStorage: 'idle',
   }
   private threads: Thread[] = []
@@ -3828,6 +3942,8 @@ class Board {
   /** Durable todos and their runs, read from the Host while the panel is visible. */
   private todos: Todo[] = []
   private todoRuns: TodoRun[] = []
+  private todoSchedules: TodoSchedule[] = []
+  private todoAutoAvailable = false
   private todoStorage: TodoStorageState = 'idle'
   private todoError: string | null = null
   /** Bumped on every todo-state change so the snapshot subscriber repaints. */
@@ -4276,6 +4392,8 @@ class Board {
       rootsSupported: this.rootsSupported,
       todos: [],
       todoRuns: [],
+      todoSchedules: [],
+      todoAutoAvailable: false,
       todoStorage: 'idle',
     }
   }
@@ -4598,6 +4716,8 @@ class Board {
       rootsSupported: this.rootsSupported,
       todos: this.todos,
       todoRuns: this.todoRuns,
+      todoSchedules: this.todoSchedules,
+      todoAutoAvailable: this.todoAutoAvailable,
       todoStorage: this.todoStorage,
       ...(this.todoError === null ? {} : { todoError: this.todoError }),
     }
@@ -4774,10 +4894,23 @@ class Board {
     }
     this.todos = (reply.todos as any[]).map(normalizeTodo).filter((todo): todo is Todo => todo !== undefined)
     this.todoRuns = (reply.runs as any[]).map(normalizeTodoRun).filter((run): run is TodoRun => run !== undefined)
+    this.todoSchedules = Array.isArray(reply.schedules)
+      ? (reply.schedules as any[]).map(normalizeTodoSchedule).filter((schedule): schedule is TodoSchedule => schedule !== undefined)
+      : []
+    this.todoAutoAvailable = reply.auto?.available === true
     this.todoStorage = 'ready'
     this.todoError = null
     this.todoRev += 1
     this.emit()
+    // A Host-created automatic run writes its task-card rows directly. Pull
+    // the ledger replacement once when its thread is not in this panel yet so
+    // "view process" can focus the card instead of only opening the Session.
+    if (this.todoRuns.some(run => run.threadId !== undefined && !this.threads.some(thread => thread.id === run.threadId))) {
+      void this.fetchLedgerState().then((state) => {
+        if (this.disposed || state === null) return
+        this.applyLedgerState(state)
+      }).catch(() => undefined)
+    }
   }
 
   /** Turn a Host todo-route failure into the message the panel shows. */
@@ -4849,21 +4982,59 @@ class Board {
     const reply = await this.todoCall('todos', { op: 'update', id, patch })
     const todo = normalizeTodo(reply.todo)
     if (todo === undefined) throw new Error(this.t('todoErrGeneric'))
-    return this.applyTodo(todo)
+    const applied = this.applyTodo(todo)
+    void this.loadTodos().catch(() => undefined)
+    return applied
   }
 
   async stageTodo(id: string, stage: TodoStage): Promise<Todo> {
     const reply = await this.todoCall('todos', { op: 'stage', id, stage })
     const todo = normalizeTodo(reply.todo)
     if (todo === undefined) throw new Error(this.t('todoErrGeneric'))
-    return this.applyTodo(todo)
+    const applied = this.applyTodo(todo)
+    void this.loadTodos().catch(() => undefined)
+    return applied
+  }
+
+  /** Replace one schedule in the local snapshot (one per todo). */
+  private applyTodoSchedule(schedule: TodoSchedule): TodoSchedule {
+    const index = this.todoSchedules.findIndex(item => item.todoId === schedule.todoId)
+    if (index < 0) this.todoSchedules = [...this.todoSchedules, schedule]
+    else {
+      const next = this.todoSchedules.slice()
+      next[index] = schedule
+      this.todoSchedules = next
+    }
+    this.todoRev += 1
+    this.emit()
+    return schedule
+  }
+
+  async scheduleTodo(id: string, at: number): Promise<TodoSchedule> {
+    const reply = await this.todoCall('todos', { op: 'schedule', id, at })
+    if (reply.todo !== undefined) {
+      const todo = normalizeTodo(reply.todo)
+      if (todo !== undefined) this.applyTodo(todo)
+    }
+    const schedule = normalizeTodoSchedule(reply.schedule)
+    if (schedule === undefined) throw new Error(this.t('todoErrGeneric'))
+    return this.applyTodoSchedule(schedule)
+  }
+
+  async unscheduleTodo(id: string): Promise<TodoSchedule> {
+    const reply = await this.todoCall('todos', { op: 'unschedule', id })
+    const schedule = normalizeTodoSchedule(reply.schedule)
+    if (schedule === undefined) throw new Error(this.t('todoErrGeneric'))
+    return this.applyTodoSchedule(schedule)
   }
 
   async createTodoRun(input: any): Promise<TodoRun> {
     const reply = await this.todoCall('todo-runs', { op: 'create', ...input })
     const run = normalizeTodoRun(reply.run)
     if (run === undefined) throw new Error(this.t('todoErrGeneric'))
-    return this.applyTodoRun(run)
+    const applied = this.applyTodoRun(run)
+    void this.loadTodos().catch(() => undefined)
+    return applied
   }
 
   async updateTodoRun(id: string, patch: any): Promise<TodoRun> {
@@ -4916,6 +5087,9 @@ class Board {
     this.todoReconciling = true
     try {
       for (const run of this.todoRuns.slice()) {
+        // Automatic runs are tracked by the Host (panel closed included). The
+        // panel only reconciles manual runs from the live board cards.
+        if (run.trigger !== 'manual') continue
         if (run.threadId === undefined) continue
         const thread = this.threads.find(item => item.id === run.threadId)
         if (thread === undefined) continue
@@ -11778,6 +11952,36 @@ const CSS = `
 .db-todo-run-meta { color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
 .db-todo-run-failure { color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .db-todo-run-noreport { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-todo-run-retry { color: var(--dsw-alias-state-warn-primary); font-size: 11.5px; }
+.db-todo-steps > summary { cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 11.5px; }
+.db-todo-steps > summary:hover { color: var(--dsw-alias-label-primary); }
+.db-todo-steps-list { margin: 4px 0 0; padding-left: 18px; color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.55; }
+.db-todo-steps-list li { margin: 0 0 3px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.db-todo-steps-list code { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+.db-todo-steps-note { margin-top: 3px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-todo-schedule {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+}
+.db-todo-schedule-label { font-weight: 600; }
+.db-todo-schedule.is-armed .db-todo-schedule-label { color: var(--dsw-alias-state-business-primary); }
+.db-todo-schedule.is-blocked .db-todo-schedule-label { color: var(--dsw-alias-state-warn-primary); }
+.db-todo-schedule.is-missed .db-todo-schedule-label { color: var(--dsw-alias-state-error-primary); }
+.db-todo-schedule.is-cancelled .db-todo-schedule-label { color: var(--dsw-alias-label-tertiary); }
+.db-todo-schedule-at { color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
+.db-todo-schedule-note { color: var(--dsw-alias-label-tertiary); }
+.db-todo-schedule-reason { color: var(--dsw-alias-state-warn-primary); }
+.db-todo-auto-busy { color: var(--dsw-alias-label-tertiary); font-size: 11.5px; line-height: 1.5; }
+.db-todo-auto { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px dashed var(--dsw-alias-border-l1); }
+.db-todo-auto-title { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 600; }
+.db-todo-auto-unavailable { color: var(--dsw-alias-state-warn-primary); font-size: 11.5px; line-height: 1.5; }
 .db-todo-report-body { max-height: 240px; margin: 6px 0 0; overflow: auto; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .db-todo-toast { bottom: 12px; }
 .db-todo-form { display: flex; flex-direction: column; gap: 12px; }
@@ -20239,6 +20443,58 @@ function todoSourceLabel(source: Todo['source'], t: Locale): string {
   return t('todoSourceManual')
 }
 
+function todoScheduleLabel(state: TodoSchedule['state'], t: Locale): string {
+  switch (state) {
+    case 'armed': return t('todoAutoArmed')
+    case 'fired': return t('todoAutoFired')
+    case 'missed': return t('todoAutoMissed')
+    case 'blocked': return t('todoAutoBlocked')
+    case 'cancelled': return t('todoAutoCancelled')
+    default: return state
+  }
+}
+
+/** Localized text for one schedule's block/miss reason, falling back to the Host's wording. */
+function todoScheduleReasonText(reason: TodoSchedule['reason'] | undefined, t: Locale): string {
+  if (reason === undefined) return t('todoReasonGeneric')
+  switch (reason.code) {
+    case 'todo-missing': return t('todoReasonTodoMissing')
+    case 'todo-not-open': return t('todoReasonNotOpen')
+    case 'workspace-unavailable': return t('todoReasonWorkspace')
+    case 'permission-unavailable': return t('todoReasonPermission')
+    case 'high-permission-not-allowed': return t('todoReasonHighPermission')
+    case 'auto-review-unavailable': return t('todoReasonAutoReview')
+    case 'not-rerunnable': return t('todoReasonNotRerunnable')
+    case 'missed': return t('todoReasonMissed')
+    case 'retry-limit': return t('todoReasonRetryLimit')
+    case 'superseded': return t('todoReasonSuperseded')
+    default: return reason.message.length > 0 ? reason.message : t('todoReasonGeneric')
+  }
+}
+
+function todoRemainingText(at: number, t: Locale): string {
+  const remaining = at - Date.now()
+  if (!Number.isFinite(remaining) || remaining <= 0) return ''
+  const minutes = Math.ceil(remaining / 60_000)
+  if (minutes < 60) return t('todoAutoRemainingMinutes', { n: minutes })
+  return t('todoAutoRemainingHours', { n: Math.ceil(remaining / 3_600_000) })
+}
+
+function todoRunTriggerLabel(trigger: TodoRunTrigger, t: Locale): string {
+  if (trigger === 'schedule') return t('todoAutoRunTriggerSchedule')
+  if (trigger === 'retry') return t('todoAutoRunTriggerRetry')
+  return t('todoRunTriggerManual')
+}
+
+function todoFailureLabel(run: TodoRun, t: Locale): string {
+  const failure = run.failure
+  if (failure === undefined) return ''
+  if (failure.kind === 'timeout') return t('todoAutoTimeoutFailure')
+  if (failure.kind === 'needs-human') return t('todoAutoNeedsHuman')
+  if (failure.kind === 'interrupted') return t('todoAutoInterrupted')
+  return failure.message.length > 0 ? failure.message : failure.kind
+}
+
 /** The locale-ready policy parts shown on a card. */
 function todoPolicySummary(todo: Todo, t: Locale): string[] {
   const policy = todo.policy
@@ -20367,6 +20623,9 @@ function TodoView(props: {
   const editingTodo = editing !== null && editing !== 'new'
     ? todos.find(todo => todo.id === editing)
     : undefined
+  const editingSchedule = editingTodo === undefined
+    ? undefined
+    : snapshot.todoSchedules.find(item => item.todoId === editingTodo.id)
   const unavailable = snapshot.todoStorage === 'unavailable'
 
   const filters: Array<TodoStage | 'all'> = ['open', 'done', 'dropped', 'all']
@@ -20440,6 +20699,7 @@ function TodoView(props: {
           t={t}
           board={board}
           {...(editingTodo === undefined ? {} : { todo: editingTodo })}
+          {...(editingSchedule === undefined ? {} : { schedule: editingSchedule })}
           workspaces={workspaces}
           models={snapshot.models ?? null}
           permissions={snapshot.permissions ?? null}
@@ -20474,6 +20734,10 @@ function TodoCard(props: {
   const ready = todoReady(todo) && workspace !== undefined
   const blocker = todoLaunchBlocker(todo, runs, workspace, snapshot, t)
   const policyParts = todoPolicySummary(todo, t)
+  const schedule = snapshot.todoSchedules.find(item => item.todoId === todo.id)
+  const workspaceAutoBusy = todo.workspaceId !== undefined
+    && snapshot.todoRuns.some(run => run.todoId !== todo.id && run.trigger !== 'manual'
+      && ACTIVE_TODO_RUN_STATUSES.has(run.status) && run.brief.workspaceId === todo.workspaceId)
 
   const changeStage = async (stage: TodoStage): Promise<void> => {
     if (busy) return
@@ -20481,6 +20745,20 @@ function TodoCard(props: {
     setActionError('')
     try {
       await board.stageTodo(todo.id, stage)
+    } catch (error: any) {
+      setActionError(errorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** Cancel this todo's still-armed one-shot plan. */
+  const cancelSchedule = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setActionError('')
+    try {
+      await board.unscheduleTodo(todo.id)
     } catch (error: any) {
       setActionError(errorMessage(error))
     } finally {
@@ -20625,6 +20903,35 @@ function TodoCard(props: {
         <div className="db-todo-blocked" data-db="todo-blocked">{blocker}</div>
       ) : null}
       {actionError.length > 0 ? <div className="db-todo-action-error" role="alert">{actionError}</div> : null}
+      {schedule !== undefined && todo.stage === 'open' ? (
+        <div className={`db-todo-schedule is-${schedule.state}`} data-db="todo-schedule" data-schedule-state={schedule.state}>
+          <span className="db-todo-schedule-label" data-db="todo-schedule-label">{todoScheduleLabel(schedule.state, t)}</span>
+          <span className="db-todo-schedule-at">{t('todoAutoAt', { time: todoDateText(schedule.at) })}</span>
+          {schedule.state === 'armed' ? (
+            <span className="db-todo-schedule-note">{todoRemainingText(schedule.at, t)}</span>
+          ) : null}
+          {schedule.state === 'blocked' ? (
+            <span className="db-todo-schedule-reason" data-db="todo-schedule-reason">{todoScheduleReasonText(schedule.reason, t)}</span>
+          ) : null}
+          {schedule.state === 'missed' ? <span className="db-todo-schedule-note">{t('todoAutoMissedHint')}</span> : null}
+          {schedule.state === 'fired' ? <span className="db-todo-schedule-note">{t('todoAutoFiredHint')}</span> : null}
+          <span className="db-spacer" />
+          {schedule.state === 'armed' ? (
+            <button
+              type="button"
+              className="db-btn is-quiet"
+              data-db="todo-schedule-cancel"
+              disabled={busy}
+              title={t('todoAutoCancelHint')}
+              onClick={() => { void cancelSchedule() }}
+            >{t('todoAutoCancel')}</button>
+          ) : null}
+          {schedule.state !== 'fired' ? (
+            <button type="button" className="db-btn is-quiet" data-db="todo-schedule-edit" onClick={onEdit}>{t('todoAutoReschedule')}</button>
+          ) : null}
+        </div>
+      ) : null}
+      {workspaceAutoBusy ? <div className="db-todo-auto-busy" data-db="todo-auto-busy">{t('todoAutoWorkspaceBusy')}</div> : null}
       <p className="db-todo-goal">{todo.goal}</p>
       <div className="db-todo-policy">
         {policyParts.map(part => <span key={part} className="db-todo-policy-item">{part}</span>)}
@@ -20646,7 +20953,10 @@ function TodoCard(props: {
             <div key={run.id} className={`db-todo-run is-${run.status}`} data-run-id={run.id} data-run-status={run.status}>
               <div className="db-todo-run-head">
                 <span className={`db-todo-run-state is-${run.status}`}>{todoRunLabel(run.status, t)}</span>
-                <span className="db-todo-run-meta">{t('todoRunTriggerManual')}</span>
+                <span className="db-todo-run-meta" data-run-trigger={run.trigger}>{todoRunTriggerLabel(run.trigger, t)}</span>
+                {run.trigger === 'retry' && run.retryIndex !== undefined ? (
+                  <span className="db-todo-run-meta">{t('todoAutoRetryMeta', { n: run.retryIndex })}</span>
+                ) : null}
                 <span className="db-todo-run-meta">{run.launch === 'direct' ? t('todoRunLaunchDirect') : t('todoRunLaunchComposer')}</span>
                 <span className="db-todo-run-meta" title={new Date(run.createdAt).toLocaleString()}>{todoDateText(run.createdAt)}</span>
                 {run.endedAt !== undefined && run.startedAt !== undefined ? (
@@ -20661,7 +20971,23 @@ function TodoCard(props: {
                 >{t('todoViewProcess')}</button>
               </div>
               {run.failure !== undefined ? (
-                <div className="db-todo-run-failure">{run.failure.message.length > 0 ? run.failure.message : run.failure.kind}</div>
+                <div className="db-todo-run-failure">{todoFailureLabel(run, t)}</div>
+              ) : null}
+              {run.nextRetryAt !== undefined ? (
+                <div className="db-todo-run-retry" data-db="todo-run-retry">{t('todoAutoNextRetry', { time: todoDateText(run.nextRetryAt) })}</div>
+              ) : null}
+              {run.steps !== undefined && run.steps.length > 0 ? (
+                <details className="db-todo-steps">
+                  <summary>{t('todoAutoSteps')}</summary>
+                  <ol className="db-todo-steps-list">
+                    {run.steps.map((step, index) => (
+                      <li key={index}>
+                        {step.kind === 'tool' && step.name !== undefined ? <code>{step.name}</code> : null} {step.summary}
+                      </li>
+                    ))}
+                  </ol>
+                  <div className="db-todo-steps-note">{t('todoAutoStepsHint')}</div>
+                </details>
               ) : null}
               {run.report !== undefined ? (
                 <details className="db-todo-report">
@@ -20684,6 +21010,7 @@ function TodoDialog(props: {
   t: Locale
   board: Board
   todo?: Todo
+  schedule?: TodoSchedule
   workspaces: WorkspaceRow[]
   models: ModelChoice[] | null
   permissions: PermissionChoice[] | null
@@ -20691,7 +21018,7 @@ function TodoDialog(props: {
   agents: AgentChoice[] | null
   onClose: () => void
 }) {
-  const { t, board, todo, workspaces, models, permissions, permissionDefault, agents, onClose } = props
+  const { t, board, todo, schedule, workspaces, models, permissions, permissionDefault, agents, onClose } = props
   const [title, setTitle] = useState(todo?.title ?? '')
   const [goal, setGoal] = useState(todo?.goal ?? '')
   const [context, setContext] = useState(todo?.context ?? '')
@@ -20705,6 +21032,10 @@ function TodoDialog(props: {
   const [permission, setPermission] = useState(todo?.policy.permission ?? '')
   const [agent, setAgent] = useState(todo?.policy.agentPreset ?? '')
   const [report, setReport] = useState(todo?.policy.report.enabled ?? true)
+  const [retryMax, setRetryMax] = useState(String(todo?.policy.retry?.max ?? 0))
+  const [timeoutMin, setTimeoutMin] = useState(String(Math.max(1, Math.round((todo?.policy.timeoutMs ?? TODO_DEFAULT_TIMEOUT_MS) / 60_000))))
+  const [allowHigh, setAllowHigh] = useState(todo?.policy.unattended?.allowHighPermission === true)
+  const [scheduleAt, setScheduleAt] = useState(schedule?.state === 'armed' ? toTodoDateTimeInput(schedule.at) : '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const goalRef = useRef<HTMLTextAreaElement | null>(null)
@@ -20716,6 +21047,10 @@ function TodoDialog(props: {
   const effortOptions = currentModel?.efforts ?? []
   const templateId = todo?.policy.report.templateId ?? 'builtin:standard'
   const templateName = findTodoReportTemplate(templateId)?.name ?? templateId
+  const autoAvailable = board.getSnapshot().todoAutoAvailable === true
+  const highPermission = permission === 'auto' || permission === 'danger-full-access'
+  const minTimeoutMinutes = Math.max(1, Math.ceil(TODO_MIN_TIMEOUT_MS / 60_000))
+  const maxTimeoutMinutes = Math.floor(TODO_MAX_TIMEOUT_MS / 60_000)
 
   const submit = async (): Promise<void> => {
     if (busy) return
@@ -20727,6 +21062,35 @@ function TodoDialog(props: {
       setError(t('todoErrDueInvalid'))
       return
     }
+    const retryNumber = Number(retryMax)
+    if (retryMax.trim().length === 0 || !Number.isInteger(retryNumber) || retryNumber < 0 || retryNumber > TODO_RETRY_MAX_LIMIT) {
+      setError(t('todoErrRetryInvalid'))
+      return
+    }
+    const timeoutNumber = Number(timeoutMin)
+    const timeoutMs = timeoutNumber * 60_000
+    if (timeoutMin.trim().length === 0 || !Number.isInteger(timeoutNumber)
+      || timeoutMs < TODO_MIN_TIMEOUT_MS || timeoutMs > TODO_MAX_TIMEOUT_MS) {
+      setError(t('todoErrTimeoutInvalid'))
+      return
+    }
+    const scheduleFilled = scheduleAt.trim().length > 0
+    const scheduleTarget = scheduleFilled ? fromTodoDateTimeInput(scheduleAt) : null
+    if (scheduleFilled) {
+      if (workspaceId.trim().length === 0) {
+        setError(t('todoErrScheduleNeedsWorkspace'))
+        return
+      }
+      if (scheduleTarget === null) {
+        setError(t('todoErrSchedulePast'))
+        return
+      }
+      const unchanged = schedule !== undefined && schedule.state === 'armed' && schedule.at === scheduleTarget
+      if (!unchanged && scheduleTarget <= Date.now()) {
+        setError(t('todoErrSchedulePast'))
+        return
+      }
+    }
     const selectedWorkspace = workspaces.find(item => item.workspaceId === workspaceId)
     const workspaceFields = workspaceId.length === 0
       ? { workspaceId: null, workspacePath: null }
@@ -20736,8 +21100,12 @@ function TodoDialog(props: {
     const policy = {
       model: model.trim(),
       effort: effort.trim(),
-      permission,
+      // A scheduled run cannot inherit the Session default; pin the safe tier.
+      permission: permission || (scheduleFilled ? 'workspace-write' : ''),
       agentPreset: agent,
+      retry: { max: retryNumber },
+      timeoutMs,
+      unattended: { allowHighPermission: highPermission && allowHigh },
       report: { enabled: report, templateId },
     }
     const fields = {
@@ -20754,8 +21122,14 @@ function TodoDialog(props: {
     setBusy(true)
     setError('')
     try {
-      if (todo === undefined) await board.addTodo(fields)
-      else await board.updateTodo(todo.id, fields)
+      const saved = todo === undefined ? await board.addTodo(fields) : await board.updateTodo(todo.id, fields)
+      if (scheduleFilled && scheduleTarget !== null) {
+        if (!(schedule !== undefined && schedule.state === 'armed' && schedule.at === scheduleTarget)) {
+          await board.scheduleTodo(saved.id, scheduleTarget)
+        }
+      } else if (schedule !== undefined && schedule.state === 'armed') {
+        await board.unscheduleTodo(saved.id)
+      }
       board.notify(todo === undefined ? t('todoCreated') : t('todoSaved'))
       onClose()
     } catch (failure: any) {
@@ -20857,6 +21231,81 @@ function TodoDialog(props: {
             </label>
           </div>
         </div>
+        <div className="db-todo-auto" data-db="todo-auto-form">
+          <div className="db-todo-auto-title">{t('todoAutoSection')}</div>
+          <span className="db-field-hint">{t('todoAutoSetupHint')}</span>
+          {!autoAvailable ? (
+            <div className="db-todo-auto-unavailable" role="status" data-db="todo-auto-unavailable">{t('todoAutoUnavailable')}</div>
+          ) : null}
+          <div className="db-todo-form-row">
+            <label className="db-field">
+              <span className="db-field-label">{t('todoAutoScheduleAt')}</span>
+              <input
+                type="datetime-local"
+                className="db-text-input"
+                data-db="todo-field-schedule"
+                value={scheduleAt}
+                disabled={!autoAvailable}
+                onChange={event => { setScheduleAt(event.target.value); setError('') }}
+              />
+              <span className="db-field-hint">{t('todoAutoScheduleHint')}</span>
+              <span className="db-field-hint">{t('todoAutoScheduleNone')}</span>
+              {schedule !== undefined && schedule.state !== 'armed' ? (
+                <span className="db-field-hint" data-db="todo-field-schedule-state">
+                  {todoScheduleLabel(schedule.state, t)}
+                  {schedule.reason !== undefined ? ` · ${todoScheduleReasonText(schedule.reason, t)}` : ''}
+                </span>
+              ) : null}
+            </label>
+            <label className="db-field">
+              <span className="db-field-label">{t('todoAutoRetry')}</span>
+              <input
+                type="number"
+                className="db-text-input"
+                data-db="todo-field-retry"
+                min={0}
+                max={TODO_RETRY_MAX_LIMIT}
+                step={1}
+                value={retryMax}
+                onChange={event => { setRetryMax(event.target.value); setError('') }}
+              />
+              <span className="db-field-hint">{t('todoAutoRetryHint')}</span>
+            </label>
+          </div>
+          <div className="db-todo-form-row">
+            <label className="db-field">
+              <span className="db-field-label">{t('todoAutoTimeout')}</span>
+              <input
+                type="number"
+                className="db-text-input"
+                data-db="todo-field-timeout"
+                min={minTimeoutMinutes}
+                max={maxTimeoutMinutes}
+                step={1}
+                value={timeoutMin}
+                onChange={event => { setTimeoutMin(event.target.value); setError('') }}
+              />
+              <span className="db-field-hint">{t('todoAutoTimeoutHint')}</span>
+            </label>
+            <div className="db-field">
+              {highPermission ? (
+                <>
+                  <span className="db-field-label">{t('todoAutoAllowHigh')}</span>
+                  <label className="db-todo-check">
+                    <input
+                      type="checkbox"
+                      data-db="todo-field-allow-high"
+                      checked={allowHigh}
+                      onChange={event => { setAllowHigh(event.target.checked); setError('') }}
+                    />
+                    <span>{t('todoAutoAllowHigh')}</span>
+                  </label>
+                  <span className="db-field-hint">{t('todoAutoAllowHighHint')}</span>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
         <div className="db-todo-form-row">
           <label className="db-field">
             <span className="db-field-label">{t('todoFieldModel')}</span>
@@ -20892,7 +21341,16 @@ function TodoDialog(props: {
           </label>
           <label className="db-field">
             <span className="db-field-label">{t('todoFieldPermission')}</span>
-            <select data-db="todo-field-permission" value={permission} onChange={event => setPermission(event.target.value)}>
+            <select
+              data-db="todo-field-permission"
+              value={permission}
+              onChange={event => {
+                setPermission(event.target.value)
+                // Changing the tier invalidates the earlier unattended opt-in.
+                setAllowHigh(false)
+                setError('')
+              }}
+            >
               <option value="">{permissionDefault.length > 0 ? t('todoDefaultWith', { name: presetName(t, 'permission', permissionDefault, permissionDefault) }) : t('todoDefault')}</option>
               {(permissions ?? []).map(item => <option key={item.value} value={item.value}>{presetName(t, 'permission', item.value, item.name)}</option>)}
               {permission.length > 0 && !(permissions ?? []).some(item => item.value === permission) ? (

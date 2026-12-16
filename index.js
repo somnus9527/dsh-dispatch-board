@@ -18,6 +18,14 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, realpathSync, statSync, truncateSync } from 'node:fs'
 import { dirname, isAbsolute, join, sep } from 'node:path'
 import { homedir } from 'node:os'
+import {
+  TODO_DEFAULT_TIMEOUT_MS, TODO_MAX_TIMEOUT_MS, TODO_MIN_TIMEOUT_MS, TODO_RETRY_MAX_LIMIT,
+  briefFromTodo, composeTodoPrompt, resolveTodoPolicy,
+} from './src/todo.ts'
+import {
+  TODO_AUTO_TICK_MS, autoRequestId, analyzeTodoAutoTurn, mayAutoRetry,
+  planTodoAutoTick, todoAutoRetryDelayMs,
+} from './src/todo-auto.ts'
 
 export const name = 'dsh-dispatch-board'
 export const inject = ['connection']
@@ -35,6 +43,7 @@ const TODO_STAGES = ['open', 'done', 'dropped']
 /** One implementation run's lifecycle; mapped from the panel turn status. */
 const TODO_RUN_STATUSES = ['queued', 'running', 'needs-input', 'succeeded', 'failed', 'cancelled']
 const TODO_ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'needs-input'])
+const TODO_SCHEDULE_STATES = ['armed', 'blocked', 'fired', 'missed', 'cancelled']
 /** Built-in report template id; future templates extend the same registry shape. */
 const DEFAULT_REPORT_TEMPLATE_ID = 'builtin:standard'
 /** Longest title derived from a goal's first line. */
@@ -90,6 +99,9 @@ function defaultTodoPolicy() {
     effort: '',
     permission: '',
     agentPreset: '',
+    retry: { max: 0 },
+    timeoutMs: TODO_DEFAULT_TIMEOUT_MS,
+    unattended: { allowHighPermission: false },
     report: { enabled: true, templateId: DEFAULT_REPORT_TEMPLATE_ID },
   }
 }
@@ -110,6 +122,16 @@ function normalizeStoredTodoPolicy(raw) {
     ? report.templateId
     : DEFAULT_REPORT_TEMPLATE_ID
   out.report = report
+  const retry = isRecord(out.retry) ? out.retry : {}
+  out.retry = {
+    max: Number.isInteger(retry.max) && retry.max >= 0 ? Math.min(retry.max, TODO_RETRY_MAX_LIMIT) : 0,
+  }
+  out.timeoutMs = Number.isInteger(out.timeoutMs)
+    && out.timeoutMs >= TODO_MIN_TIMEOUT_MS && out.timeoutMs <= TODO_MAX_TIMEOUT_MS
+    ? out.timeoutMs
+    : TODO_DEFAULT_TIMEOUT_MS
+  const unattended = isRecord(out.unattended) ? out.unattended : {}
+  out.unattended = { allowHighPermission: unattended.allowHighPermission === true }
   return out
 }
 
@@ -119,7 +141,9 @@ function normalizeStoredTodoPolicy(raw) {
  */
 function applyTodoPolicyPatch(current, patch) {
   if (!isRecord(patch)) throw new TodoRequestError('bad-field', 'policy must be an object')
-  rejectUnknownFields(patch, new Set(['model', 'effort', 'permission', 'agentPreset', 'report']), 'policy')
+  rejectUnknownFields(patch, new Set([
+    'model', 'effort', 'permission', 'agentPreset', 'report', 'retry', 'timeoutMs', 'unattended',
+  ]), 'policy')
   const next = { ...current }
   for (const field of ['model', 'effort', 'permission', 'agentPreset']) {
     if (!Object.hasOwn(patch, field)) continue
@@ -142,6 +166,44 @@ function applyTodoPolicyPatch(current, patch) {
       merged.templateId = report.templateId.trim()
     }
     next.report = merged
+  }
+  if (Object.hasOwn(patch, 'retry')) {
+    const retry = patch.retry
+    if (!isRecord(retry)) throw new TodoRequestError('bad-field', 'policy.retry must be an object')
+    rejectUnknownFields(retry, new Set(['max']), 'policy.retry')
+    const merged = isRecord(next.retry) ? { ...next.retry } : {}
+    if (Object.hasOwn(retry, 'max')) {
+      if (!Number.isInteger(retry.max) || retry.max < 0 || retry.max > TODO_RETRY_MAX_LIMIT) {
+        throw new TodoRequestError('bad-field', `policy.retry.max must be an integer from 0 to ${TODO_RETRY_MAX_LIMIT}`)
+      }
+      merged.max = retry.max
+    }
+    next.retry = merged
+  }
+  if (Object.hasOwn(patch, 'timeoutMs')) {
+    const value = patch.timeoutMs
+    if (!Number.isInteger(value) || value < TODO_MIN_TIMEOUT_MS || value > TODO_MAX_TIMEOUT_MS) {
+      throw new TodoRequestError('bad-field', `policy.timeoutMs must be an integer from ${TODO_MIN_TIMEOUT_MS} to ${TODO_MAX_TIMEOUT_MS}`)
+    }
+    next.timeoutMs = value
+  }
+  if (Object.hasOwn(patch, 'unattended')) {
+    const unattended = patch.unattended
+    if (!isRecord(unattended)) throw new TodoRequestError('bad-field', 'policy.unattended must be an object')
+    rejectUnknownFields(unattended, new Set(['allowHighPermission']), 'policy.unattended')
+    const merged = isRecord(next.unattended) ? { ...next.unattended } : {}
+    if (Object.hasOwn(unattended, 'allowHighPermission')) {
+      if (typeof unattended.allowHighPermission !== 'boolean') {
+        throw new TodoRequestError('bad-field', 'policy.unattended.allowHighPermission must be a boolean')
+      }
+      merged.allowHighPermission = unattended.allowHighPermission
+    }
+    next.unattended = merged
+  }
+  // A new permission preset invalidates an earlier high-permission opt-in.
+  if (Object.hasOwn(patch, 'permission') && next.permission !== current.permission
+    && !Object.hasOwn(patch, 'unattended')) {
+    next.unattended = { ...(isRecord(next.unattended) ? next.unattended : {}), allowHighPermission: false }
   }
   return next
 }
@@ -189,7 +251,7 @@ function normalizeStoredTodoRun(raw) {
   if (typeof raw.id !== 'string' || raw.id.length === 0) return undefined
   if (typeof raw.todoId !== 'string' || raw.todoId.length === 0) return undefined
   const out = { ...raw, v: 1, id: raw.id, todoId: raw.todoId }
-  out.trigger = typeof raw.trigger === 'string' && raw.trigger.length > 0 ? raw.trigger : 'manual'
+  out.trigger = raw.trigger === 'schedule' || raw.trigger === 'retry' ? raw.trigger : 'manual'
   out.launch = raw.launch === 'composer' ? 'composer' : 'direct'
   out.createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now()
   out.status = TODO_RUN_STATUSES.includes(raw.status) ? raw.status : 'queued'
@@ -210,9 +272,45 @@ function normalizeStoredTodoRun(raw) {
   } else {
     delete out.failure
   }
-  for (const field of ['startedAt', 'endedAt']) {
+  for (const field of ['startedAt', 'endedAt', 'scheduledFor', 'nextRetryAt']) {
     if (Number.isFinite(raw[field])) out[field] = raw[field]
     else delete out[field]
+  }
+  if (!(Number.isInteger(raw.retryIndex) && raw.retryIndex >= 0)) delete out.retryIndex
+  if (typeof raw.retryOf !== 'string' || raw.retryOf.length === 0) delete out.retryOf
+  if (Array.isArray(raw.steps)) {
+    out.steps = []
+    for (const item of raw.steps.slice(0, 20)) {
+      if (!isRecord(item) || typeof item.summary !== 'string') continue
+      if (item.kind !== 'tool' && item.kind !== 'note') continue
+      out.steps.push({
+        kind: item.kind,
+        ...(typeof item.name === 'string' && item.name.length > 0 ? { name: item.name } : {}),
+        summary: item.summary.slice(0, 200),
+      })
+    }
+  } else {
+    delete out.steps
+  }
+  return out
+}
+
+/** Normalize a stored one-shot schedule; invalid records are skipped. */
+function normalizeStoredSchedule(raw) {
+  if (!isRecord(raw)) return undefined
+  if (typeof raw.todoId !== 'string' || raw.todoId.length === 0) return undefined
+  if (typeof raw.at !== 'number' || !Number.isFinite(raw.at)) return undefined
+  if (!TODO_SCHEDULE_STATES.includes(raw.state)) return undefined
+  const out = { ...raw, v: 1, todoId: raw.todoId, at: raw.at, state: raw.state }
+  out.createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now()
+  out.updatedAt = Number.isFinite(raw.updatedAt) ? raw.updatedAt : out.createdAt
+  if (Number.isFinite(raw.firedAt)) out.firedAt = raw.firedAt
+  else delete out.firedAt
+  if (typeof raw.runId !== 'string' || raw.runId.length === 0) delete out.runId
+  if (isRecord(raw.reason) && typeof raw.reason.code === 'string' && typeof raw.reason.message === 'string') {
+    out.reason = { code: raw.reason.code, message: raw.reason.message }
+  } else {
+    delete out.reason
   }
   return out
 }
@@ -227,6 +325,16 @@ function normalizeStoredResolvedPolicy(raw) {
   report.enabled = typeof report.enabled === 'boolean' ? report.enabled : true
   report.template = isRecord(report.template) ? report.template : null
   out.report = report
+  const retry = isRecord(out.retry) ? out.retry : {}
+  out.retry = {
+    max: Number.isInteger(retry.max) && retry.max >= 0 ? Math.min(retry.max, TODO_RETRY_MAX_LIMIT) : 0,
+  }
+  out.timeoutMs = Number.isInteger(out.timeoutMs)
+    && out.timeoutMs >= TODO_MIN_TIMEOUT_MS && out.timeoutMs <= TODO_MAX_TIMEOUT_MS
+    ? out.timeoutMs
+    : TODO_DEFAULT_TIMEOUT_MS
+  const unattended = isRecord(out.unattended) ? out.unattended : {}
+  out.unattended = { allowHighPermission: unattended.allowHighPermission === true }
   return out
 }
 
@@ -374,6 +482,7 @@ function openLedger(file) {
     CREATE TABLE IF NOT EXISTS todos (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS todo_runs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS todo_idempotency (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS todo_schedules (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `)
   const upsert = {
     threads: db.prepare('INSERT INTO threads (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
@@ -457,6 +566,9 @@ function openLedger(file) {
     writeRun: db.prepare('INSERT INTO todo_runs (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
     readIdempotency: db.prepare('SELECT value FROM todo_idempotency WHERE key = ?'),
     writeIdempotency: db.prepare('INSERT INTO todo_idempotency (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+    readSchedules: db.prepare('SELECT key, value FROM todo_schedules'),
+    readSchedule: db.prepare('SELECT value FROM todo_schedules WHERE key = ?'),
+    writeSchedule: db.prepare('INSERT INTO todo_schedules (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
   }
   return { db, upsert, remove, readRows: rows, meta, global, setMeta, count, transaction, allRoots, rootsOf, setRoots, todo }
 }
@@ -474,6 +586,7 @@ const TODO_RUN_CREATE_FIELDS = new Set([
 ])
 const TODO_RUN_UPDATE_FIELDS = new Set([
   'status', 'threadId', 'startTurnId', 'sessionId', 'report', 'failure', 'startedAt', 'endedAt',
+  'nextRetryAt', 'steps',
 ])
 const TODO_BRIEF_FIELDS = new Set([
   'title', 'goal', 'context', 'prohibitions', 'acceptance', 'workspaceId', 'workspacePath',
@@ -533,6 +646,29 @@ function createTodoStore(opened, onBadRecord) {
     return parse(row, normalizeStoredTodoRun, 'todo run', id)
   }
   const activeRunOf = (todoId) => listRuns().find(run => run.todoId === todoId && TODO_ACTIVE_RUN_STATUSES.has(run.status))
+  const listSchedules = () => readAll(stmt.readSchedules, normalizeStoredSchedule, 'todo schedule')
+    .sort((left, right) => left.at - right.at)
+  const getSchedule = (todoId) => parse(stmt.readSchedule.get(todoId), normalizeStoredSchedule, 'todo schedule', todoId)
+  const writeSchedule = (schedule) => {
+    stmt.writeSchedule.run(schedule.todoId, JSON.stringify(schedule))
+    return schedule
+  }
+  const AUTO_TRIGGERS = new Set(['schedule', 'retry'])
+  /** Remove every unclaimed retry marker of one Todo (manual action supersedes them). */
+  const clearPendingRetry = (todoId) => {
+    for (const run of listRuns()) {
+      if (run.todoId !== todoId || run.nextRetryAt === undefined) continue
+      const next = { ...run }
+      delete next.nextRetryAt
+      stmt.writeRun.run(next.id, JSON.stringify(next))
+    }
+  }
+  /** An active automatic run in one workspace blocks another automatic claim there. */
+  const workspaceHasActiveAuto = (workspaceId) => listRuns().some(run => (
+    AUTO_TRIGGERS.has(run.trigger)
+    && TODO_ACTIVE_RUN_STATUSES.has(run.status)
+    && run.brief?.workspaceId === workspaceId
+  ))
 
   /** Validate and default a policy supplied when a Todo is created. */
   const newTodoPolicy = (input) => {
@@ -588,12 +724,17 @@ function createTodoStore(opened, onBadRecord) {
   const resolvedPolicyForRun = (raw, todoPolicy) => {
     const source = raw === undefined ? {} : raw
     if (!isRecord(source)) throw new TodoRequestError('bad-field', 'policy must be an object')
-    rejectUnknownFields(source, new Set(['model', 'effort', 'permission', 'agentPreset', 'report']), 'policy')
+    rejectUnknownFields(source, new Set([
+      'model', 'effort', 'permission', 'agentPreset', 'report', 'retry', 'timeoutMs', 'unattended',
+    ]), 'policy')
     const policy = {
       model: typeof source.model === 'string' ? source.model : todoPolicy.model,
       effort: typeof source.effort === 'string' ? source.effort : todoPolicy.effort,
       permission: typeof source.permission === 'string' ? source.permission : todoPolicy.permission,
       agentPreset: typeof source.agentPreset === 'string' ? source.agentPreset : todoPolicy.agentPreset,
+      retry: { max: Number.isInteger(todoPolicy.retry?.max) ? todoPolicy.retry.max : 0 },
+      timeoutMs: Number.isInteger(todoPolicy.timeoutMs) ? todoPolicy.timeoutMs : TODO_DEFAULT_TIMEOUT_MS,
+      unattended: { allowHighPermission: todoPolicy.unattended?.allowHighPermission === true },
       report: { enabled: todoPolicy.report.enabled, template: null },
     }
     if (source.report !== undefined) {
@@ -605,6 +746,32 @@ function createTodoStore(opened, onBadRecord) {
       }
       if (Object.hasOwn(source.report, 'template')) {
         policy.report.template = templateSnapshot(source.report.template)
+      }
+    }
+    if (source.retry !== undefined) {
+      if (!isRecord(source.retry)) throw new TodoRequestError('bad-field', 'policy.retry must be an object')
+      rejectUnknownFields(source.retry, new Set(['max']), 'policy.retry')
+      if (Object.hasOwn(source.retry, 'max')) {
+        if (!Number.isInteger(source.retry.max) || source.retry.max < 0 || source.retry.max > TODO_RETRY_MAX_LIMIT) {
+          throw new TodoRequestError('bad-field', `policy.retry.max must be an integer from 0 to ${TODO_RETRY_MAX_LIMIT}`)
+        }
+        policy.retry.max = source.retry.max
+      }
+    }
+    if (source.timeoutMs !== undefined) {
+      if (!Number.isInteger(source.timeoutMs) || source.timeoutMs < TODO_MIN_TIMEOUT_MS || source.timeoutMs > TODO_MAX_TIMEOUT_MS) {
+        throw new TodoRequestError('bad-field', `policy.timeoutMs must be an integer from ${TODO_MIN_TIMEOUT_MS} to ${TODO_MAX_TIMEOUT_MS}`)
+      }
+      policy.timeoutMs = source.timeoutMs
+    }
+    if (source.unattended !== undefined) {
+      if (!isRecord(source.unattended)) throw new TodoRequestError('bad-field', 'policy.unattended must be an object')
+      rejectUnknownFields(source.unattended, new Set(['allowHighPermission']), 'policy.unattended')
+      if (Object.hasOwn(source.unattended, 'allowHighPermission')) {
+        if (typeof source.unattended.allowHighPermission !== 'boolean') {
+          throw new TodoRequestError('bad-field', 'policy.unattended.allowHighPermission must be a boolean')
+        }
+        policy.unattended.allowHighPermission = source.unattended.allowHighPermission
       }
     }
     return policy
@@ -690,6 +857,9 @@ function createTodoStore(opened, onBadRecord) {
     }
     next.updatedAt = Date.now()
     stmt.writeTodo.run(next.id, JSON.stringify(next))
+    // Editing the brief or strategy is a human takeover: a retry queued for
+    // the old content no longer matches what the user asked for.
+    clearPendingRetry(next.id)
     return next
   }
 
@@ -707,8 +877,16 @@ function createTodoStore(opened, onBadRecord) {
         throw new TodoRequestError('active-run', `待办 ${id} 已有进行中的实施（${active.id}），请先等待结束或停止后再改阶段`, 409)
       }
     }
-    const next = { ...current, stage, updatedAt: Date.now() }
+    const now = Date.now()
+    const next = { ...current, stage, updatedAt: now }
     stmt.writeTodo.run(next.id, JSON.stringify(next))
+    if (stage !== 'open') {
+      const schedule = getSchedule(id)
+      if (schedule !== undefined && schedule.state === 'armed') {
+        writeSchedule({ ...schedule, state: 'cancelled', updatedAt: now })
+      }
+      clearPendingRetry(id)
+    }
     return next
   }
 
@@ -759,8 +937,113 @@ function createTodoStore(opened, onBadRecord) {
       prompt: input.prompt,
     }
     stmt.writeRun.run(run.id, JSON.stringify(run))
+    // Starting a manual run cancels a pending automatic retry.
+    clearPendingRetry(todoId)
     return run
   }
+
+  /** Build the immutable snapshot one automatic run carries from the current Todo. */
+  const automaticRun = (todo, trigger, extra, now = Date.now()) => {
+    const brief = briefFromTodo(todo)
+    const policy = resolveTodoPolicy(todo.policy)
+    return {
+      v: 1,
+      id: randomUUID(),
+      todoId: todo.id,
+      trigger,
+      launch: 'direct',
+      createdAt: now,
+      status: 'queued',
+      ...extra,
+      brief,
+      policy,
+      prompt: composeTodoPrompt(brief, policy),
+    }
+  }
+
+  /** Arm or re-arm one Todo's single one-shot plan. */
+  const armSchedule = (todoId, at, now = Date.now()) => {
+    if (typeof todoId !== 'string' || todoId.length === 0) throw new TodoRequestError('bad-field', 'id is required')
+    if (typeof at !== 'number' || !Number.isFinite(at) || at <= now) {
+      throw new TodoRequestError('bad-field', 'at must be a finite timestamp in the future')
+    }
+    return opened.transaction(() => {
+      let todo = getTodo(todoId)
+      if (todo === undefined) throw new TodoRequestError('not-found', `待办 ${todoId} 不存在`, 404)
+      // An automatic run cannot inherit the session default; pin the safe
+      // workspace-write preset when the Todo has no explicit permission.
+      if (!todo.policy.permission) {
+        todo = { ...todo, policy: { ...todo.policy, permission: 'workspace-write' }, updatedAt: now }
+        stmt.writeTodo.run(todo.id, JSON.stringify(todo))
+      }
+      const existing = getSchedule(todoId)
+      const schedule = {
+        v: 1,
+        todoId,
+        at,
+        state: 'armed',
+        createdAt: existing === undefined ? now : existing.createdAt,
+        updatedAt: now,
+      }
+      writeSchedule(schedule)
+      // Arming a new plan is also a human takeover of a pending retry.
+      clearPendingRetry(todoId)
+      return { schedule, todo }
+    })
+  }
+
+  /** Cancel an armed plan. A plan already past armed is left as its terminal record. */
+  const unschedule = (todoId, now = Date.now()) => {
+    if (typeof todoId !== 'string' || todoId.length === 0) throw new TodoRequestError('bad-field', 'id is required')
+    const current = getSchedule(todoId)
+    if (current === undefined) throw new TodoRequestError('not-found', `待办 ${todoId} 没有定时计划`, 404)
+    if (current.state !== 'armed') return current
+    return writeSchedule({ ...current, state: 'cancelled', updatedAt: now })
+  }
+
+  /** Move one still-armed plan to a terminal state (missed/blocked) exactly once. */
+  const transitionSchedule = (todoId, expectedAt, state, extra = {}) => opened.transaction(() => {
+    const current = getSchedule(todoId)
+    if (current === undefined || current.state !== 'armed' || current.at !== expectedAt) return undefined
+    return writeSchedule({ ...current, ...extra, state, updatedAt: Date.now() })
+  })
+
+  /** Atomically claim a due plan: create its queued run and mark the plan fired. */
+  const claimScheduledRun = (todoId, at, now = Date.now()) => opened.transaction(() => {
+    const schedule = getSchedule(todoId)
+    if (schedule === undefined || schedule.state !== 'armed' || schedule.at !== at) return undefined
+    const todo = getTodo(todoId)
+    if (todo === undefined || todo.stage !== 'open') return undefined
+    const runs = listRuns()
+    if (runs.some(run => run.todoId === todoId && TODO_ACTIVE_RUN_STATUSES.has(run.status))) return undefined
+    if (todo.workspaceId !== undefined && workspaceHasActiveAuto(todo.workspaceId)) return undefined
+    const run = automaticRun(todo, 'schedule', { scheduledFor: at }, now)
+    stmt.writeRun.run(run.id, JSON.stringify(run))
+    writeSchedule({ ...schedule, state: 'fired', firedAt: now, updatedAt: now, runId: run.id })
+    return run
+  })
+
+  /** Atomically claim one due retry into a fresh run and clear the old marker. */
+  const claimRetryRun = (runId, now = Date.now()) => opened.transaction(() => {
+    const previous = getRun(runId)
+    if (previous === undefined || previous.status !== 'failed' || typeof previous.nextRetryAt !== 'number') return undefined
+    if (previous.nextRetryAt > now || !AUTO_TRIGGERS.has(previous.trigger)) return undefined
+    const all = listRuns()
+    const newest = all.filter(run => run.todoId === previous.todoId)
+      .sort((left, right) => (right.createdAt - left.createdAt) || String(right.id).localeCompare(String(left.id)))[0]
+    if (newest?.id !== previous.id) return undefined
+    const todo = getTodo(previous.todoId)
+    if (todo === undefined || todo.stage !== 'open') return undefined
+    if (all.some(run => run.todoId === previous.todoId && TODO_ACTIVE_RUN_STATUSES.has(run.status))) return undefined
+    if (todo.workspaceId !== undefined && workspaceHasActiveAuto(todo.workspaceId)) return undefined
+    const retryIndex = (Number.isInteger(previous.retryIndex) ? previous.retryIndex : 0) + 1
+    const run = automaticRun(todo, 'retry', { retryOf: previous.id, retryIndex }, now)
+    stmt.writeRun.run(run.id, JSON.stringify(run))
+    const cleared = { ...previous }
+    delete cleared.nextRetryAt
+    stmt.writeRun.run(cleared.id, JSON.stringify(cleared))
+    return run
+  })
 
   /** Patch a run's lifecycle fields; its brief / policy / prompt snapshot never changes. */
   const updateRun = (id, patch) => {
@@ -808,12 +1091,33 @@ function createTodoStore(opened, onBadRecord) {
         }
       }
     }
-    for (const field of ['startedAt', 'endedAt']) {
+    for (const field of ['startedAt', 'endedAt', 'nextRetryAt']) {
       if (!Object.hasOwn(patch, field)) continue
       if (patch[field] === null) delete next[field]
       else if (typeof patch[field] !== 'number' || !Number.isFinite(patch[field])) {
         throw new TodoRequestError('bad-field', `${field} must be a finite timestamp or null`)
       } else next[field] = patch[field]
+    }
+    if (Object.hasOwn(patch, 'steps')) {
+      if (patch.steps === null) delete next.steps
+      else {
+        if (!Array.isArray(patch.steps)) throw new TodoRequestError('bad-field', 'steps must be an array or null')
+        if (patch.steps.length > 20) throw new TodoRequestError('bad-field', 'steps may contain at most 20 entries')
+        const steps = []
+        for (const item of patch.steps) {
+          if (!isRecord(item)) throw new TodoRequestError('bad-field', 'steps entries must be objects')
+          rejectUnknownFields(item, new Set(['kind', 'name', 'summary']), 'step')
+          if (item.kind !== 'tool' && item.kind !== 'note') throw new TodoRequestError('bad-field', 'step.kind must be tool or note')
+          if (typeof item.summary !== 'string') throw new TodoRequestError('bad-field', 'step.summary must be a string')
+          if (item.name !== undefined && typeof item.name !== 'string') throw new TodoRequestError('bad-field', 'step.name must be a string')
+          steps.push({
+            kind: item.kind,
+            ...(typeof item.name === 'string' && item.name.length > 0 ? { name: item.name } : {}),
+            summary: item.summary.slice(0, 200),
+          })
+        }
+        next.steps = steps
+      }
     }
     stmt.writeRun.run(next.id, JSON.stringify(next))
     return next
@@ -852,14 +1156,21 @@ function createTodoStore(opened, onBadRecord) {
   }
 
   return {
-    snapshot: () => ({ todos: listTodos(), runs: listRuns() }),
+    snapshot: () => ({ todos: listTodos(), runs: listRuns(), schedules: listSchedules() }),
     listTodos,
     listRuns,
+    listSchedules,
     getTodo,
     getRun,
+    getSchedule,
     addTodo,
     updateTodo,
     stageTodo,
+    armSchedule,
+    unschedule,
+    transitionSchedule,
+    claimScheduledRun,
+    claimRetryRun,
     createRun,
     updateRun,
     findIdempotent,
@@ -1474,10 +1785,669 @@ function installWritableRootGrants(ctx, open) {
   return (path) => changed(path)
 }
 
+
+/**
+ * The Host-side automated executor: one cadence tick claims due plans /
+ * retries, drives one fresh Session per run, tracks its turn, and writes
+ * the final snapshot back without depending on the panel.
+ *
+ * @param options - live service scope, ledger opener, lazy store, and log sink.
+ * @returns the runner's start/stop and tick surface.
+ */
+function createTodoAutoRunner({ scope, ledger, getStore, log }) {
+  const safeLog = (message) => {
+    try { log(message) } catch { /* diagnostics never fail a tick */ }
+  }
+  const tickMs = (() => {
+    const raw = Number(process.env.DSH_DISPATCH_BOARD_AUTO_TICK_MS)
+    return Number.isFinite(raw) && raw >= 5 ? raw : TODO_AUTO_TICK_MS
+  })()
+  let stopped = false
+  let started = false
+  let timer = null
+  let ticking = false
+  let guardDispose = null
+  const unattended = new Set()
+  const driving = new Set()
+  const aborts = new Map()
+
+  const sleep = (ms, signal) => new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason ?? new Error('aborted')); return }
+    const onAbort = () => { clearTimeout(timeout); reject(signal.reason ?? new Error('aborted')) }
+    const timeout = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+
+  const readPermissionOptions = () => {
+    try {
+      const catalog = scope.permissionPresets.catalog()
+      if (!catalog || !Array.isArray(catalog.options)) return null
+      return catalog.options.map(option => String(option.value)).filter(value => value.length > 0)
+    } catch (error) {
+      safeLog(`auto: permission catalog failed: ${error?.message ?? error}`)
+      return null
+    }
+  }
+
+  /** Read enough of the Session's newest history to cover its current turn. */
+  const readAutoEvents = async (sessionId, signal) => {
+    let page = await scope.sessionController.events({
+      address: { kind: 'session', sessionId }, maxMessages: 500,
+    }, signal)
+    let events = page.records.map(record => record.event)
+    // A long tool-driven turn can push the prompt message out of the newest
+    // page. Page backwards a few times; auto run Sessions start empty, so this
+    // still stays bounded.
+    let fetched = 1
+    while (page.hasMore && fetched < 5) {
+      const earliest = events[0]?.seq
+      if (!Number.isInteger(earliest) || earliest <= 0) break
+      page = await scope.sessionController.events({
+        address: { kind: 'session', sessionId }, maxMessages: 500, beforeSeq: earliest,
+      }, signal)
+      events = [...page.records.map(record => record.event), ...events]
+      fetched += 1
+    }
+    return events
+  }
+
+  /** The DSH guard denies tools that would wait for a human on unattended Sessions only. */
+  const installGuard = () => {
+    guardDispose = scope.tools.guard((exec) => {
+      const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id
+      if (typeof sessionId !== 'string' || !unattended.has(sessionId)) return undefined
+      if (exec.name === 'ask_user_question' || exec.name === 'exit_plan_mode') {
+        return '调度台无人值守实施不允许调用需要人回答的工具'
+      }
+      return undefined
+    })
+  }
+
+  const bumpRev = (opened) => {
+    const current = opened.global()
+    opened.setMeta({ rev: (typeof current.rev === 'number' ? current.rev : 0) + 1 })
+  }
+
+  /** Add the same ledger card a manual todo launch creates, exactly once. */
+  const ensureAutoCard = (run, sessionId, agent) => {
+    if (run.threadId !== undefined && run.startTurnId !== undefined) return run
+    const opened = ledger()
+    if (!opened) return run
+    const threadId = run.threadId ?? `todo-thread-${run.id}`
+    const turnId = run.startTurnId ?? `todo-turn-${run.id}`
+    let workspaceTitle = run.brief.workspaceId ?? ''
+    try {
+      const workspace = scope.workspaceRegistry?.get?.(run.brief.workspaceId)
+      if (typeof workspace?.title === 'string' && workspace.title.length > 0) workspaceTitle = workspace.title
+      else if (typeof workspace?.name === 'string' && workspace.name.length > 0) workspaceTitle = workspace.name
+    } catch { /* the id is an honest fallback title */ }
+    const now = Date.now()
+    opened.transaction(() => {
+      const threadRows = opened.readRows('threads')
+      if (!threadRows.some(row => row?.id === threadId)) {
+        opened.upsert.threads.run(threadId, JSON.stringify({
+          id: threadId,
+          workspaceId: run.brief.workspaceId ?? '',
+          workspaceTitle,
+          title: run.brief.title || run.brief.goal || '待办实施',
+          mode: 'new',
+          sessionId,
+          ...(run.policy.agentPreset ? { agentPreset: run.policy.agentPreset } : {}),
+          createdAt: now,
+          updatedAt: now,
+        }))
+      }
+      const turnRows = opened.readRows('turns')
+      if (!turnRows.some(row => row?.threadId === threadId && row?.id === turnId)) {
+        opened.upsert.turns.run(`${threadId}_${turnId}`, JSON.stringify({
+          id: turnId,
+          task: run.prompt,
+          status: 'queued',
+          createdAt: now,
+          requestId: autoRequestId(run.id),
+          threadId,
+          order: 0,
+        }))
+      }
+      bumpRev(opened)
+    })
+    const updated = getStore().updateRun(run.id, { threadId, startTurnId: turnId })
+    safeLog(`auto: card created for run ${run.id} (${threadId}/${turnId})`)
+    return updated
+  }
+
+  /** Patch only the auto-run card's turn and bump the ledger revision. */
+  const patchAutoCard = (run, patch) => {
+    if (run.threadId === undefined || run.startTurnId === undefined) return
+    const opened = ledger()
+    if (!opened) return
+    try {
+      opened.transaction(() => {
+        const rows = opened.readRows('turns')
+        const row = rows.find(item => item?.threadId === run.threadId && item?.id === run.startTurnId)
+        if (row !== undefined) {
+          const next = { ...row, ...patch }
+          for (const [key, value] of Object.entries(patch)) if (value === undefined) delete next[key]
+          opened.upsert.turns.run(`${run.threadId}_${run.startTurnId}`, JSON.stringify(next))
+        }
+        const threads = opened.readRows('threads')
+        const thread = threads.find(item => item?.id === run.threadId)
+        if (thread !== undefined) {
+          opened.upsert.threads.run(run.threadId, JSON.stringify({ ...thread, updatedAt: Date.now() }))
+        }
+        bumpRev(opened)
+      })
+    } catch (error) {
+      safeLog(`auto: card patch failed for run ${run.id}: ${error?.message ?? error}`)
+    }
+  }
+
+  /** Stop treating one Session as unattended and put its default approval policy back. */
+  const releaseUnattended = (run) => {
+    const sessionId = run.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return
+    unattended.delete(sessionId)
+    try {
+      const agent = scope.agents.get(sessionId)
+      if (agent === undefined) return
+      // Re-selecting the same preset restores its own approval default (usually
+      // ask) only for a user continuation; the automatic run is already over.
+      scope.permissionPresets.set(agent.session, run.policy.permission || 'workspace-write')
+    } catch (error) {
+      safeLog(`auto: could not restore permission for ${sessionId}: ${error?.message ?? error}`)
+    }
+  }
+
+  const failFromError = async (run, error, extra = {}) => {
+    const message = error?.message ?? String(error)
+    await recordFailure(run, { kind: extra.kind ?? 'dispatch', message }, {
+      endedAt: Date.now(), ...(extra.report === undefined ? {} : { report: extra.report }),
+      ...(extra.steps === undefined ? {} : { steps: extra.steps }),
+      ...(extra.startedAt === undefined ? {} : { startedAt: extra.startedAt }),
+      ...(extra.agentTurn === undefined ? {} : { agentTurn: extra.agentTurn }),
+      ...(extra.promptSeq === undefined ? {} : { promptSeq: extra.promptSeq }),
+    })
+  }
+
+  const recordSuccess = async (run, analysis) => {
+    const store = getStore()
+    if (!store) return
+    const endedAt = analysis.endedAt ?? Date.now()
+    try {
+      store.updateRun(run.id, {
+        status: 'succeeded', endedAt,
+        ...(analysis.report === undefined ? {} : { report: analysis.report }),
+        ...(analysis.steps === undefined ? {} : { steps: analysis.steps }),
+        ...(analysis.startedAt === undefined ? {} : { startedAt: analysis.startedAt }),
+      })
+    } catch (error) {
+      safeLog(`auto: success write failed for ${run.id}: ${error?.message ?? error}`)
+      return
+    }
+    patchAutoCard(run, {
+      status: 'done', endedAt, endReason: 'completed',
+      ...(analysis.report === undefined ? {} : { report: analysis.report }),
+      ...(analysis.startedAt === undefined ? {} : { startedAt: analysis.startedAt }),
+      ...(analysis.turnNumber === undefined ? {} : { agentTurn: analysis.turnNumber }),
+      ...(analysis.promptSeq === undefined ? {} : { promptSeq: analysis.promptSeq }),
+    })
+    releaseUnattended(run)
+    safeLog(`auto: run ${run.id} succeeded`)
+  }
+
+  /** After a retryable failure, set the marker the scheduler will claim later. */
+  const maybeQueueRetry = (runId, endedAt) => {
+    const store = getStore()
+    if (!store) return
+    const run = store.getRun(runId)
+    if (!run || !mayAutoRetry(run)) return
+    const todo = store.getTodo(run.todoId)
+    const max = Number.isInteger(todo?.policy?.retry?.max)
+      ? todo.policy.retry.max
+      : (Number.isInteger(run.policy.retry?.max) ? run.policy.retry.max : 0)
+    const retryIndex = Number.isInteger(run.retryIndex) ? run.retryIndex : 0
+    if (retryIndex >= max) return
+    const nextRetryAt = endedAt + todoAutoRetryDelayMs(retryIndex)
+    try {
+      store.updateRun(run.id, { nextRetryAt })
+      safeLog(`auto: run ${run.id} will retry at ${new Date(nextRetryAt).toISOString()}`)
+    } catch (error) {
+      safeLog(`auto: retry scheduling failed for ${run.id}: ${error?.message ?? error}`)
+    }
+  }
+
+  const recordFailure = async (run, failure, extra = {}) => {
+    const store = getStore()
+    if (!store) return
+    const endedAt = extra.endedAt ?? Date.now()
+    try {
+      store.updateRun(run.id, {
+        status: 'failed', failure, endedAt,
+        ...(extra.report === undefined ? {} : { report: extra.report }),
+        ...(extra.steps === undefined ? {} : { steps: extra.steps }),
+        ...(extra.startedAt === undefined ? {} : { startedAt: extra.startedAt }),
+      })
+    } catch (error) {
+      safeLog(`auto: failure write failed for ${run.id}: ${error?.message ?? error}`)
+      return
+    }
+    patchAutoCard(run, {
+      status: 'failed', error: failure.message, endReason: failure.kind, endedAt,
+      ...(extra.report === undefined ? {} : { report: extra.report }),
+      ...(extra.startedAt === undefined ? {} : { startedAt: extra.startedAt }),
+      ...(extra.agentTurn === undefined ? {} : { agentTurn: extra.agentTurn }),
+      ...(extra.promptSeq === undefined ? {} : { promptSeq: extra.promptSeq }),
+    })
+    releaseUnattended(run)
+    maybeQueueRetry(run.id, endedAt)
+    safeLog(`auto: run ${run.id} failed (${failure.kind}): ${failure.message}`)
+  }
+
+  const recordCancelled = async (run, analysis) => {
+    const store = getStore()
+    if (!store) return
+    const endedAt = analysis?.endedAt ?? Date.now()
+    try {
+      store.updateRun(run.id, {
+        status: 'cancelled', endedAt,
+        ...(analysis?.report === undefined ? {} : { report: analysis.report }),
+        ...(analysis?.steps === undefined ? {} : { steps: analysis.steps }),
+        ...(analysis?.startedAt === undefined ? {} : { startedAt: analysis.startedAt }),
+      })
+    } catch (error) {
+      safeLog(`auto: cancel write failed for ${run.id}: ${error?.message ?? error}`)
+      return
+    }
+    patchAutoCard(run, {
+      status: 'stopped', endReason: 'aborted', endedAt,
+      ...(analysis?.report === undefined ? {} : { report: analysis.report }),
+      ...(analysis?.startedAt === undefined ? {} : { startedAt: analysis.startedAt }),
+      ...(analysis?.turnNumber === undefined ? {} : { agentTurn: analysis.turnNumber }),
+      ...(analysis?.promptSeq === undefined ? {} : { promptSeq: analysis.promptSeq }),
+    })
+    releaseUnattended(run)
+    safeLog(`auto: run ${run.id} was cancelled`)
+  }
+
+  const cancelQuietly = async (sessionId) => {
+    try { scope.sessionController.cancel({ sessionId }) } catch (error) {
+      safeLog(`auto: cancel failed for ${sessionId}: ${error?.message ?? error}`)
+    }
+  }
+
+  /**
+   * Apply this run's model, permission preset and approval policy, then put
+   * its guard-protected Session into the unattended set.
+   */
+  const configureSession = async (run, agent, signal) => {
+    const sessionId = agent.id
+    if (run.policy.model.length > 0) {
+      const slash = run.policy.model.indexOf('/')
+      if (slash <= 0 || slash === run.policy.model.length - 1) {
+        throw new Error(`模型「${run.policy.model}」格式不对，需要 provider/model`)
+      }
+      const provider = run.policy.model.slice(0, slash)
+      const model = run.policy.model.slice(slash + 1)
+      await scope.sessionController.selectModel({
+        sessionId, provider, model,
+        ...(run.policy.effort.length > 0 ? { reasoningEffort: run.policy.effort } : {}),
+      })
+    }
+    // Order matters: selecting a preset resets approval to the preset's own
+    // value, so pin `never` after the permission switch.
+    const permission = run.policy.permission || 'workspace-write'
+    scope.permissionPresets.set(agent.session, permission)
+    scope.approval.setPolicy(agent, 'never')
+    unattended.add(sessionId)
+  }
+
+  /** Load (or create) the Session for one queued run; idempotent across restarts. */
+  const ensureSession = async (run, signal) => {
+    let current = run
+    if (typeof current.sessionId !== 'string' || current.sessionId.length === 0) {
+      current = getStore().updateRun(current.id, { sessionId: `session-${randomUUID()}` })
+    }
+    const sessionId = current.sessionId
+    let agent = scope.agents.get(sessionId)
+    if (agent !== undefined) return { run: current, agent, created: false }
+    let exists = false
+    try {
+      await scope.sessionController.state({ sessionId }, signal)
+      exists = true
+    } catch {
+      exists = false
+    }
+    if (exists) {
+      const resolved = await scope.sessionController.resolveAgent(sessionId)
+      if (resolved?.agent !== undefined) return { run: current, agent: resolved.agent, created: false }
+      throw new Error(resolved?.error?.message ?? resolved?.error?.code ?? `无法恢复 Session ${sessionId}`)
+    }
+    const created = await scope.sessionController.create({
+      workspaceId: current.brief.workspaceId,
+      sessionId,
+      ...(current.policy.agentPreset.length > 0 ? { agentPreset: current.policy.agentPreset } : {}),
+    })
+    if (created && typeof created.sessionId === 'string' && created.sessionId !== sessionId) {
+      current = getStore().updateRun(current.id, { sessionId: created.sessionId })
+    }
+    agent = scope.agents.get(created?.sessionId ?? sessionId)
+    if (agent === undefined) {
+      const resolved = await scope.sessionController.resolveAgent(created?.sessionId ?? sessionId)
+      agent = resolved?.agent
+    }
+    if (agent === undefined) throw new Error('Session 已创建，但当前进程没有可用的 Agent')
+    return { run: current, agent, created: true }
+  }
+
+  /** Dispatch one queued auto run: Session, settings, card, prompt, then watch. */
+  const startDispatch = async (runId, signal) => {
+    let run = getStore().getRun(runId)
+    if (!run || run.status !== 'queued' || !['schedule', 'retry'].includes(run.trigger)) return
+    let ensured
+    try {
+      ensured = await ensureSession(run, signal)
+    } catch (error) {
+      if (signal.aborted) return
+      await failFromError(run, error)
+      return
+    }
+    if (signal.aborted) return
+    run = ensured.run
+    const agent = ensured.agent
+    try {
+      await configureSession(run, agent, signal)
+    } catch (error) {
+      if (signal.aborted) return
+      await failFromError(run, error, { kind: 'dispatch' })
+      return
+    }
+    run = ensureAutoCard(run, agent.id, agent)
+    try {
+      await scope.sessionController.prompt({
+        sessionId: agent.id,
+        requestId: autoRequestId(run.id),
+        mode: 'queue',
+        content: [{ type: 'text', text: run.prompt }],
+      }, signal)
+    } catch (error) {
+      if (signal.aborted) return
+      await failFromError(run, error, { kind: 'dispatch' })
+      return
+    }
+    if (signal.aborted) return
+    try {
+      getStore().updateRun(run.id, { status: 'running', startedAt: Date.now() })
+    } catch (error) {
+      safeLog(`auto: could not mark run ${run.id} running: ${error?.message ?? error}`)
+    }
+    patchAutoCard(run, { status: 'running', startedAt: Date.now() })
+    run = getStore().getRun(run.id) ?? run
+    await watchAutoRun(run.id, signal)
+  }
+
+  /** Handle a run seen as `running` when the plugin starts or reloads. */
+  const resumeRunning = async (runId, signal) => {
+    let run = getStore().getRun(runId)
+    if (!run || run.status !== 'running' || !['schedule', 'retry'].includes(run.trigger)) return
+    if (typeof run.sessionId !== 'string' || run.sessionId.length === 0) {
+      return startDispatch(runId, signal)
+    }
+    let state
+    try {
+      state = await scope.sessionController.state({ sessionId: run.sessionId }, signal)
+    } catch (error) {
+      if (signal.aborted) return
+      await failFromError(run, error, { kind: 'error' })
+      return
+    }
+    if (state.pendingInput?.length > 0) {
+      await cancelQuietly(run.sessionId)
+      await recordFailure(run, { kind: 'needs-human', message: '会话需要人工输入，已停止自动实施' }, { endedAt: Date.now() })
+      return
+    }
+    let analysis
+    try {
+      analysis = analyzeTodoAutoTurn(await readAutoEvents(run.sessionId, signal), autoRequestId(run.id))
+    } catch (error) {
+      if (signal.aborted) return
+      await failFromError(run, error, { kind: 'error' })
+      return
+    }
+    if (analysis.found && analysis.complete) {
+      await settleFromAnalysis(run, analysis)
+      return
+    }
+    if (!state.running) {
+      await recordFailure(run, { kind: 'interrupted', message: 'Host 重启后会话已停止，未等到回合结束' }, {
+        endedAt: Date.now(),
+        ...(analysis.report === undefined ? {} : { report: analysis.report }),
+        ...(analysis.steps === undefined ? {} : { steps: analysis.steps }),
+        ...(analysis.startedAt === undefined ? {} : { startedAt: analysis.startedAt }),
+      })
+      return
+    }
+    // The Agent is live (a plugin reload, not a process restart). Re-enter
+    // the unattended set so the fresh guard denies interactive tools.
+    unattended.add(run.sessionId)
+    try {
+      const agent = scope.agents.get(run.sessionId)
+      if (agent !== undefined && scope.approval.overrideOf?.(agent.session) !== 'never') {
+        scope.approval.setPolicy(agent, 'never')
+      }
+    } catch (error) {
+      safeLog(`auto: resume guard setup failed for ${run.id}: ${error?.message ?? error}`)
+    }
+    await watchAutoRun(runId, signal)
+  }
+
+  /** Turn one complete analysis into success/failure/cancelled plus snapshot. */
+  const settleFromAnalysis = async (run, analysis) => {
+    if (analysis.outcome === 'succeeded') return recordSuccess(run, analysis)
+    if (analysis.outcome === 'cancelled') return recordCancelled(run, analysis)
+    return recordFailure(run, analysis.failure ?? { kind: 'error', message: 'Session turn failed' }, {
+      endedAt: analysis.endedAt,
+      ...(analysis.report === undefined ? {} : { report: analysis.report }),
+      ...(analysis.steps === undefined ? {} : { steps: analysis.steps }),
+      ...(analysis.startedAt === undefined ? {} : { startedAt: analysis.startedAt }),
+      ...(analysis.turnNumber === undefined ? {} : { agentTurn: analysis.turnNumber }),
+      ...(analysis.promptSeq === undefined ? {} : { promptSeq: analysis.promptSeq }),
+    })
+  }
+
+  /** The core tracking loop: wait for quiescence while enforcing timeout and pending input. */
+  const watchAutoRun = async (runId, signal) => {
+    let lastAnalysis
+    for (;;) {
+      if (stopped || signal.aborted) return
+      const run = getStore().getRun(runId)
+      if (!run) return
+      if (run.status !== 'running' && run.status !== 'needs-input') return
+      if (typeof run.sessionId !== 'string' || run.sessionId.length === 0) return
+      const timeoutMs = Number.isInteger(run.policy.timeoutMs) ? run.policy.timeoutMs : TODO_DEFAULT_TIMEOUT_MS
+      const deadline = (run.startedAt ?? run.createdAt) + timeoutMs
+      if (Date.now() >= deadline) {
+        await cancelQuietly(run.sessionId)
+        await recordFailure(run, { kind: 'timeout', message: `自动实施超过 ${Math.round(timeoutMs / 60000)} 分钟已取消` }, {
+          endedAt: Date.now(),
+          ...(lastAnalysis?.report === undefined ? {} : { report: lastAnalysis.report }),
+          ...(lastAnalysis?.steps === undefined ? {} : { steps: lastAnalysis.steps }),
+        })
+        return
+      }
+      let state
+      try {
+        state = await scope.sessionController.state({ sessionId: run.sessionId }, signal)
+      } catch (error) {
+        if (stopped || signal.aborted) return
+        await failFromError(run, error, { kind: 'error' })
+        return
+      }
+      if (state.pendingInput?.length > 0) {
+        await cancelQuietly(run.sessionId)
+        await recordFailure(run, { kind: 'needs-human', message: '会话需要人工输入，已停止自动实施' }, { endedAt: Date.now() })
+        return
+      }
+      let analysis
+      try {
+        analysis = analyzeTodoAutoTurn(await readAutoEvents(run.sessionId, signal), autoRequestId(runId))
+      } catch (error) {
+        if (stopped || signal.aborted) return
+        await failFromError(run, error, { kind: 'error' })
+        return
+      }
+      lastAnalysis = analysis
+      if (analysis.found && analysis.complete) {
+        await settleFromAnalysis(run, analysis)
+        return
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) continue
+      if (state.running) {
+        try {
+          await scope.sessionController.wait({
+            sessionId: run.sessionId,
+            timeoutMs: Math.max(1, Math.min(remaining, 15_000)),
+            maxMessages: 1,
+          }, signal)
+        } catch (error) {
+          if (stopped || signal.aborted) return
+          // A wait deadline is a normal loop boundary. Other read errors are
+          // logged and retried until the run's own timeout decides.
+          safeLog(`auto: wait failed for ${runId}: ${error?.message ?? error}`)
+          try { await sleep(Math.min(1000, Math.max(50, remaining))) } catch { return }
+        }
+      } else {
+        try { await sleep(Math.max(50, Math.min(500, remaining))) } catch { return }
+      }
+    }
+  }
+
+  /** One run's full lifecycle from claim to terminal state. */
+  const driveRun = (runId) => {
+    if (stopped || driving.has(runId)) return
+    const run = getStore()?.getRun(runId)
+    if (!run || !['schedule', 'retry'].includes(run.trigger)) return
+    if (!TODO_ACTIVE_RUN_STATUSES.has(run.status)) return
+    driving.add(runId)
+    const controller = new AbortController()
+    aborts.set(runId, controller)
+    const task = (async () => {
+      try {
+        if (run.status === 'queued') await startDispatch(runId, controller.signal)
+        else await resumeRunning(runId, controller.signal)
+      } catch (error) {
+        if (stopped || controller.signal.aborted) return
+        const current = getStore()?.getRun(runId)
+        if (current && TODO_ACTIVE_RUN_STATUSES.has(current.status)) {
+          await failFromError(current, error, { kind: 'error' })
+        } else {
+          safeLog(`auto: drive error ${runId}: ${error?.message ?? error}`)
+        }
+      } finally {
+        driving.delete(runId)
+        aborts.delete(runId)
+      }
+    })()
+    void task
+  }
+
+  const recoverActiveRuns = async () => {
+    if (stopped) return
+    const store = getStore()
+    if (!store) return
+    for (const run of store.listRuns()) {
+      if (!['schedule', 'retry'].includes(run.trigger)) continue
+      if (!TODO_ACTIVE_RUN_STATUSES.has(run.status)) continue
+      if (!driving.has(run.id)) driveRun(run.id)
+    }
+  }
+
+  const tick = async () => {
+    if (stopped || ticking) return
+    ticking = true
+    try {
+      const store = getStore()
+      if (!store) return
+      const snapshot = store.snapshot()
+      const pendingRetry = snapshot.runs.some(run => typeof run.nextRetryAt === 'number')
+      const armed = snapshot.schedules.some(schedule => schedule.state === 'armed')
+      if (!pendingRetry && !armed) return
+      const workspaces = await readWorkspaceRows(scope)
+      const permissions = readPermissionOptions()
+      if (permissions === null) return
+      const plan = planTodoAutoTick({
+        now: Date.now(),
+        todos: snapshot.todos,
+        runs: snapshot.runs,
+        schedules: snapshot.schedules,
+        workspaces: workspaces.map(row => row.workspaceId),
+        permissions,
+        autoReviewAvailable: permissions.includes('auto'),
+      })
+      for (const action of plan.actions) {
+        try {
+          if (action.kind === 'missed' || action.kind === 'blocked') {
+            const changed = store.transitionSchedule(action.todoId, action.at, action.kind, { reason: action.reason })
+            if (changed !== undefined) safeLog(`auto: schedule ${action.todoId} ${action.kind}: ${action.reason.code} ${action.reason.message}`)
+          } else if (action.kind === 'stop-retry') {
+            store.updateRun(action.runId, { nextRetryAt: null })
+            safeLog(`auto: retry ${action.runId} stopped: ${action.reason.code} ${action.reason.message}`)
+          } else if (action.kind === 'claim-schedule') {
+            const run = store.claimScheduledRun(action.todoId, action.at)
+            if (run !== undefined) driveRun(run.id)
+          } else if (action.kind === 'claim-retry') {
+            const run = store.claimRetryRun(action.runId)
+            if (run !== undefined) driveRun(run.id)
+          }
+        } catch (error) {
+          safeLog(`auto: action ${action.kind} failed: ${error?.message ?? error}`)
+        }
+      }
+    } catch (error) {
+      safeLog(`auto: tick failed: ${error?.message ?? error}`)
+    } finally {
+      ticking = false
+    }
+  }
+
+  const start = () => {
+    if (started || stopped) return
+    started = true
+    try { installGuard() } catch (error) { safeLog(`auto: guard registration failed: ${error?.message ?? error}`) }
+    timer = setInterval(() => { void tick() }, tickMs)
+    timer.unref?.()
+    void recoverActiveRuns()
+    void tick()
+  }
+
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    if (timer !== null) clearInterval(timer)
+    timer = null
+    for (const controller of aborts.values()) {
+      try { controller.abort() } catch { /* already gone */ }
+    }
+    aborts.clear()
+    unattended.clear()
+    try { guardDispose?.() } catch { /* registration already gone */ }
+    guardDispose = null
+  }
+
+  return {
+    start,
+    stop,
+    tick,
+    recoverActiveRuns,
+    available: () => !stopped,
+  }
+}
+
 export function apply(ctx) {
   hostLog(ctx, `apply: connection=${typeof ctx.connection?.fetch?.register}`)
   let ledger
   let todoStore
+  let autoRunner = null
 
   /** Open once per process; a failure leaves the routes answering 503. */
   const open = () => {
@@ -1494,6 +2464,8 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => () => {
+    try { autoRunner?.stop() } catch { /* already stopped */ }
+    autoRunner = null
     try {
       ledger?.db.close()
     } catch {
@@ -1572,7 +2544,9 @@ export function apply(ctx) {
   route('/todos', ['GET', 'POST'], async (request) => todoReply(async () => {
     const current = store()
     if (current === null) throw new TodoRequestError('storage-unavailable', 'ledger is unavailable', 503)
-    if (request.method === 'GET') return current.snapshot()
+    if (request.method === 'GET') {
+      return { ...current.snapshot(), auto: { available: autoRunner !== null && autoRunner.available() } }
+    }
     const body = await readTodoBody(request)
     const op = body.op
     if (op === 'add') {
@@ -1595,7 +2569,22 @@ export function apply(ctx) {
       }
       return { todo: current.updateTodo(id, fields) }
     }
-    throw new TodoRequestError('bad-op', 'op must be add, update, or stage')
+    if (op === 'schedule') {
+      const { op: _op, id, at, ...extra } = body
+      if (Object.keys(extra).length > 0) {
+        throw new TodoRequestError('bad-field', `todo schedule: unknown field "${Object.keys(extra)[0]}"`)
+      }
+      const result = current.armSchedule(id, at)
+      return { schedule: result.schedule, todo: result.todo }
+    }
+    if (op === 'unschedule') {
+      const { op: _op, id, ...extra } = body
+      if (Object.keys(extra).length > 0) {
+        throw new TodoRequestError('bad-field', `todo unschedule: unknown field "${Object.keys(extra)[0]}"`)
+      }
+      return { schedule: current.unschedule(id) }
+    }
+    throw new TodoRequestError('bad-op', 'op must be add, update, stage, schedule, or unschedule')
   }))
 
   // Implementation runs: create a snapshot first, then patch its lifecycle.
@@ -1723,6 +2712,22 @@ export function apply(ctx) {
   })
 
   hostLog(ctx, `routes registered: ${[...claimed].join(' ')}`)
+
+  // Automated todo execution is optional: it exists only when the Host
+  // composes the Session controller and the policy surfaces. Otherwise the
+  // panel still works and simply reports that automatic implementation is
+  // unavailable.
+  ctx.inject(['sessionController', 'agents', 'permissionPresets', 'approval', 'tools', 'workspaceRegistry'], (scope) => {
+    if (autoRunner !== null) return
+    const runner = createTodoAutoRunner({ scope, ledger: open, getStore: store, log: (message) => hostLog(ctx, message) })
+    autoRunner = runner
+    scope.effect(() => () => {
+      runner.stop()
+      if (autoRunner === runner) autoRunner = null
+    }, 'dispatch-board: todo automation')
+    runner.start()
+    hostLog(ctx, `todo automation: started (tick ${TODO_AUTO_TICK_MS}ms)`)
+  })
 
   // Optional agent surfaces: tools and skills are not hard dependencies of
   // this plugin. A deployment that composes neither keeps the ledger routes

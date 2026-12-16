@@ -73,6 +73,9 @@ const POLICY = {
   effort: 'high',
   permission: 'workspace-write',
   agentPreset: 'standard',
+  retry: { max: 0 },
+  timeoutMs: 3_600_000,
+  unattended: { allowHighPermission: false },
   report: { enabled: true, template: { id: 'builtin:standard', name: '标准实施报告', version: 1, body: '模板正文' } },
 }
 
@@ -107,7 +110,7 @@ test('a todo round trips through add, update, stage, and reopen', async () => {
   const h = harness()
   const empty = await h.call('/todos')
   assert.equal(empty.status, 200)
-  assert.deepEqual(empty.body, { ok: true, api: 1, todos: [], runs: [] })
+  assert.deepEqual(empty.body, { ok: true, api: 1, todos: [], runs: [], schedules: [], auto: { available: false } })
 
   const added = await addTodo(h, {
     title: '  第一版标题  ',
@@ -168,6 +171,9 @@ test('add derives a title from the goal and defaults the policy', async () => {
     effort: '',
     permission: '',
     agentPreset: '',
+    retry: { max: 0 },
+    timeoutMs: 3_600_000,
+    unattended: { allowHighPermission: false },
     report: { enabled: true, templateId: 'builtin:standard' },
   })
   assert.equal(todo.rerunnable, false)
@@ -346,4 +352,81 @@ test('run patches validate status, types, and never change the snapshot', async 
   assert.equal('report' in cleared.body.run, false)
   assert.equal('failure' in cleared.body.run, false)
   assert.equal('endedAt' in cleared.body.run, false)
+})
+
+test('schedule ops validate at, pin workspace-write, rearm, and cancel', async () => {
+  const h = harness()
+  const todo = await addTodo(h, { goal: '定时任务' })
+  const at = Date.now() + 60_000
+  const armed = await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at } })
+  assert.equal(armed.status, 200, JSON.stringify(armed.body))
+  assert.equal(armed.body.schedule.state, 'armed')
+  assert.equal(armed.body.schedule.at, at)
+  assert.equal(armed.body.todo.policy.permission, 'workspace-write', 'an empty permission is pinned for preflight')
+
+  const snapshot = await h.call('/todos')
+  assert.equal(snapshot.body.schedules.length, 1)
+  assert.equal(snapshot.body.schedules[0].todoId, todo.id)
+
+  const later = at + 30_000
+  const rearmed = await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: later } })
+  assert.equal(rearmed.status, 200)
+  assert.equal(rearmed.body.schedule.at, later)
+  assert.equal(rearmed.body.schedule.state, 'armed')
+
+  const cancelled = await h.call('/todos', { method: 'POST', body: { op: 'unschedule', id: todo.id } })
+  assert.equal(cancelled.status, 200)
+  assert.equal(cancelled.body.schedule.state, 'cancelled')
+  const again = await h.call('/todos', { method: 'POST', body: { op: 'unschedule', id: todo.id } })
+  assert.equal(again.status, 200)
+  assert.equal(again.body.schedule.state, 'cancelled', 'cancelling a terminal plan is idempotent')
+
+  assert.equal((await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: Date.now() - 1 } })).status, 400)
+  assert.equal((await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: 'soon' } })).status, 400)
+  assert.equal((await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: 'missing', at } })).status, 404)
+  assert.equal((await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at, extra: 1 } })).status, 400)
+  assert.equal((await h.call('/todos', { method: 'POST', body: { op: 'unschedule', id: 'missing' } })).status, 404)
+})
+
+test('closing or editing a todo cancels an armed plan and clears a pending retry', async () => {
+  const h = harness()
+  const todo = await addTodo(h)
+  const at = Date.now() + 60_000
+  await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at } })
+  const done = await h.call('/todos', { method: 'POST', body: { op: 'stage', id: todo.id, stage: 'done' } })
+  assert.equal(done.status, 200)
+  let snapshot = await h.call('/todos')
+  assert.equal(snapshot.body.schedules[0].state, 'cancelled')
+  assert.equal(snapshot.body.schedules[0].at, at)
+
+  const second = await addTodo(h, { goal: '第二条' })
+  const created = await h.call('/todo-runs', { method: 'POST', body: { op: 'create', todoId: second.id, launch: 'direct', prompt: 'x' } })
+  const run = created.body.run
+  await h.call('/todo-runs', { method: 'POST', body: { op: 'update', id: run.id, patch: { status: 'failed', failure: { kind: 'error', message: 'x' }, endedAt: 10, nextRetryAt: Date.now() + 60_000 } } })
+  snapshot = await h.call('/todos')
+  assert.equal(typeof snapshot.body.runs.find(item => item.id === run.id).nextRetryAt, 'number')
+
+  const edited = await h.call('/todos', { method: 'POST', body: { op: 'update', id: second.id, patch: { title: '改过了' } } })
+  assert.equal(edited.status, 200)
+  snapshot = await h.call('/todos')
+  assert.equal('nextRetryAt' in snapshot.body.runs.find(item => item.id === run.id), false)
+
+  // Put a marker back, then a manual run clears it too.
+  await h.call('/todo-runs', { method: 'POST', body: { op: 'update', id: run.id, patch: { nextRetryAt: Date.now() + 60_000 } } })
+  const manual = await h.call('/todo-runs', { method: 'POST', body: { op: 'create', todoId: second.id, launch: 'direct', prompt: 'again' } })
+  assert.equal(manual.status, 200, JSON.stringify(manual.body))
+  snapshot = await h.call('/todos')
+  assert.equal('nextRetryAt' in snapshot.body.runs.find(item => item.id === run.id), false)
+})
+
+test('the HTTP run-create route never accepts a forged automatic trigger', async () => {
+  const h = harness()
+  const todo = await addTodo(h)
+  const reply = await h.call('/todo-runs', {
+    method: 'POST',
+    body: { op: 'create', todoId: todo.id, launch: 'direct', prompt: 'x', trigger: 'schedule' },
+  })
+  assert.equal(reply.status, 400)
+  assert.match(reply.body.detail, /manual/)
+  assert.equal((await h.call('/todos')).body.runs.length, 0)
 })

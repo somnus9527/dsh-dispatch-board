@@ -1058,6 +1058,8 @@ const boardHost = {
   /** Durable todo records and their implementation runs. */
   todos: [],
   todoRuns: [],
+  todoSchedules: [],
+  autoAvailable: true,
 }
 const hostThreads = () => [...boardHost.threads.values()]
 const hostTurns = () => [...boardHost.turns.values()]
@@ -1071,6 +1073,8 @@ function resetBoardHost() {
   boardHost.turns.clear()
   boardHost.todos.length = 0
   boardHost.todoRuns.length = 0
+  boardHost.todoSchedules.length = 0
+  boardHost.autoAvailable = true
   boardHost.global = { rev: 0 }
 }
 const boardHostState = () => ({
@@ -1136,6 +1140,8 @@ const boardFetch = async (input, init = {}) => {
       ok: true, api: 1,
       todos: boardHost.todos.map(todo => JSON.parse(JSON.stringify(todo))),
       runs: boardHost.todoRuns.map(run => JSON.parse(JSON.stringify(run))),
+      schedules: boardHost.todoSchedules.map(schedule => JSON.parse(JSON.stringify(schedule))),
+      auto: { available: boardHost.autoAvailable },
     })
   }
   if (route === 'todos' && method === 'POST') {
@@ -1159,6 +1165,9 @@ const boardFetch = async (input, init = {}) => {
           effort: typeof inputPolicy.effort === 'string' ? inputPolicy.effort : '',
           permission: typeof inputPolicy.permission === 'string' ? inputPolicy.permission : '',
           agentPreset: typeof inputPolicy.agentPreset === 'string' ? inputPolicy.agentPreset : '',
+          retry: { max: Number.isInteger(inputPolicy.retry?.max) ? inputPolicy.retry.max : 0 },
+          timeoutMs: Number.isInteger(inputPolicy.timeoutMs) ? inputPolicy.timeoutMs : 3_600_000,
+          unattended: { allowHighPermission: inputPolicy.unattended?.allowHighPermission === true },
           report: { enabled: true, templateId: 'builtin:standard', ...(inputPolicy.report ?? {}) },
         },
         ...(todoText(body.context) ? { context: todoText(body.context) } : {}),
@@ -1189,6 +1198,9 @@ const boardFetch = async (input, init = {}) => {
             if (typeof inputPolicy[key] === 'string') acc[key] = inputPolicy[key]
             return acc
           }, {}),
+          ...(inputPolicy.retry !== undefined ? { retry: { max: inputPolicy.retry?.max ?? 0 } } : {}),
+          ...(Number.isInteger(inputPolicy.timeoutMs) ? { timeoutMs: inputPolicy.timeoutMs } : {}),
+          ...(inputPolicy.unattended !== undefined ? { unattended: { allowHighPermission: inputPolicy.unattended?.allowHighPermission === true } } : {}),
           report: { ...todo.policy.report, ...(inputPolicy.report ?? {}) },
         }
       }
@@ -1205,7 +1217,35 @@ const boardFetch = async (input, init = {}) => {
       if (body.stage !== 'open' && active) return boardHostReply({ ok: false, error: 'active-run' }, 409)
       todo.stage = body.stage
       todo.updatedAt = Date.now()
+      if (body.stage !== 'open') {
+        const schedule = boardHost.todoSchedules.find(item => item.todoId === todo.id)
+        if (schedule?.state === 'armed') { schedule.state = 'cancelled'; schedule.updatedAt = Date.now() }
+        for (const run of boardHost.todoRuns) if (run.todoId === todo.id) delete run.nextRetryAt
+      }
       return boardHostReply({ ok: true, api: 1, todo })
+    }
+    if (body?.op === 'schedule') {
+      const todo = boardHost.todos.find(item => item.id === body.id)
+      if (!todo) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      if (typeof body.at !== 'number' || !Number.isFinite(body.at) || body.at <= Date.now()) {
+        return boardHostReply({ ok: false, error: 'bad-field', detail: 'at must be a finite timestamp in the future' }, 400)
+      }
+      if (!todo.policy.permission) todo.policy.permission = 'workspace-write'
+      const existing = boardHost.todoSchedules.find(item => item.todoId === todo.id)
+      const schedule = {
+        v: 1, todoId: todo.id, at: body.at, state: 'armed',
+        createdAt: existing?.createdAt ?? Date.now(), updatedAt: Date.now(),
+      }
+      boardHost.todoSchedules = boardHost.todoSchedules.filter(item => item.todoId !== todo.id)
+      boardHost.todoSchedules.push(schedule)
+      for (const run of boardHost.todoRuns) if (run.todoId === todo.id) delete run.nextRetryAt
+      return boardHostReply({ ok: true, api: 1, schedule, todo })
+    }
+    if (body?.op === 'unschedule') {
+      const schedule = boardHost.todoSchedules.find(item => item.todoId === body.id)
+      if (!schedule) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      if (schedule.state === 'armed') { schedule.state = 'cancelled'; schedule.updatedAt = Date.now() }
+      return boardHostReply({ ok: true, api: 1, schedule })
     }
     return boardHostReply({ ok: false, error: 'bad-op' }, 400)
   }
@@ -1248,7 +1288,7 @@ const boardFetch = async (input, init = {}) => {
       if (patch.threadId && boardHost.todoRuns.some(item => item.id !== run.id && item.threadId === patch.threadId)) {
         return boardHostReply({ ok: false, error: 'thread-taken' }, 409)
       }
-      for (const key of ['status', 'threadId', 'startTurnId', 'sessionId', 'report', 'failure', 'startedAt', 'endedAt']) {
+      for (const key of ['status', 'threadId', 'startTurnId', 'sessionId', 'report', 'failure', 'startedAt', 'endedAt', 'nextRetryAt', 'steps']) {
         if (!Object.hasOwn(patch, key)) continue
         if (patch[key] === null) delete run[key]
         else run[key] = patch[key]
@@ -4516,6 +4556,156 @@ await click(document.querySelector('[data-db="todo-unavailable"] button'))
 await waitFor(() => document.querySelector('[data-db="todo-unavailable"]') === null,
   'retry after the Host returns should clear the banner')
 expect(boardHost.todos.length === 2, 'the todo store should keep the records it had')
+
+// Phase two: a todo can carry a one-shot automatic plan and retry strategy.
+// This jsdom stand-in does not run the Host scheduler; it drives the form,
+// the schedule ops, and the card rendering of each plan state.
+const toLocalDateTimeInput = (ts) => {
+  const date = new Date(ts)
+  return new Date(ts - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+}
+const autoWhenInput = toLocalDateTimeInput(Date.now() + 60 * 60_000)
+const autoWhen = new Date(autoWhenInput).getTime()
+
+await click(document.querySelector('[data-db="todo-new"]'))
+await waitFor(() => todoDialog() !== null, 'the automatic-run todo dialog should open')
+expect(todoField('schedule') !== null && todoField('retry') !== null && todoField('timeout') !== null,
+  'the form should expose schedule, retry, and timeout controls')
+expect(todoField('schedule').disabled === false, 'the schedule field should be enabled when automation is available')
+await typeInto(todoField('goal'), '自动巡检构建状态')
+await typeInto(todoField('title'), '自动巡检')
+await chooseOption(todoField('workspace'), 'w1')
+await typeInto(todoField('schedule'), autoWhenInput)
+await typeInto(todoField('retry'), '2')
+await typeInto(todoField('timeout'), '45')
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await waitFor(() => todoDialog() === null, 'the automatic-run todo should save')
+await waitFor(() => boardHost.todoSchedules.length === 1, 'the schedule should reach the Host store')
+
+const autoTodo = boardHost.todos.find(todo => todo.title === '自动巡检')
+expect(Boolean(autoTodo), 'the automatic-run todo should be stored')
+expect(autoTodo.policy.permission === 'workspace-write',
+  'an empty permission on a scheduled todo should be pinned to workspace-write')
+expect(autoTodo.policy.retry?.max === 2 && autoTodo.policy.timeoutMs === 45 * 60_000,
+  'retry count and timeout should be stored')
+expect(autoTodo.policy.unattended?.allowHighPermission === false,
+  'high-permission opt-in should default to off')
+let autoSchedule = boardHost.todoSchedules.find(item => item.todoId === autoTodo.id)
+expect(autoSchedule?.state === 'armed' && autoSchedule.at === autoWhen,
+  `the schedule should be armed for the entered local time, saw ${JSON.stringify(autoSchedule)}`)
+await waitFor(() => todoCard(autoTodo.id)?.querySelector('[data-db="todo-schedule"]')?.getAttribute('data-schedule-state') === 'armed',
+  'the card should show the armed plan')
+let autoCardNow = todoCard(autoTodo.id)
+expect(autoCardNow.querySelector('[data-db="todo-schedule"]').textContent.includes('todoAutoArmed')
+  && autoCardNow.querySelector('[data-db="todo-schedule"]').textContent.includes('todoAutoAt'),
+  'the armed plan should show its state and time')
+
+// Cancel, then use the edit dialog to re-arm it for another minute.
+await click(todoAction(autoCardNow, 'todo-schedule-cancel'))
+await waitFor(() => boardHost.todoSchedules[0].state === 'cancelled', 'cancelling should reach the Host')
+await waitFor(() => todoCard(autoTodo.id)?.querySelector('[data-db="todo-schedule"]')?.getAttribute('data-schedule-state') === 'cancelled',
+  'the card should show the cancelled plan')
+autoCardNow = todoCard(autoTodo.id)
+await click(todoAction(autoCardNow, 'todo-schedule-edit'))
+await waitFor(() => todoDialog() !== null, 'reschedule should open the edit dialog')
+await typeInto(todoField('schedule'), toLocalDateTimeInput(autoWhen + 60_000))
+await click(todoDialog().querySelector('[data-db="todo-save"]'))
+await waitFor(() => todoDialog() === null, 'the reschedule dialog should close')
+await waitFor(() => boardHost.todoSchedules[0].state === 'armed', 'the schedule should be armed again')
+expect(boardHost.todoSchedules[0].at === autoWhen + 60_000, 'the edited time should be stored')
+
+// Blocked and missed render their reason/help; fired + a retry run show the
+// trigger labels, timeout failure, next-retry time, and key-step excerpts.
+autoSchedule = boardHost.todoSchedules[0]
+autoSchedule.state = 'blocked'
+autoSchedule.reason = { code: 'high-permission-not-allowed', message: 'server fallback' }
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await waitFor(() => todoCard(autoTodo.id)?.querySelector('[data-db="todo-schedule"]')?.getAttribute('data-schedule-state') === 'blocked',
+  'the blocked plan should render')
+expect(todoCard(autoTodo.id).querySelector('[data-db="todo-schedule-reason"]').textContent.includes('todoReasonHighPermission'),
+  'a blocked plan should spell out the reason')
+
+autoSchedule.state = 'missed'
+delete autoSchedule.reason
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await waitFor(() => todoCard(autoTodo.id)?.querySelector('[data-db="todo-schedule"]')?.getAttribute('data-schedule-state') === 'missed',
+  'the missed plan should render')
+expect(todoCard(autoTodo.id).textContent.includes('todoAutoMissedHint'), 'a missed plan should explain what happened')
+
+autoSchedule.state = 'fired'
+autoSchedule.firedAt = Date.now()
+autoSchedule.runId = 'auto-run-1'
+const autoBrief = { title: autoTodo.title, goal: autoTodo.goal, workspaceId: 'w1', workspacePath: '/repo/web-architecture-skeleton' }
+const autoRunBase = {
+  v: 1, todoId: autoTodo.id, launch: 'direct', brief: autoBrief,
+  policy: { ...autoTodo.policy, report: { ...autoTodo.policy.report, template: null } }, prompt: '自动巡检提示词',
+}
+boardHost.todoRuns.unshift(
+  { ...autoRunBase, id: 'auto-run-2', trigger: 'retry', retryOf: 'auto-run-1', retryIndex: 1, createdAt: Date.now(),
+    status: 'failed', failure: { kind: 'timeout', message: 'server timeout' }, nextRetryAt: Date.now() + 120_000,
+    report: '部分结果', steps: [{ kind: 'tool', name: 'read_file', summary: 'src/a.ts' }, { kind: 'note', summary: '检查构建' }] },
+  { ...autoRunBase, id: 'auto-run-1', trigger: 'schedule', createdAt: Date.now() - 2000, status: 'succeeded', report: '自动巡检报告' },
+)
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await waitFor(() => todoCard(autoTodo.id)?.querySelector('[data-db="todo-schedule"]')?.getAttribute('data-schedule-state') === 'fired',
+  'the fired plan should render')
+autoCardNow = todoCard(autoTodo.id)
+expect(autoCardNow.textContent.includes('todoAutoFiredHint'), 'a fired plan should point at its runs')
+expect(autoCardNow.querySelectorAll('.db-todo-run').length === 2, 'both automatic runs should be listed')
+expect(autoCardNow.querySelector('[data-run-trigger="schedule"]')?.textContent.includes('todoAutoRunTriggerSchedule'),
+  'a schedule-triggered run should say so')
+const retryTrigger = autoCardNow.querySelector('[data-run-trigger="retry"]')
+expect(retryTrigger?.textContent.includes('todoAutoRunTriggerRetry'), 'a retry-triggered run should say so')
+const retryRunRow = retryTrigger?.closest('.db-todo-run')
+expect(retryRunRow?.textContent.includes('todoAutoRetryMeta'), 'a retry run should show its retry number')
+expect(retryRunRow?.textContent.includes('todoAutoTimeoutFailure'), 'a timeout failure should read as a timeout')
+expect(retryRunRow?.textContent.includes('todoAutoNextRetry'), 'a pending retry should show its next time')
+expect(retryRunRow?.querySelector('.db-todo-steps')?.textContent.includes('read_file'),
+  'a run snapshot should expose its key steps')
+
+// Another automatic task in the same workspace gets a non-blocking hint; the
+// manual launch button stays enabled.
+boardHost.todos.push({
+  v: 1, id: 'auto-neighbor', title: '同区自动任务', goal: '同区自动任务', stage: 'open', rerunnable: false,
+  workspaceId: 'w1', workspacePath: '/repo/web-architecture-skeleton', source: { kind: 'manual' },
+  createdAt: Date.now(), updatedAt: Date.now(),
+  policy: { model: '', effort: '', permission: 'workspace-write', agentPreset: '', retry: { max: 0 }, timeoutMs: 3_600_000, unattended: { allowHighPermission: false }, report: { enabled: true, templateId: 'builtin:standard' } },
+})
+boardHost.todoRuns.unshift({
+  v: 1, id: 'auto-neighbor-run', todoId: 'auto-neighbor', trigger: 'schedule', launch: 'direct', createdAt: Date.now() + 1,
+  status: 'running', sessionId: 'session-auto-neighbor', threadId: 'thread-auto-neighbor',
+  brief: { title: '同区自动任务', goal: '同区自动任务', workspaceId: 'w1' },
+  policy: { ...autoTodo.policy, report: { ...autoTodo.policy.report, template: null } }, prompt: '同区自动任务提示词',
+})
+autoTodo.rerunnable = true // it has a successful run; enable rerun so only the busy hint remains to test
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await waitFor(() => todoCard(autoTodo.id)?.querySelector('[data-db="todo-auto-busy"]') !== null,
+  'another automatic run in the same workspace should show the hint')
+autoCardNow = todoCard(autoTodo.id)
+expect(autoCardNow.querySelector('[data-db="todo-auto-busy"]').textContent.includes('todoAutoWorkspaceBusy'),
+  'the busy hint should use the shared-workspace copy')
+expect(todoAction(autoCardNow, 'todo-launch').disabled === false,
+  'a same-workspace automatic run must not block the manual launch')
+boardHost.todos = boardHost.todos.filter(todo => todo.id !== 'auto-neighbor')
+boardHost.todoRuns = boardHost.todoRuns.filter(run => run.id !== 'auto-neighbor-run')
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await flush()
+
+// With no Session services the Host says automation is unavailable: the
+// schedule field disables with an explanation, and manual todo storage works.
+boardHost.autoAvailable = false
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await waitFor(() => todoCard(autoTodo.id) !== null, 'the todo should still list without automation')
+await click(todoAction(todoCard(autoTodo.id), 'todo-edit'))
+await waitFor(() => todoDialog() !== null, 'the edit dialog should open while automation is unavailable')
+expect(todoField('schedule').disabled === true, 'the schedule field should disable when automation is unavailable')
+expect(todoDialog().querySelector('[data-db="todo-auto-unavailable"]') !== null,
+  'the dialog should explain why schedule editing is disabled')
+await click(todoDialog().querySelector('.db-modal-close'))
+await waitFor(() => todoDialog() === null, 'closing the unavailable dialog should work')
+boardHost.autoAvailable = true
+await click(document.querySelector('[data-db="todo-refresh"]'))
+await flush()
 
 // Ordinary dispatches still send exactly what the user typed: the todo prompt
 // envelope never leaks into the plain composer path.
