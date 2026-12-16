@@ -200,11 +200,17 @@
 - 新建 / 编辑：目标必填；标题留空由目标首行派生；上下文、禁止项、验收标准、workspace（从已注册工作区选，可空）、计划完成时间、`rerunnable`、模型 / 推理强度、Agent 预设、权限档、报告开关。权限是 DSH 原生 preset key；留空表示沿用派单时的默认。
 - 主按钮「实施」：按待办策略新建会话并发送由 `composeTodoPrompt` 拼出的 prompt；卡片标题用待办标题。前置条件不满足（没有 workspace、模型/预设/权限不在目录里、已有活动 run、成功后 `rerunnable=false`）会禁用按钮并在卡片上写明原因。
 - 次按钮「在派单框预览」：同一份 prompt 回填输入框，并带入 workspace、模型/强度、权限、Agent 预设（仅新开）和目标模式；输入框上方出现可移除的待办 chip。发送时用实际值创建 run（`launch: composer`）；移除 chip 就是普通派单。待办本身不会因预览编辑自动改变。续接/分叉到一个已承载待办 run 的线程会被拦住。
-- 一次实施 = 一条派单线程 + 一条 run：`launch: direct|composer`、`trigger: manual`、状态 `queued/running/needs-input/succeeded/failed/cancelled` 由该线程的轮次状态推导并以补丁写回；线程后续继续也属于同一次实施，报告快照取最新回复。run 保存启动时的 brief / policy / prompt / 模板快照，随后编辑待办不改历史。同一条待办同一时间只允许一条活动 run；一条线程只属于一条待办。
+- 一次实施 = 一条派单线程 + 一条 run：`launch: direct|composer`、`trigger: manual|schedule|retry`。手动 run 的状态 `queued/running/needs-input/succeeded/failed/cancelled` 由面板从该线程的轮次状态推导并以补丁写回；自动 run 由 Host 自己跟踪并落库，面板只读不反写。线程后续继续也属于同一次实施，报告快照取最新回复。run 保存启动时的 brief / policy / prompt / 模板快照，随后编辑待办不改历史。同一条待办同一时间只允许一条活动 run；一条线程只属于一条待办。
 - 实施成功不会自动把待办标成 done；完成 / 放弃 / 重新打开都由人操作（有活动 run 时不能完成/放弃）。`rerunnable` 默认 false，成功过就要在编辑里显式开启才能再次实施；失败/取消后可以直接重试。
+- 自动实施：编辑里的「自动实施」区可设一次性执行时间、失败自动重试次数（0–20，默认 0）、单次超时（默认 60 分钟，1–1440 分钟）、以及 `auto` / 完全权限的「允许无人值守执行」勾选（默认关，换权限档会清零）。只支持一次性的 `at`，不做周期 / cron。设了时间而权限档为空时固定写入 `workspace-write`，不会沿用会话默认。
+- Host 调度：每 15 秒扫一次（启动即扫），到点创建一次 run 并把计划标 `fired`。DSH 当时没运行，启动时在 24 小时内补跑一次，超过记 `missed`（没有 run）。同一 workspace 的自动 run 串行等待，不同 workspace 可并行；手动实施不受自动队列限制，卡片只给同 workspace 有自动任务在跑的非阻断提示。到点前置条件不满足（待办不在未完成、workspace / 权限档 / Agent 预设不可用、成功后未开 `rerunnable`、高权限未放行、`auto` 时自动审查不可用）记 `blocked` + 原因，不创建 run，改期后重新 `armed`。
+- 自动 run 的会话与策略：Host mint `sessionId` 后新建会话（指定 workspace 与 Agent 预设），按待办快照应用模型 / 推理强度（`provider/model`）、权限档、`approval = never`，再发 Host 自己按 `composeTodoPrompt` 拼好的 prompt。`requestId` 固定为 `todo-run:<runId>`；同一条 run 重新投递是幂等的。无人值守会话集合里的 `ask_user_question` / `exit_plan_mode` 被 `tools.guard` 拒绝；出现 `pendingInput` 就取消回合并以 `needs-human` 失败。终态后移出集合，并重新选一次同一权限档恢复它的默认审批策略（通常 `ask`）。
+- 自动 run 超时：默认 60 分钟，按待办 `timeoutMs` 可调；超时会 `cancel` 该轮，run 记 `failed` + `timeout`，不自动重试。失败重试只针对 `error` / `dispatch` / `interrupted`：退避为第 n 次失败后 1m / 2m / 4m … 最大 15m；每次重试都是新 run（`trigger: retry`、`retryOf`、`retryIndex`，并重新快照当时待办），到达 `retry.max` 就停。取消 / 超时 / `needs-human` / `max-tokens` / `blocked` 不重试；手动实施、编辑待办或改阶段会清掉未到期的 `nextRetryAt`。
+- Host 自己落 run 的 `report`（最后一轮 assistant 的文本块）、`steps`（最多 20 条、每条 200 字符的工具 / 旁白摘录）、`startedAt` / `endedAt` / `failure`，也写与手动实施同形的任务卡 `threads` / `turns` 行（标题用待办标题、`turn.requestId` 对应）。面板关闭、窗口刷新或 Host 重启都不丢：重启时未完成的自动 run 按 `state + events` 对账——已完成就补终态，仍在跑就重新挂跟踪，空闲且没等到 `turn/end` 记 `interrupted`，`queued` 的会话没建成就用同一 sessionId / requestId 重走投递。完整过程仍看 session log，SQLite 只存报告快照与有限步骤。
+- 自动实施是可选能力：Host 没有组合 `sessionController` / `agents` / `permissionPresets` / `approval` / `tools.workspaceRegistry` 时 `GET /todos` 的 `auto.available=false`，编辑里定时设置为禁用并说明原因，手动实施和账本照常。
 - 报告：每次 run 都保存最终回复快照；报告开关只控制是否在 prompt 末尾要求按内置「标准实施报告」模板（`builtin:standard`，v1）输出。run 存完整模板快照 `{id,name,version,body}`；Todo 只存 `templateId`，以后加自定义模板不需要改 Todo/TodoRun 的数据形状，也不会改写已存的 run。
-- 存储：待办只走 Host 的 `/api/dispatch-board/todos` 与 `/todo-runs`，面板不存 localStorage。待办视图可见时每 5 秒轮询并在窗口/页面可见时补拉；Host 待办接口不可用时显示「调度台待办存储不可用」并提供重试，不假装保存。
-- 已知限制：面板关闭期间 run 状态和报告快照不实时落库，下次打开时按现有线程/会话日志对账补写；线程被账本上限挤掉后运行仍保留 `sessionId`，「查看过程」退回打开会话；会话没了只剩报告快照。没有硬删除、没有自定义模板编辑、没有定时/重试/IM/审批桥；`schedule/retry/notify/approval` 只预留字段。
+- 存储：待办只走 Host 的 `/api/dispatch-board/todos` 与 `/todo-runs`，面板不存 localStorage。待办视图可见时每 5 秒轮询并在窗口/页面可见时补拉；Host 待办接口不可用时显示「调度台待办存储不可用」并提供重试，不假装保存。定时计划存在新增的 `todo_schedules` 表（每个待办最多一行；`armed / blocked / fired / missed / cancelled`），`GET /todos` 同时返回 `schedules` 与 `auto.available`。自动 run 的任务卡行由 Host 写并 bump 账本 `rev`；面板发现新 run 的 `threadId` 还不在内存时重读一次 `/state`（否则「查看过程」也可靠 `sessionId` 打开会话）。
+- 已知限制：完整过程以 session log 为准，线程被账本上限挤掉后「查看过程」退回打开会话；会话没了只剩报告快照。没有周期任务、硬删除、自定义模板编辑、IM 通知 / 审批桥，不接 Decision；`notify` / `approval` 只预留字段。
 
 ## 设置
 
@@ -261,9 +267,9 @@
 ## 存储
 
 - 账本存在 **Host 半边自己的 SQLite** 里：`$DSH_HOME/storages/dispatch-board.db`（`node:sqlite`，WAL，文件权限 0600）。数据库由 host 半边直接打开，**不走** DSH 的 storage 域：线上桌面应用只组合了 `json` 后端，没有 `storage-sqlite`，走域路由会在真实安装上解析失败。
-- 七张表：`threads`（一卡一行）、`turns`（一轮一行）、`meta`（设置、面板状态、写入版本、导入标记）、`roots`（工作区主目录 → 附加目录清单）、`todos`（待办 brief + 策略默认值）、`todo_runs`（一次实施的快照与结果）、`todo_idempotency`（工具 `add` 的 callId → todo id）。每次写入是一个 SQLite 事务；流式回合只改写自己那一轮的行，不再整包重写账本。
+- 八张表：`threads`（一卡一行）、`turns`（一轮一行）、`meta`（设置、面板状态、写入版本、导入标记）、`roots`（工作区主目录 → 附加目录清单）、`todos`（待办 brief + 策略默认值）、`todo_runs`（一次实施的快照与结果）、`todo_idempotency`（工具 `add` 的 callId → todo id）、`todo_schedules`（一次性定时计划，每个待办最多一行）。每次写入是一个 SQLite 事务；流式回合只改写自己那一轮的行，不再整包重写账本。
 - 面板与 Host 之间走 DSH 自带认证的 exact Fetch 路由：`GET api/dispatch-board/state`、`POST …/write`、`POST …/import`、`GET …/export`、`GET …/roots`、`POST …/roots`、`GET …/todos`、`POST …/todos`、`POST …/todo-runs`。鉴权与同源判定由 DSH 的连接层负责，插件不自造 token。
-- 待办与 run 走 `createTodoStore` 一份 store（路由和 `dispatch_todo` 工具共用），读时 normalize 缺省字段、保留未知字段，坏记录跳过并写 Host 诊断日志；旧库只追加三张新表，不改旧表，也不迁移旧数据。
+- 待办与 run 走 `createTodoStore` 一份 store（路由和 `dispatch_todo` 工具共用），读时 normalize 缺省字段、保留未知字段，坏记录跳过并写 Host 诊断日志；旧库只追加新表 / 字段，不改旧表，也不迁移旧数据。自动调度在 `src/todo-auto.ts` 的纯函数上做 tick / 退避 / turn 判定，实际会话调用与跟踪在 `index.js` 的 `createTodoAutoRunner`。
 - 附加目录在 Host 半边落库前会做 `realpath`（软链接目录存真实路径）并校验存在、是目录、不与主目录或其它可写目录冲突；授权本身是运行时的，进程启动或会话恢复时按清单重新挂。
 - 从旧版升级时，面板在第一次连接成功后把 `localStorage` 里的 `dsh.dispatch-board.v1` **一次性导入**并校验条数；校验失败就不覆盖、下次再试。导入之后那份 `localStorage` 不再被写入，也不再被读取（除非 Host 不可用，见下）。
 - **Host 半边在 DSH 进程启动时加载**，所以装完这个版本要重启一次 DSH；只刷新页面不会拿到存储能力。
