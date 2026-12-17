@@ -21,11 +21,11 @@ import { homedir } from 'node:os'
 import {
   TODO_DEFAULT_TIMEOUT_MS, TODO_MAX_TIMEOUT_MS, TODO_MIN_TIMEOUT_MS, TODO_RETRY_MAX_LIMIT,
   briefFromTodo, composeTodoPrompt, resolveTodoPolicy,
-} from './src/todo.ts'
+} from './host/todo.js'
 import {
   TODO_AUTO_TICK_MS, autoRequestId, analyzeTodoAutoTurn, mayAutoRetry,
   planTodoAutoTick, todoAutoRetryDelayMs,
-} from './src/todo-auto.ts'
+} from './host/todo-auto.js'
 
 export const name = 'dsh-dispatch-board'
 export const inject = ['connection']

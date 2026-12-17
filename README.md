@@ -157,7 +157,7 @@
 - `desktop` profile 由 Electron 应用独占，`dsh plugin` CLI 会拒绝；走 DSH 的 Plugins 页面
   安装本地 bundle，或让 agent 调用 `plugin_manager` 的 `install_bundle`（`link:<绝对路径>`）。
 - CLI profile（`web` / `headless` 等）可以直接 `node install.mjs <profile>`。
-- 改完源码运行 `node build.mjs` 生成 `client.js`（需要 checkout 里有 tsdown，或用 `DSH_TSDWN` 指定；checkout 默认取本包的 `DSH_CHECKOUT` 环境变量、旧布局的上两级目录、或同级的 `deepseek-harness`）。客户端 bundle 由 Host 按文件 stat 的 revision 提供，
+- 改完客户端源码运行 `node build.mjs` 生成 `client.js`（需要 checkout 里有 tsdown，或用 `DSH_TSDWN` 指定；checkout 默认取本包的 `DSH_CHECKOUT` 环境变量、旧布局的上两级目录、或同级的 `deepseek-harness`）。Host 半边引用的 `src/todo.ts` / `src/todo-auto.ts` 要先运行 `node scripts/build-host.mjs` 生成 `host/todo.js` / `host/todo-auto.js`；Host 入口只加载这两份 JS——Node 24 不会为 `node_modules` 里的 `.ts` 剥离类型，普通安装必须走编译后的 JS。客户端 bundle 由 Host 按文件 stat 的 revision 提供，
   **刷新页面**通常就能拿到新 bundle；拿不到时重启 DSH 应用，或在 Plugins 页面把调度台关掉再打开。
 
 ## 设计师预设

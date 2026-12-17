@@ -12,6 +12,7 @@
   "files": [
     "index.js",
     "client.js",
+    "host",
     "cordis.patch.yml",
     "design-skills",
     "scripts",
@@ -54,6 +55,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
+    "build:host": "node scripts/build-host.mjs",
     "smoke": "node smoke.mjs",
     "sync:design-skills": "node scripts/sync-design-skills.mjs",
     "check:design-skills": "node scripts/sync-design-skills.mjs --check",

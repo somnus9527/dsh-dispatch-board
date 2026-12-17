@@ -2,8 +2,9 @@
  * Host-half tests: the `/roots` routes, their canonical-path validation, and
  * the per-Session grants they drive.
  *
- * The Host half is plain JavaScript with no imports from this package, so the
- * test drives it through a minimal Cordis-shaped context instead of a boot.
+ * The Host half is plain JavaScript (its shared todo helpers are generated
+ * copies of src/todo*.ts), so the test drives it through a minimal
+ * Cordis-shaped context instead of a boot.
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

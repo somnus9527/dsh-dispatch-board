@@ -2,8 +2,10 @@
  * Pure todo helpers shared by the board and the node tests: the report
  * template registry, prompt composition, status mapping, and run derivation.
  *
- * No React and no runtime imports here: Node 24 strips these types directly,
- * so a test imports this module as the bundle does.
+ * No React and no runtime imports here. Tests and the client bundle read this
+ * TypeScript source; the Host entry imports the generated host/todo.js copy
+ * (node scripts/build-host.mjs) because Node refuses to strip types inside
+ * node_modules, where a normal plugin install lives.
  */
 
 export type TodoStage = 'open' | 'done' | 'dropped'

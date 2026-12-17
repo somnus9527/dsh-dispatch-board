@@ -2,8 +2,9 @@
  * Pure helpers for phase-two todo automation: due-work planning, retry
  * backoff, and reading one automatic run out of its Session event log.
  *
- * No React and no runtime imports: the Host imports this module directly
- * (Node 24 strips the types) and the node tests exercise the same functions.
+ * No React and no runtime imports. The Host imports the generated
+ * host/todo-auto.js copy (node scripts/build-host.mjs); tests exercise this
+ * TypeScript source directly.
  */
 
 /** Poll interval for due plans and pending retries. */
