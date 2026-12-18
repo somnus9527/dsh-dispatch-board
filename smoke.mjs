@@ -5594,6 +5594,12 @@ const arenaSplitter = document.querySelector('[data-db="arena-splitter"]')
 const arenaFeed = document.querySelector('[data-db="arena-feed"]')
 expect(arenaSplitter?.getAttribute('role') === 'separator' && arenaSplitter.tabIndex === 0,
   'the stage/timeline border should be a focusable separator')
+expect(document.querySelectorAll('[data-db="arena-splitter"]').length === 1
+  && arenaSplitter?.previousElementSibling?.getAttribute('data-db') === 'arena-stagebody'
+  && arenaSplitter?.nextElementSibling === arenaFeed,
+  'the upper stage and lower timeline should share exactly one separator between them')
+expect(document.querySelector('[data-db="arena-replaybar"]') === null,
+  'a running game without a finished replay should not render replay controls')
 expect(arenaSplitter?.getAttribute('aria-valuenow') === '38', 'the split pane should start at its default ratio')
 await act(async () => { arenaSplitter.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })) })
 await flush()
@@ -5700,6 +5706,28 @@ await waitFor(() => document.querySelector('[data-db="arena-rule-dialog"]') === 
     && document.querySelector('[data-confirm="rules"]')?.textContent.includes('采纳为 v7') === true
     && document.querySelector('[data-confirm="lessons"]')?.textContent.includes('待确认 · 公共经验') === true,
     'rules and public lessons should be two separate confirmation panels')
+  {
+    const replayBar = document.querySelector('[data-db="arena-replaybar"]')
+    const filterHeader = document.querySelector('.db-arena-filters')
+    const upperStage = document.querySelector('[data-db="arena-stagebody"]')
+    expect(replayBar !== null && filterHeader?.contains(replayBar) === true
+      && upperStage?.contains(replayBar) === false
+      && filterHeader?.querySelector('.db-arena-filter-tabs[role="tablist"]') !== null
+      && replayBar?.parentElement?.classList.contains('db-arena-feed-tools') === true,
+      'replay controls should live at the right end of the timeline header, not inside the upper stage')
+    const startReplay = [...(replayBar?.querySelectorAll('button') ?? [])].find(node => node.textContent.includes('从头回放'))
+    expect(startReplay !== undefined, 'a finished game should expose the replay entry in the timeline header')
+    await click(startReplay)
+    await waitFor(() => document.querySelector('[data-db="arena-replaybar"]')?.textContent.includes('上一步') === true,
+      'starting replay should expand the replay controls in place')
+    expect(document.querySelector('[data-db="arena-replaybar"]')?.querySelectorAll('button').length === 4
+      && document.querySelector('.db-arena-feed-count')?.textContent === '1 条',
+      'replay controls should stay grouped in the same header while only the replayed events show')
+    const exitReplay = [...document.querySelectorAll('[data-db="arena-replaybar"] button')].find(node => node.textContent.includes('退出回放'))
+    await click(exitReplay)
+    await waitFor(() => document.querySelector('[data-db="arena-replaybar"]')?.textContent.includes('从头回放') === true,
+      'exiting replay should restore the idle replay controls')
+  }
   expect(document.querySelector('[data-confirm="rules"] input[type="checkbox"]') === null
     && document.querySelector('[data-confirm="lessons"] input[type="checkbox"]') !== null
     && document.querySelectorAll('.db-arena-loophole-actions button').length === 2,

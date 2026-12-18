@@ -39,6 +39,8 @@ const ARENA_SPLIT_KEY = 'dsh.dispatch-board.arena-split.v1'
 const ARENA_SPLIT_DEFAULT_RATIO = 0.38
 const ARENA_SPLIT_MIN_RATIO = 0.15
 const ARENA_SPLIT_MAX_RATIO = 0.85
+/** Height the shared separator track takes from the stage's vertical space. */
+const ARENA_SPLITTER_TOTAL = 20
 const MINUTE_SEC = Math.round(ARENA_TIMEOUT_MIN_MS / 1000)
 const MAX_TIMEOUT_SEC = Math.round(ARENA_TIMEOUT_MAX_MS / 1000)
 const DEFAULT_TIMEOUT_SEC = Math.round(ARENA_CALL_TIMEOUT_MS / 1000)
@@ -200,6 +202,20 @@ function loadArenaSplitRatio(): number | null {
   } catch {
     return null
   }
+}
+
+/**
+ * Height shared by the two panes: the stage's content box (its padding is not
+ * resizable) minus the separator track. A missing layout (jsdom) falls back to
+ * a nominal height so keyboard resizing still works in tests.
+ */
+function arenaSplitAvailable(stage: HTMLDivElement | null): number {
+  if (stage === null) return 720
+  const rect = stage.getBoundingClientRect()
+  if (rect.height <= 1) return 720
+  const style = window.getComputedStyle(stage)
+  const padding = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0)
+  return Math.max(1, rect.height - padding - ARENA_SPLITTER_TOTAL)
 }
 
 function saveArenaSplitRatio(ratio: number | null): void {
@@ -1210,6 +1226,7 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
   const [timeoutError, setTimeoutError] = useState<string | null>(null)
   const logRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
+  const splitDragRef = useRef<{ y: number; ratio: number; available: number } | null>(null)
   const stickRef = useRef(true)
   const selectedRef = useRef<string | null>(null)
 
@@ -1363,24 +1380,32 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
     setTimeoutError(null)
   }, [selectedId])
 
-  // Split-pane drag: the divider is a real separator; pointer moves anywhere in
-  // the window keep updating the lower pane's height until the pointer is up.
+  // Split-pane drag: the divider is the one shared border of both panes.
+  // Dragging up grows the lower timeline (and shrinks the upper stage);
+  // dragging down does the reverse. Track the pointer's delta from where the
+  // drag started so grabbing anywhere on the separator never makes it jump.
   useEffect(() => {
     if (!splitDragging) return
     const onMove = (event: PointerEvent) => {
-      const rect = stageRef.current?.getBoundingClientRect()
-      if (rect === undefined || rect.height <= 1) return
-      const wanted = (rect.bottom - event.clientY) / rect.height
+      const drag = splitDragRef.current
+      if (drag === null) return
+      const wanted = drag.ratio + (drag.y - event.clientY) / drag.available
       setFeedRatio(Math.min(ARENA_SPLIT_MAX_RATIO, Math.max(ARENA_SPLIT_MIN_RATIO, wanted)))
     }
-    const onEnd = () => setSplitDragging(false)
+    const onEnd = () => {
+      splitDragRef.current = null
+      setSplitDragging(false)
+    }
+    const onBlur = () => onEnd()
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onEnd)
     window.addEventListener('pointercancel', onEnd)
+    window.addEventListener('blur', onBlur)
     return () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onEnd)
       window.removeEventListener('pointercancel', onEnd)
+      window.removeEventListener('blur', onBlur)
     }
   }, [splitDragging])
 
@@ -1659,8 +1684,7 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
     saveArenaSplitRatio(null)
   }
   const onSplitterKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const rect = stageRef.current?.getBoundingClientRect()
-    const height = rect !== undefined && rect.height > 0 ? rect.height : 720
+    const height = arenaSplitAvailable(stageRef.current)
     if (event.key === 'ArrowUp') { event.preventDefault(); moveSplitter(24 / height) }
     else if (event.key === 'ArrowDown') { event.preventDefault(); moveSplitter(-24 / height) }
     else if (event.key === 'PageUp') { event.preventDefault(); moveSplitter(72 / height) }
@@ -1701,6 +1725,7 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
   }
 
   const replaying = replayAt !== null
+  const hasTimeline = events.length > 0
   const liveVoting = !replaying && game !== null && game.status === 'running' && state !== null
     && (state.phase === 'day_vote' || state.phase === 'day_pk_vote') && state.winner === null
   const showResult = state !== null && state.winner !== null && state.winner !== undefined
@@ -2371,105 +2396,122 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
                 </div>
               ) : null}
 
-              {(game.status === 'finished' || game.status === 'aborted') && events.length > 0 ? (
-                <div className="db-arena-replaybar" role="group" aria-label="回放控制">
-                  <span className="db-arena-replaybar-label"><ReplayIcon size={13} /> 回放</span>
-                  {replayAt === null ? (
-                    <button type="button" className="db-arena-btn is-quiet is-mini" onClick={() => { setReplayAt(0); setReplayAuto(false) }}>从头回放</button>
-                  ) : (
-                    <>
-                      <button type="button" className="db-arena-btn is-quiet is-mini" aria-label="上一步" disabled={replayAt <= 0} onClick={() => { setReplayAuto(false); setReplayAt(value => Math.max(0, (value ?? 0) - 1)) }}><ChevronLeftIcon size={13} /> 上一步</button>
-                      <span className="db-arena-replay-count">第 {Math.min(replayAt + 1, events.length)} / {events.length} 幕</span>
-                      <button type="button" className="db-arena-btn is-quiet is-mini" aria-label="下一步" disabled={replayAt >= events.length - 1} onClick={() => { setReplayAuto(false); setReplayAt(value => Math.min(events.length - 1, (value ?? 0) + 1)) }}>下一步 <ChevronRightIcon size={13} /></button>
-                      <button type="button" className={`db-arena-btn is-mini${replayAuto ? ' is-primary' : ' is-quiet'}`} disabled={replayAt >= events.length - 1} onClick={() => setReplayAuto(value => !value)}>{replayAuto ? <PauseIcon size={12} /> : <PlayIcon size={12} />}{replayAuto ? '暂停重播' : '自动重播'}</button>
-                      <button type="button" className="db-arena-btn is-quiet is-mini" onClick={() => { setReplayAuto(false); setReplayAt(null) }}>退出回放</button>
-                    </>
-                  )}
-                </div>
-              ) : null}
-
               {liveVoting ? <LiveVoteBoard state={state} lookup={lookup} activeSeat={activeSeat} /> : null}
               </div>
 
-              <div
-                className={`db-arena-splitter${splitDragging ? ' is-dragging' : ''}`}
-                role="separator"
-                aria-label="调整上下区域高度（拖动或方向键；双击复位）"
-                aria-orientation="horizontal"
-                aria-valuemin={Math.round(ARENA_SPLIT_MIN_RATIO * 100)}
-                aria-valuemax={Math.round(ARENA_SPLIT_MAX_RATIO * 100)}
-                aria-valuenow={Math.round((feedRatio ?? ARENA_SPLIT_DEFAULT_RATIO) * 100)}
-                title="拖动调整上方舞台与下方时间线的高度 · 双击复位"
-                tabIndex={0}
-                data-db="arena-splitter"
-                onPointerDown={event => {
-                  if (event.pointerType === 'mouse' && event.button !== 0) return
-                  setSplitDragging(true)
-                }}
-                onDoubleClick={resetSplitter}
-                onKeyDown={onSplitterKeyDown}
-              >
-                <span className="db-arena-splitter-grip" aria-hidden="true">
-                  <i /><i /><i /><i /><i /><i />
-                </span>
-              </div>
+              {hasTimeline ? (
+                <>
+                  <div
+                    className={`db-arena-splitter${splitDragging ? ' is-dragging' : ''}`}
+                    role="separator"
+                    aria-label="调整上下区域高度（拖动或方向键；双击复位）"
+                    aria-orientation="horizontal"
+                    aria-valuemin={Math.round(ARENA_SPLIT_MIN_RATIO * 100)}
+                    aria-valuemax={Math.round(ARENA_SPLIT_MAX_RATIO * 100)}
+                    aria-valuenow={Math.round((feedRatio ?? ARENA_SPLIT_DEFAULT_RATIO) * 100)}
+                    title="拖动调整上方舞台与下方时间线的高度 · 双击复位"
+                    tabIndex={0}
+                    data-db="arena-splitter"
+                    onPointerDown={event => {
+                      if (event.pointerType === 'mouse' && event.button !== 0) return
+                      splitDragRef.current = {
+                        y: event.clientY,
+                        ratio: feedRatio ?? ARENA_SPLIT_DEFAULT_RATIO,
+                        available: arenaSplitAvailable(stageRef.current),
+                      }
+                      event.currentTarget.setPointerCapture?.(event.pointerId)
+                      setSplitDragging(true)
+                    }}
+                    onLostPointerCapture={() => {
+                      if (splitDragRef.current === null) return
+                      splitDragRef.current = null
+                      setSplitDragging(false)
+                    }}
+                    onDoubleClick={resetSplitter}
+                    onKeyDown={onSplitterKeyDown}
+                  >
+                    <span className="db-arena-splitter-grip" aria-hidden="true">
+                      <i /><i /><i /><i /><i /><i />
+                    </span>
+                  </div>
 
-              <div
-                className="db-arena-feed"
-                data-db="arena-feed"
-                style={feedRatio === null ? undefined : { flexBasis: `${(feedRatio * 100).toFixed(2)}%` }}
-              >
-                <div className="db-arena-filters" role="tablist" aria-label="时间线筛选">
-                  {EVENT_FILTERS.map(([value, label]) => (
-                    <button
-                      key={value}
-                      type="button"
-                      role="tab"
-                      aria-selected={filter === value}
-                      className={`db-arena-filter${filter === value ? ' is-active' : ''}`}
-                      onClick={() => setFilter(value)}
-                    >{label}</button>
-                  ))}
-                  <span className="db-arena-spacer" />
-                  <span className="db-arena-feed-count">{shownEvents.length} 条</span>
-                </div>
-                <div
-                  className="db-arena-log"
-                  aria-label="上帝视角时间线"
-                  role="log"
-                  ref={logRef}
-                  onScroll={() => {
-                    const node = logRef.current
-                    if (node !== null) stickRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 120
-                  }}
-                >
-                  {shownEvents.length === 0 ? (
-                    <div className="db-arena-log-empty">{events.length === 0 ? '这一局还没有动静。' : '这个筛选下没有事件。'}</div>
-                  ) : shownEvents.map((event: any) => (
-                    <ArenaEventItem key={event.seq} event={event} lookup={lookup} catalog={catalog} />
-                  ))}
-                  {!replaying && live !== null && game.status === 'running' ? (
-                    <article className="db-arena-event db-arena-live" data-db="arena-live" data-kind="live">
-                      <div className="db-arena-event-seq">…</div>
-                      <div className="db-arena-event-card">
-                        <header className="db-arena-event-head">
-                          <ActorMeta seat={live.seat} lookup={lookup} catalog={catalog} />
-                          <span className="db-arena-event-tag is-live"><span className="db-arena-pulse" aria-hidden="true" /> 正在{CALL_LABELS[live.kind] ?? '生成'}</span>
-                        </header>
-                        {typeof live.reasoning === 'string' && live.reasoning.length > 0 ? (
-                          <div className="db-arena-live-thought">
-                            <span className="db-arena-live-thought-label"><SparkIcon size={11} /> 内心 OS · 生成中</span>
-                            <p>{live.reasoning}</p>
+                  <div
+                    className="db-arena-feed"
+                    data-db="arena-feed"
+                    style={feedRatio === null ? undefined : { flexBasis: `calc((100% - ${ARENA_SPLITTER_TOTAL}px) * ${feedRatio.toFixed(4)})` }}
+                  >
+                    <div className="db-arena-filters">
+                      <div className="db-arena-filter-tabs" role="tablist" aria-label="时间线筛选">
+                        {EVENT_FILTERS.map(([value, label]) => (
+                          <button
+                            key={value}
+                            type="button"
+                            role="tab"
+                            aria-selected={filter === value}
+                            className={`db-arena-filter${filter === value ? ' is-active' : ''}`}
+                            onClick={() => setFilter(value)}
+                          >{label}</button>
+                        ))}
+                      </div>
+                      <div className="db-arena-feed-tools">
+                        <span className="db-arena-feed-count">{shownEvents.length} 条</span>
+                        {game.status === 'finished' || game.status === 'aborted' ? (
+                          <div className="db-arena-replaybar" role="group" aria-label="回放控制" data-db="arena-replaybar">
+                            <span className="db-arena-replaybar-label"><ReplayIcon size={13} /> 回放</span>
+                            {replayAt === null ? (
+                              <button type="button" className="db-arena-btn is-quiet is-mini" onClick={() => { setReplayAt(0); setReplayAuto(false) }}>从头回放</button>
+                            ) : (
+                              <>
+                                <button type="button" className="db-arena-btn is-quiet is-mini" aria-label="上一步" disabled={replayAt <= 0} onClick={() => { setReplayAuto(false); setReplayAt(value => Math.max(0, (value ?? 0) - 1)) }}><ChevronLeftIcon size={13} /> 上一步</button>
+                                <span className="db-arena-replay-count">第 {Math.min(replayAt + 1, events.length)} / {events.length} 幕</span>
+                                <button type="button" className="db-arena-btn is-quiet is-mini" aria-label="下一步" disabled={replayAt >= events.length - 1} onClick={() => { setReplayAuto(false); setReplayAt(value => Math.min(events.length - 1, (value ?? 0) + 1)) }}>下一步 <ChevronRightIcon size={13} /></button>
+                                <button type="button" className={`db-arena-btn is-mini${replayAuto ? ' is-primary' : ' is-quiet'}`} disabled={replayAt >= events.length - 1} onClick={() => setReplayAuto(value => !value)}>{replayAuto ? <PauseIcon size={12} /> : <PlayIcon size={12} />}{replayAuto ? '暂停重播' : '自动重播'}</button>
+                                <button type="button" className="db-arena-btn is-quiet is-mini" onClick={() => { setReplayAuto(false); setReplayAt(null) }}>退出回放</button>
+                              </>
+                            )}
                           </div>
                         ) : null}
-                        <p className="db-arena-prose is-streaming">
-                          {typeof live.text === 'string' && live.text.length > 0 ? live.text : '……'}<span className="db-arena-caret" aria-hidden="true" />
-                        </p>
                       </div>
-                    </article>
-                  ) : null}
-                </div>
-              </div>
+                    </div>
+                    <div
+                      className="db-arena-log"
+                      aria-label="上帝视角时间线"
+                      role="log"
+                      ref={logRef}
+                      onScroll={() => {
+                        const node = logRef.current
+                        if (node !== null) stickRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 120
+                      }}
+                    >
+                      {shownEvents.length === 0 ? (
+                        <div className="db-arena-log-empty">{events.length === 0 ? '这一局还没有动静。' : '这个筛选下没有事件。'}</div>
+                      ) : shownEvents.map((event: any) => (
+                        <ArenaEventItem key={event.seq} event={event} lookup={lookup} catalog={catalog} />
+                      ))}
+                      {!replaying && live !== null && game.status === 'running' ? (
+                        <article className="db-arena-event db-arena-live" data-db="arena-live" data-kind="live">
+                          <div className="db-arena-event-seq">…</div>
+                          <div className="db-arena-event-card">
+                            <header className="db-arena-event-head">
+                              <ActorMeta seat={live.seat} lookup={lookup} catalog={catalog} />
+                              <span className="db-arena-event-tag is-live"><span className="db-arena-pulse" aria-hidden="true" /> 正在{CALL_LABELS[live.kind] ?? '生成'}</span>
+                            </header>
+                            {typeof live.reasoning === 'string' && live.reasoning.length > 0 ? (
+                              <div className="db-arena-live-thought">
+                                <span className="db-arena-live-thought-label"><SparkIcon size={11} /> 内心 OS · 生成中</span>
+                                <p>{live.reasoning}</p>
+                              </div>
+                            ) : null}
+                            <p className="db-arena-prose is-streaming">
+                              {typeof live.text === 'string' && live.text.length > 0 ? live.text : '……'}<span className="db-arena-caret" aria-hidden="true" />
+                            </p>
+                          </div>
+                        </article>
+                      ) : null}
+                    </div>
+                  </div>
+                </>
+              ) : null}
             </>
           )}
         </div>

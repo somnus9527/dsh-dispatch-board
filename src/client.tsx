@@ -13604,7 +13604,7 @@ const CSS = `
   overflow-wrap: anywhere;
 }
 
-/* replay */
+/* replay: lives at the right end of the timeline's own header bar */
 .db-arena-replaybar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: none; }
 .db-arena-replaybar-label { display: inline-flex; align-items: center; gap: 4px; color: var(--arena-muted); font-size: var(--arena-text-xs); margin-right: 2px; }
 .db-arena-replay-count { color: var(--arena-ink-2); font-size: var(--arena-text-xs); white-space: nowrap; }
@@ -13708,15 +13708,21 @@ const CSS = `
 /* feed */
 .db-arena-feed {
   display: flex;
-  flex: 0 0 38%;
+  flex: 0 1 calc((100% - 20px) * 0.38);
   flex-direction: column;
   min-height: 120px;
   overflow: hidden;
   border: 1px solid var(--arena-line);
-  border-radius: var(--arena-radius-md);
+  /* The splitter above is this module's top border too, so there is one
+     shared divider line instead of a separate handle plus a boxed edge. */
+  border-top: 0;
+  border-radius: 0 0 var(--arena-radius-md) var(--arena-radius-md);
   background: var(--arena-bg-soft);
 }
-.db-arena-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; flex: none; padding: 8px 12px; border-bottom: 1px solid var(--arena-line); }
+.db-arena-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; flex: none; padding: 8px 12px; border-bottom: 1px solid var(--arena-line); }
+.db-arena-filter-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.db-arena-feed-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-left: auto; min-width: 0; }
+.db-arena-feed-tools .db-arena-replaybar { padding-left: 8px; border-left: 1px solid var(--arena-line); }
 .db-arena-filter {
   padding: 4px 10px;
   border: 1px solid transparent;
@@ -14161,13 +14167,14 @@ const CSS = `
 /* split stage: independently scrolling upper stage + resizable timeline */
 .db-arena-splitter {
   position: relative;
+  z-index: 2;
   display: flex;
   flex: 0 0 20px;
   align-items: center;
   justify-content: center;
   min-width: 0;
-  margin: 2px -8px 2px;
-  border-radius: 6px;
+  margin: 0;
+  border-radius: 0;
   cursor: row-resize;
   touch-action: none;
   user-select: none;
@@ -14177,8 +14184,8 @@ const CSS = `
   content: "";
   position: absolute;
   top: 50%;
-  right: 8px;
-  left: 8px;
+  right: 0;
+  left: 0;
   height: 1px;
   background: var(--arena-line);
   transition: height 120ms ease-out, background-color 120ms ease-out;
