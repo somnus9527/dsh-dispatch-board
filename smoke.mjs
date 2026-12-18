@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveDshCheckout } from './scripts/dsh-checkout.mjs'
 import { STANDARD_REPORT_TEMPLATE } from './src/todo.ts'
+import { ARENA_RULE_SEEDS, createArena, summarizeArenaRatings } from './src/arena.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolveDshCheckout()
@@ -909,6 +910,7 @@ const registrations = new Map()
 function interpolate(key, params) {
   if (/^(agent|permission)\./.test(key)) return ctx.locale.zh[key]
   const dict = {
+    viewArena: 'AI狼人杀',
     panel: '调度台', subtitle: '{workspaces} 个工作区 · {running} 个任务在跑', all: '全部工作区',
     emptyTitle: '还没有派发记录', emptyBody: '在下面输入 # 选会话', composerPlaceholder: '输入 # 选会话',
     noWorkspace: '先选一个工作区', modeNew: '新开', modeContinue: '续接', modeFork: '分叉', handoffOn: '附带交接',
@@ -925,6 +927,9 @@ function interpolate(key, params) {
     running: '运行中', queued: '排队中', done: '已完成', failed: '失败', stopped: '已停止', needsInput: '需要你确认',
     mentionHint: '↑↓ 选择', mentionEmpty: '没有匹配的会话或工作区', timeJustNow: '刚刚', ctxLabel: '上下文',
     expand: '展开', collapse: '收起', close: '关闭', refreshTitle: '刷新会话列表', settingsHint: '设置只保存在本机',
+    qqRelay: 'QQ 小秘书接管', qqRelayOn: '已接管', qqRelayOff: '走本地', qqRelaySaving: '切换中…',
+    qqRelayToggle: '切换 QQ 小秘书接管', qqRelayHint: '总开关：提权申请和提问都交给 QQ 小秘书，或都交给本地界面。',
+    qqRelayFailed: '切换失败，开关保持原状态。',
     settingsDefaultMode: '新任务默认', settingsThreshold: '建议新开阈值', settingsMaxHandoff: '交接最大字符数',
     settingsReset: '恢复默认',
     settingsOpeners: '文件打开方式', settingsOpenersHint: '回复与改动列表点开时按这里走',
@@ -1084,6 +1089,8 @@ const boardHost = {
   todoRuns: [],
   todoSchedules: [],
   autoAvailable: true,
+  arena: { games: [], events: new Map(), activeGameId: null, lastNew: null, lessons: [], ratings: [] },
+  qqRelay: { available: false, enabled: true, failNext: false, posts: [] },
 }
 const hostThreads = () => [...boardHost.threads.values()]
 const hostTurns = () => [...boardHost.turns.values()]
@@ -1099,6 +1106,12 @@ function resetBoardHost() {
   boardHost.todoRuns.length = 0
   boardHost.todoSchedules.length = 0
   boardHost.autoAvailable = true
+  boardHost.arena.games.length = 0
+  boardHost.arena.events.clear()
+  boardHost.arena.activeGameId = null
+  boardHost.arena.lastNew = null
+  boardHost.arena.lessons.length = 0
+  boardHost.arena.ratings.length = 0
   boardHost.global = { rev: 0 }
 }
 const boardHostState = () => ({
@@ -1115,6 +1128,18 @@ const boardHostReply = (body, status = 200) => ({
 })
 const boardFetch = async (input, init = {}) => {
   const url = new URL(typeof input === 'string' ? input : input.url, window.document.baseURI)
+  if (url.pathname === '/api/qq-interactions/state') {
+    const relay = boardHost.qqRelay
+    if (!relay.available) return { ok: false, status: 404, json: async () => ({ ok: false, error: 'not-found' }) }
+    if (String(init.method ?? 'GET').toUpperCase() === 'GET') {
+      return boardHostReply({ ok: true, enabled: relay.enabled })
+    }
+    const next = JSON.parse(init.body).enabled
+    relay.posts.push(next)
+    if (relay.failNext) return boardHostReply({ ok: false, error: 'config-write-failed' }, 500)
+    relay.enabled = next
+    return boardHostReply({ ok: true, enabled: next })
+  }
   const prefix = '/api/dispatch-board/'
   if (!url.pathname.startsWith(prefix)) throw new Error(`unexpected fetch ${url.pathname}`)
   const route = url.pathname.slice(prefix.length)
@@ -1320,6 +1345,85 @@ const boardFetch = async (input, init = {}) => {
       return boardHostReply({ ok: true, api: 1, run })
     }
     return boardHostReply({ ok: false, error: 'bad-op' }, 400)
+  }
+  if (route === 'arena') {
+    const arena = boardHost.arena
+    const summary = (game) => ({
+      id: game.id,
+      createdAt: game.createdAt,
+      updatedAt: game.updatedAt,
+      startedAt: game.startedAt,
+      endedAt: game.endedAt,
+      status: game.status,
+      day: game.state.day,
+      phase: game.state.phase,
+      winner: game.state.winner,
+      winReason: game.state.winReason,
+      usage: game.usage,
+      pauseReason: game.pauseReason,
+      review: game.review === null ? null : { status: game.review.status, error: game.review.error ?? null },
+      timeoutMs: game.settings?.timeoutMs ?? 60000,
+      reviewQuota: game.settings?.reviewQuota ?? 2,
+      god: game.god === undefined || game.god === null
+        ? null
+        : {
+            status: game.god.status ?? null,
+            review: game.god.review ? { status: game.god.review.status } : null,
+            judge: game.god.judge ? { status: game.god.judge.status, error: game.god.judge.error ?? null } : null,
+          },
+    })
+    if (method === 'GET') {
+      const gameId = url.searchParams.get('gameId')
+      const after = Number(url.searchParams.get('after') ?? '0') || 0
+      const base = {
+        ok: true, api: 1, available: true,
+        games: arena.games.map(summary), activeGameId: arena.activeGameId,
+        lessons: arena.lessons,
+        ruleVersions: ARENA_RULE_SEEDS.map((seed, index) => ({ ...seed, createdAt: now - (ARENA_RULE_SEEDS.length - 1 - index) })),
+        statistics: summarizeArenaRatings(arena.ratings ?? []),
+      }
+      if (gameId === null) return boardHostReply(base)
+      const game = arena.games.find(item => item.id === gameId)
+      if (game === undefined) return boardHostReply({ ok: false, error: 'not-found', detail: '对局不存在' }, 404)
+      return boardHostReply({
+        ...base, game,
+        events: (arena.events.get(gameId) ?? []).filter(event => event.seq > after),
+        memories: [],
+        live: null,
+      })
+    }
+    if (method === 'POST' && body?.op === 'new') {
+      const created = createArena({ seed: 'smoke-arena-seed', seats: body.seats })
+      const now = Date.now()
+      const game = {
+        v: 1, id: 'arena-smoke-1', createdAt: now, updatedAt: now, startedAt: now, endedAt: null,
+        status: 'running', state: created.state,
+        usage: { calls: 0, inputTokens: 0, outputTokens: 0 },
+        settings: body.settings ?? { timeoutMs: 60000, reviewQuota: 2 },
+        godModel: body.god ?? body.seats?.[0]?.model ?? null,
+        pauseReason: null, review: null, god: null,
+      }
+      const events = created.events.map((event, index) => ({ ...event, seq: index + 1, at: now }))
+      arena.games.unshift(game)
+      arena.events.set(game.id, events)
+      arena.activeGameId = game.id
+      arena.lastNew = body
+      return boardHostReply({ ok: true, api: 1, game, events })
+    }
+    if (method === 'POST' && body?.op === 'delete') {
+      const index = arena.games.findIndex(game => game.id === body.id)
+      if (index < 0) return boardHostReply({ ok: false, error: 'not-found', detail: '对局不存在' }, 404)
+      arena.games.splice(index, 1)
+      arena.events.delete(body.id)
+      if (arena.activeGameId === body.id) arena.activeGameId = arena.games[0]?.id ?? null
+      return boardHostReply({
+        ok: true, api: 1, deleted: body.id,
+        games: arena.games.map(summary), activeGameId: arena.activeGameId,
+        ruleVersions: ARENA_RULE_SEEDS.map((seed, index) => ({ ...seed, createdAt: now - (ARENA_RULE_SEEDS.length - 1 - index) })),
+        statistics: summarizeArenaRatings(arena.ratings ?? []),
+      })
+    }
+    return boardHostReply({ ok: false, error: 'bad-op', detail: 'smoke only supports GET, new, and delete' }, 400)
   }
   return boardHostReply({ ok: false, error: 'not-found' }, 404)
 }
@@ -2523,6 +2627,50 @@ await waitFor(
 )
 await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '恢复默认'))
 expect(segButton('新开').className === 'is-active', '恢复默认 should return the control to 新开')
+await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '关闭'))
+
+// 22b. The optional QQ relay master switch exists only while its Host route
+//      answers. It writes only the QQ plugin's state, never browser settings,
+//      and a failed write leaves the shown state unchanged.
+await click(document.querySelector('[data-db="settings-trigger"]'))
+await flush()
+expect(document.querySelector('[data-db="qq-relay"]') === null,
+  'without dsh-qq-interactions the settings popover must not render the QQ relay entry')
+await click(document.querySelector('[data-db="settings-trigger"]'))
+boardHost.qqRelay.available = true
+boardHost.qqRelay.enabled = true
+boardHost.qqRelay.posts.length = 0
+const settingsBeforeRelay = JSON.stringify(hostGlobal().settings)
+await click(document.querySelector('[data-db="settings-trigger"]'))
+await waitFor(() => document.querySelector('[data-db="qq-relay-toggle"]') !== null,
+  'the QQ relay switch to appear when its Host plugin answers')
+const relayToggle = () => document.querySelector('[data-db="qq-relay-toggle"]')
+expect(relayToggle().getAttribute('role') === 'switch'
+  && relayToggle().getAttribute('aria-checked') === 'true'
+  && document.querySelector('.db-qq-relay-state')?.textContent === '已接管',
+  'the switch should start from the Host reported enabled state')
+await click(relayToggle())
+await waitFor(() => boardHost.qqRelay.enabled === false, 'turning the QQ relay off on the Host')
+expect(relayToggle().getAttribute('aria-checked') === 'false'
+  && document.querySelector('.db-qq-relay-state')?.textContent === '走本地',
+  'the switch should show the state acknowledged by the Host')
+expect(JSON.stringify(hostGlobal().settings) === settingsBeforeRelay
+  && !window.localStorage.getItem('dsh.dispatch-board.v1')?.includes('qqRelay'),
+  'the QQ relay switch must not enter the browser-owned board settings')
+await click(relayToggle())
+await waitFor(() => boardHost.qqRelay.enabled === true, 'turning the QQ relay back on on the Host')
+expect(relayToggle().getAttribute('aria-checked') === 'true', 'the switch should return to active')
+boardHost.qqRelay.failNext = true
+await click(relayToggle())
+await waitFor(() => document.querySelector('.db-qq-relay-error') !== null,
+  'a failed Host write to surface an error')
+expect(relayToggle().getAttribute('aria-checked') === 'true'
+  && boardHost.qqRelay.posts.join(',') === 'false,true,false',
+  'a failed write must leave the switch at its previous state')
+expect(document.querySelector('.db-qq-relay-error')?.textContent === '切换失败，开关保持原状态。',
+  'the switch failure should explain that the switch did not change')
+boardHost.qqRelay.failNext = false
+boardHost.qqRelay.available = false
 await click([...document.querySelectorAll('.db-settings-foot .db-btn')].find(node => node.textContent === '关闭'))
 
 // 23. `@` lists only workspace files, inserts the native mention text, and a
@@ -5332,6 +5480,278 @@ expect(/\.db-turn-rail-toggle\s*\{[^}]*width:\s*20px/.test(wfStyleText)
   'the turn rail marks and the all-turns toggle should be larger')
 expect(/\.db-turn-rail-toggle svg\s*\{[^}]*width:\s*16px[^}]*height:\s*16px/.test(wfStyleText),
   'the all-turns toggle glyph should be 16px instead of the old 10px')
+
+// ── 养蛊: the third top-level view, per-seat provider choice, god view ─────
+expect([...document.querySelectorAll('.db-viewtab')].map(node => node.getAttribute('data-db')).join('|')
+  === 'view-dispatch|view-todo|view-arena', 'the arena tab should sit after the todo tab')
+await click(document.querySelector('[data-db="view-arena"]'))
+await waitFor(() => document.querySelector('[data-db="arena-view"]') !== null, 'the arena view should mount')
+await waitFor(() => document.querySelector('[data-db="arena-view"] .db-arena-empty') !== null,
+  'an empty arena should explain itself before the first game')
+expect(wfBoard.getUi().view === 'arena', 'the selected top-level view should be arena')
+expect(document.querySelector('[data-db="view-arena"]')?.textContent.includes('AI狼人杀') === true
+  && document.querySelector('.db-arena-title')?.textContent === 'AI狼人杀',
+  'the third tab and its panel title should be renamed to AI狼人杀')
+await waitFor(() => document.querySelector('[data-db="arena-rule-open"]')?.textContent.includes('规则 · v6') === true,
+  'the toolbar should expose the latest rule version from the Host snapshot')
+expect(document.querySelector('[data-db="arena-stats-open"]')?.textContent.includes('模型战绩') === true,
+  'the toolbar should expose the model statistics panel entry')
+
+const arenaNewButton = document.querySelector('[data-db="arena-new"]')
+await waitFor(() => arenaNewButton !== null && !arenaNewButton.disabled, 'the new-game button becomes ready once models load')
+await click(arenaNewButton)
+await waitFor(() => document.querySelector('.db-arena-setup') !== null, 'the game setup dialog should open')
+const arenaDefaultModel = `${modelCatalogDefault.provider}/${modelCatalogDefault.model}`
+const setupModelSelects = [...document.querySelectorAll('.db-arena-setup-model')]
+const setupModelTriggers = setupModelSelects.map(node => node.querySelector('.db-arena-select-trigger'))
+expect(setupModelSelects.length === 9 && setupModelSelects.every(node => node.querySelectorAll('select').length === 0),
+  'the setup should expose nine custom, non-native provider/model pickers')
+const pickArenaOption = async (trigger, value) => {
+  await click(trigger)
+  const shell = trigger.closest('.db-arena-select')
+  const option = shell === null ? null : [...shell.querySelectorAll('.db-arena-select-option')].find(node => node.getAttribute('data-value') === value)
+  expect(option !== undefined && option !== null, `custom select should list option ${value}`)
+  await click(option)
+}
+await click(setupModelTriggers[0])
+const firstModelShell = setupModelTriggers[0].closest('.db-arena-select')
+expect(firstModelShell?.querySelectorAll('.db-arena-select-group-label').length === 2,
+  'the custom model picker should group the whole DSH catalog by provider')
+expect(firstModelShell?.querySelector('.db-arena-select-option[aria-selected="true"]')?.getAttribute('data-value') === arenaDefaultModel,
+  'each seat should start on the current dispatch-board default model')
+expect(firstModelShell?.querySelector('.db-arena-select-search input') !== null,
+  'the model picker should expose a search box')
+await click(firstModelShell.querySelector('.db-arena-select-option[aria-selected="true"]'))
+expect(document.querySelectorAll('.db-arena-setup-persona-input').length === 0
+  && document.querySelectorAll('[data-db="arena-setup-god-model"]').length === 1,
+  'the setup should drop all persona inputs and expose one separate God AI model picker')
+const setupEffortTriggers = [...document.querySelectorAll('.db-arena-setup-effort .db-arena-select-trigger')]
+expect(setupEffortTriggers.length === 9, 'every seat should expose a reasoning effort picker')
+const setupGodModel = document.querySelector('[data-db="arena-setup-god-model"]')
+await click(setupGodModel)
+expect(setupGodModel.closest('.db-arena-select')?.querySelector('.db-arena-select-option[aria-selected="true"]')?.getAttribute('data-value') === arenaDefaultModel,
+  'the God AI model picker should default to the default model and show the whole catalog')
+await click(setupGodModel.closest('.db-arena-select').querySelector('.db-arena-select-option[aria-selected="true"]'))
+expect(document.querySelector('[data-db="arena-setup-review-quota"]')?.value === '2',
+  'the setup should expose the per-seat review quota with its default of 2')
+expect(document.querySelector('[data-db="arena-setup-timeout"]')?.value === '60',
+  'the setup should expose the single-step timeout threshold with its 60s default')
+expect(document.querySelectorAll('.db-arena-number').length >= 2
+  && document.querySelector('[data-db="arena-setup-timeout"]')?.getAttribute('role') === 'spinbutton',
+  'number settings should use the custom spinbutton with its own steppers')
+await pickArenaOption(setupModelTriggers[1], 'openai/gpt-6')
+await pickArenaOption(setupModelTriggers[2], 'deepseek/deepseek-v4.1-pro')
+await pickArenaOption(setupGodModel, 'openai/gpt-6')
+expect(setupEffortTriggers[2].disabled === false
+  && [...setupEffortTriggers[2].closest('.db-arena-select').querySelectorAll('.db-arena-select-option')].every(node => node !== null),
+  'picking a reasoning-capable model should enable its effort picker')
+await click(setupEffortTriggers[2])
+const highEffort = [...setupEffortTriggers[2].closest('.db-arena-select').querySelectorAll('.db-arena-select-option')].find(node => node.getAttribute('data-value') === 'high')
+expect(highEffort !== undefined, 'picking a reasoning-capable model should expose its selectable effort levels')
+await click(highEffort)
+await act(async () => { Simulate.change(document.querySelector('[data-db="arena-setup-timeout"]'), { target: { value: '90' } }) })
+await act(async () => { Simulate.change(document.querySelector('[data-db="arena-setup-review-quota"]'), { target: { value: '1' } }) })
+await flush()
+await click(document.querySelector('[data-db="arena-create"]'))
+await waitFor(() => document.querySelector('.db-arena-setup') === null, 'creating a game closes the setup')
+await waitFor(() => document.querySelectorAll('.db-arena-seat').length === 9, 'the god view should show nine seats')
+expect(boardHost.arena.lastNew?.seats?.[0]?.model?.provider === modelCatalogDefault.provider
+  && boardHost.arena.lastNew?.seats?.[0]?.model?.model === modelCatalogDefault.model,
+  'seat 1 should keep its own provider/model choice')
+expect(boardHost.arena.lastNew?.seats?.[1]?.model?.provider === 'openai'
+  && boardHost.arena.lastNew?.seats?.[1]?.model?.model === 'gpt-6',
+  'seat 2 should send the manually chosen provider/model')
+expect(boardHost.arena.lastNew?.seats?.[2]?.model?.reasoningEffort === 'high',
+  'seat 3 should send the chosen reasoning effort to the Host')
+expect(boardHost.arena.lastNew?.seats?.[0]?.persona === undefined,
+  'the new game payload should not carry any persona field')
+expect(boardHost.arena.lastNew?.god?.provider === 'openai' && boardHost.arena.lastNew?.god?.model === 'gpt-6',
+  'the setup should send the separately chosen God AI model')
+expect(boardHost.arena.lastNew?.settings?.timeoutMs === 90000
+  && boardHost.arena.lastNew?.settings?.reviewQuota === 1,
+  'the setup should send the configured timeout and review quota')
+const arenaCachedPrefs = JSON.parse(window.localStorage.getItem('dsh.dispatch-board.arena-prefs.v2') ?? 'null')
+expect(arenaCachedPrefs?.timeoutSec === 90 && Array.isArray(arenaCachedPrefs?.models)
+  && arenaCachedPrefs.models.some(model => model.value === 'deepseek/deepseek-v4.1-pro' && model.effort === 'high')
+  && new Set(arenaCachedPrefs.models.map(model => `${model.value}/${model.effort}`)).size === arenaCachedPrefs.models.length
+  && arenaCachedPrefs?.seats?.[0]?.persona === undefined
+  && arenaCachedPrefs?.god?.value === 'openai/gpt-6'
+  && arenaCachedPrefs?.reviewQuota === 1,
+  'starting a game should cache the chosen models, God model, review quota and timeout without personas')
+const arenaRoleTexts = [...document.querySelectorAll('.db-arena-seat-role')].map(node => node.textContent.trim())
+expect(arenaRoleTexts.filter(text => text === '狼人').length === 3
+  && ['预言家', '女巫', '猎人', '平民'].every(role => arenaRoleTexts.includes(role)),
+  'the god view should show the full 9-player role composition')
+await waitFor(() => document.querySelector('[data-db="arena-feed"]')?.textContent.includes('天黑请闭眼') === true,
+  'the first night event should reach the arena timeline')
+expect(document.querySelector('[data-db="arena-live"]') === null,
+  'a smoke game with no live stream should not show a fake generating bubble')
+
+// The horizontal boundary between the upper stage and the timeline is a real
+// separator: keyboard adjustment updates the lower pane and is remembered;
+// double-click resets it.
+const arenaSplitter = document.querySelector('[data-db="arena-splitter"]')
+const arenaFeed = document.querySelector('[data-db="arena-feed"]')
+expect(arenaSplitter?.getAttribute('role') === 'separator' && arenaSplitter.tabIndex === 0,
+  'the stage/timeline border should be a focusable separator')
+expect(arenaSplitter?.getAttribute('aria-valuenow') === '38', 'the split pane should start at its default ratio')
+await act(async () => { arenaSplitter.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })) })
+await flush()
+expect(Number(arenaSplitter.getAttribute('aria-valuenow')) > 38 && arenaFeed.style.flexBasis !== '',
+  'ArrowUp on the separator should enlarge the lower timeline')
+expect(Number(window.localStorage.getItem('dsh.dispatch-board.arena-split.v1')) > 0.38,
+  'the adjusted split ratio should be remembered')
+await act(async () => { arenaSplitter.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true })) })
+await flush()
+expect(arenaFeed.style.flexBasis === '' && arenaSplitter.getAttribute('aria-valuenow') === '38'
+  && window.localStorage.getItem('dsh.dispatch-board.arena-split.v1') === null,
+  'double-clicking the separator should reset both the layout and its remembered ratio')
+
+// Rulebook: latest version by default, historical versions remain readable.
+await click(document.querySelector('[data-db="arena-rule-open"]'))
+await waitFor(() => document.querySelector('[data-db="arena-rule-dialog"]') !== null, 'the rulebook dialog should open')
+expect(document.querySelector('[data-db="arena-rule-text"]')?.textContent.includes('空刀') === true
+  && document.querySelector('[data-db="arena-rule-text"]')?.textContent.includes('自爆') === true
+  && document.querySelector('[data-db="arena-rule-text"]')?.textContent.includes('平票 PK') === true
+  && document.querySelector('[data-db="arena-rule-dialog"]')?.textContent.includes('当前生效 v6'),
+  'the rulebook should show the latest rules by default')
+await click(document.querySelector('[data-db="arena-rule-version-1"]'))
+expect(document.querySelector('[data-db="arena-rule-text"]')?.textContent.includes('空刀') === false
+  && document.querySelector('[data-db="arena-rule-text"]')?.textContent.includes('自刀') === true
+  && document.querySelector('[data-db="arena-rule-dialog"]')?.textContent.includes('历史版本'),
+  'older rule versions should stay readable and differ from the latest version')
+await click(document.querySelector('[data-db="arena-rule-dialog"] .db-arena-dialog-head .db-arena-btn'))
+await waitFor(() => document.querySelector('[data-db="arena-rule-dialog"]') === null, 'closing the rulebook should work')
+
+// Temporarily present the same game as finished with a completed review
+// meeting, a God judgment and one pending lesson. This exercises the new
+// post-game JSX in the real bundle, then puts the running snapshot back for
+// the delete flow below.
+{
+  const originalGame = boardHost.arena.games[0]
+  const originalEvents = boardHost.arena.events.get(originalGame.id)
+  const lastSeq = originalEvents.reduce((max, event) => Math.max(max, event.seq ?? 0), 0)
+  const scores = Array.from({ length: 9 }, (_, index) => ({
+    seat: index + 1,
+    score: index === 2 ? 9.5 : index === 0 ? 5 : 7,
+    comment: '按表现打分',
+  }))
+  const finishedGame = {
+    ...originalGame,
+    status: 'finished',
+    state: { ...originalGame.state, phase: 'ended', winner: 'wolves', winReason: '所有平民已出局（屠边）' },
+    godModel: { provider: 'openai', model: 'gpt-6' },
+    god: {
+      model: { provider: 'openai', model: 'gpt-6' },
+      status: 'awaiting-confirm',
+      review: { status: 'done', quota: 2, round: 2, seatIndex: 0, totalPosts: 1, errors: [], startedAt: Date.now() - 1000, finishedAt: Date.now() },
+      judge: {
+        status: 'done', rubricVersion: 'arena-rubric-v2', model: { provider: 'openai', model: 'gpt-6' },
+        summary: '上帝总结：胜方最佳是 3 号，败方最佳是 1 号。',
+        scores, mvp: 3, svp: 1,
+        titles: [{ title: '破局者', seat: 3, reason: '关键时刻给出正确方向' }, { title: '小丑', seat: 1, reason: '骚操作带来负面作用' }],
+        loopholes: [{ summary: '示例漏洞', evidenceSeqs: [1], proposedRule: '补充示例规则。' }],
+        pendingLessons: [{ id: 'lesson-smoke-1', text: '复盘会后由上帝整理出的待确认经验。', rationale: '值得沉淀', sourceSeats: [2, 5], sourceGameId: originalGame.id, createdAt: Date.now() }],
+      },
+    },
+  }
+  const finishedEvents = [...originalEvents, {
+    seq: lastSeq + 1, at: Date.now(), day: 1, kind: 'review_post', visibility: 'public', actor: 1,
+    text: '复盘发言：这局各有失误。', data: { round: 1, memories: ['候选经验'] },
+  }]
+  const rating = (gameId, provider, model, reasoningEffort, score, extra = {}) => ({
+    gameId, seat: 1, provider, model, ...(reasoningEffort.length > 0 ? { reasoningEffort } : {}),
+    score, isMvp: false, isSvp: false, titles: [], ...extra,
+  })
+  const statsRatings = [
+    rating('smoke-g1', 'deepseek', 'deepseek-v4.1-pro', 'high', 9, { seat: 1, isMvp: true, titles: ['破局者'] }),
+    rating('smoke-g2', 'deepseek', 'deepseek-v4.1-pro', 'high', 9.5, { seat: 2, titles: ['狼王'] }),
+    rating('smoke-g3', 'deepseek', 'deepseek-v4.1-pro', 'high', 9, { seat: 3 }),
+    rating('smoke-g1', 'openai', 'gpt-6', '', 8, { seat: 4, isSvp: true, titles: ['小丑'] }),
+    rating('smoke-g2', 'openai', 'gpt-6', '', 8.5, { seat: 5, isMvp: true }),
+    rating('smoke-g3', 'openai', 'gpt-6', '', 8.5, { seat: 6 }),
+    rating('smoke-g1', 'moonshot', 'kimi-k3.1-pro', '', 7, { seat: 7 }),
+    rating('smoke-g2', 'moonshot', 'kimi-k3.1-pro', '', 7.5, { seat: 8 }),
+    rating('smoke-g3', 'moonshot', 'kimi-k3.1-pro', '', 7.5, { seat: 9 }),
+    rating('smoke-g1', 'huoshan', 'glm-5.4', '', 5, { seat: 1 }),
+    rating('smoke-g2', 'huoshan', 'glm-5.4', '', 5, { seat: 2 }),
+    rating('smoke-g3', 'huoshan', 'glm-5.4', '', 5, { seat: 3 }),
+    rating('smoke-g1', 'deepseek', 'deepseek-v4.1-pro', 'low', 8.5, { seat: 4 }),
+  ]
+  boardHost.arena.ratings.push(...statsRatings)
+  boardHost.arena.games[0] = finishedGame
+  boardHost.arena.events.set(originalGame.id, finishedEvents)
+  await waitFor(() => document.querySelector('[data-db="arena-review-meeting"]') !== null
+    && document.querySelector('[data-db="arena-god-summary"]') !== null,
+  'a finished game should render the review meeting and God judgment', 3000)
+  expect(document.querySelector('[data-db="arena-god-score-3"]')?.textContent.includes('9.5') === true
+    && document.querySelectorAll('.db-arena-mvp-badge').length === 1
+    && document.querySelectorAll('.db-arena-svp-badge').length === 1,
+    'the God judgment UI should show all seat scores with exactly one MVP badge and one SVP badge')
+  expect(document.querySelector('[data-db="arena-god-titles"]')?.textContent.includes('破局者') === true
+    && document.querySelector('[data-db="arena-god-titles"]')?.textContent.includes('小丑') === true,
+    'optional titles and their reasons should render in the God judgment section')
+  expect(document.querySelector('[data-db="arena-pending-lessons"]')?.textContent.includes('待确认经验') === true,
+    'the pending lesson confirmation list should render with the God-proposed entry')
+  expect(document.querySelector('[data-db="arena-review-meeting"]')?.textContent.includes('复盘发言') === true
+    && document.querySelector('[data-db="arena-review-meeting"]')?.textContent.includes('候选经验') === true,
+    'review posts and lesson candidates should render in the review-meeting section')
+  expect(document.querySelector('[data-confirm="rules"]')?.textContent.includes('待确认 · 规则修订') === true
+    && document.querySelector('[data-confirm="rules"]')?.textContent.includes('采纳为 v7') === true
+    && document.querySelector('[data-confirm="lessons"]')?.textContent.includes('待确认 · 公共经验') === true,
+    'rules and public lessons should be two separate confirmation panels')
+  expect(document.querySelector('[data-confirm="rules"] input[type="checkbox"]') === null
+    && document.querySelector('[data-confirm="lessons"] input[type="checkbox"]') !== null
+    && document.querySelectorAll('.db-arena-loophole-actions button').length === 2,
+    'rule proposals should use accept/ignore actions while lessons keep checkboxes in their own panel')
+  await click(document.querySelector('[data-db="arena-stats-open"]'))
+  await waitFor(() => document.querySelector('[data-db="arena-stats-dialog"]') !== null, 'the model statistics dialog should open')
+  const statsDialog = document.querySelector('[data-db="arena-stats-dialog"]')
+  expect(statsDialog?.textContent.includes('满 3 场才入档') === true
+    && document.querySelector('[data-db="arena-tier-S"]')?.textContent.includes('deepseek-v4.1-pro') === true
+    && document.querySelector('[data-db="arena-tier-A"]')?.textContent.includes('gpt-6') === true
+    && document.querySelector('[data-db="arena-tier-D"]')?.textContent.includes('glm-5.4') === true,
+    'the stats panel should show the S–D tier ladder ordered by average score')
+  expect(statsDialog?.textContent.includes('未定级') === true
+    && statsDialog?.textContent.includes('Low') === true
+    && statsDialog?.textContent.includes('High') === true,
+    'insufficient samples should be clearly unranked and reasoning levels shown separately')
+  expect(statsDialog?.textContent.includes('破局者 ×1') === true
+    && statsDialog?.textContent.includes('狼王 ×1') === true
+    && statsDialog?.textContent.includes('共 2 次') === true,
+    'optional title counts should be listed by title and totalled')
+  expect(document.querySelectorAll('[data-db="arena-stats-row"]').length === 5,
+    'model details should split the same model by reasoning level')
+  await click(statsDialog.querySelector('.db-arena-dialog-head .db-arena-btn'))
+  await waitFor(() => document.querySelector('[data-db="arena-stats-dialog"]') === null, 'closing the statistics dialog should work')
+  boardHost.arena.games[0] = originalGame
+  boardHost.arena.events.set(originalGame.id, originalEvents)
+  boardHost.arena.ratings.length = 0
+  await waitFor(() => document.querySelector('.db-arena-status.is-running') !== null,
+    'the running snapshot should be restored before the delete flow', 3000)
+}
+
+const arenaDeleteButton = document.querySelector('[data-db="arena-delete-arena-smoke-1"]')
+expect(arenaDeleteButton !== null && !arenaDeleteButton.disabled,
+  'every arena history row should expose a delete action')
+await click(arenaDeleteButton)
+await waitFor(() => document.querySelector('.db-arena-confirm') !== null, 'deleting a game should ask for confirmation')
+expect(document.querySelector('.db-arena-confirm-risk')?.textContent.includes('进行中') === true,
+  'deleting a running game should warn that the in-flight round will be aborted')
+await click(document.querySelector('[data-db="arena-delete-cancel"]'))
+await waitFor(() => document.querySelector('.db-arena-confirm') === null, 'cancelling should close the delete confirmation')
+expect(boardHost.arena.games.length === 1 && document.querySelectorAll('.db-arena-game-row').length === 1,
+  'cancelling deletion should keep the game and its history row')
+await click(document.querySelector('[data-db="arena-delete-arena-smoke-1"]'))
+await waitFor(() => document.querySelector('[data-db="arena-delete-confirm"]') !== null, 'confirmation should reopen')
+await click(document.querySelector('[data-db="arena-delete-confirm"]'))
+await waitFor(() => document.querySelectorAll('.db-arena-game-row').length === 0, 'confirming should remove the row')
+await waitFor(() => document.querySelector('[data-db="arena-view"] .db-arena-empty') !== null,
+  'deleting the selected last game should return to the empty arena')
+expect(boardHost.arena.games.length === 0 && boardHost.arena.events.size === 0,
+  'deleting a game should remove its snapshot and timeline')
+expect(document.querySelector('[data-db="arena-error"]') === null,
+  'deleting a selected game should not leave a stale detail-fetch error behind')
 
 console.log(JSON.stringify({
   ok: true,

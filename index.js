@@ -26,6 +26,14 @@ import {
   TODO_AUTO_TICK_MS, autoRequestId, analyzeTodoAutoTurn, mayAutoRetry,
   planTodoAutoTick, todoAutoRetryDelayMs,
 } from './host/todo-auto.js'
+import {
+  ARENA_CALL_TIMEOUT_MS, ARENA_LESSON_MAX_CHARS, ARENA_LESSON_READ_MAX, ARENA_MAX_CALLS, ARENA_MAX_DAYS,
+  ARENA_MAX_INPUT_TOKENS, ARENA_MAX_TOOL_ROUNDS, ARENA_MEMORY_MAX_CHARS, ARENA_RETRY_LIMIT,
+  ARENA_REVIEW_DEFAULT_QUOTA, ARENA_REVIEW_MAX_QUOTA, ARENA_REVIEW_MIN_QUOTA, ARENA_RUBRIC_VERSION,
+  ARENA_SEAT_COUNT, ARENA_TIMEOUT_MAX_MS, ARENA_TIMEOUT_MIN_MS, applyArenaReply, buildArenaGodPrompt,
+  buildArenaPrompt, buildArenaReviewPostPrompt, createArena, nextArenaCall, parseArenaGodReply,
+  parseArenaReply, parseArenaReviewPost, ARENA_RULE_SEEDS, summarizeArenaRatings, arenaRulesVersionOf,
+} from './host/arena.js'
 
 export const name = 'dsh-dispatch-board'
 export const inject = ['connection']
@@ -483,6 +491,12 @@ function openLedger(file) {
     CREATE TABLE IF NOT EXISTS todo_runs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS todo_idempotency (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS todo_schedules (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS arena_games (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS arena_events (game TEXT NOT NULL, seq INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (game, seq));
+    CREATE TABLE IF NOT EXISTS arena_memories (game TEXT NOT NULL, seat INTEGER NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (game, seat));
+    CREATE TABLE IF NOT EXISTS arena_lessons (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS arena_ratings (game TEXT NOT NULL, seat INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (game, seat));
+    CREATE TABLE IF NOT EXISTS arena_rule_versions (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `)
   const upsert = {
     threads: db.prepare('INSERT INTO threads (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
@@ -2443,11 +2457,366 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
   }
 }
 
+/** A rejected arena operation: a stable code plus the HTTP status to report. */
+class ArenaRequestError extends Error {
+  constructor(code, message, status = 400) {
+    super(message)
+    this.name = 'ArenaRequestError'
+    this.code = code
+    this.status = status
+  }
+}
+
+/**
+ * Arena tables on the shared ledger connection. Games and their events are
+ * isolated from the dispatch/todo tables; nothing here touches `/state`.
+ */
+function createArenaStore(opened, onBadRecord) {
+  const db = opened.db
+  const listRows = db.prepare('SELECT key, value FROM arena_games')
+  const readGame = db.prepare('SELECT value FROM arena_games WHERE key = ?')
+  const writeGame = db.prepare('INSERT INTO arena_games (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+  const removeGame = db.prepare('DELETE FROM arena_games WHERE key = ?')
+  const readEvents = db.prepare('SELECT value FROM arena_events WHERE game = ? AND seq > ? ORDER BY seq')
+  const readMaxSeq = db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM arena_events WHERE game = ?')
+  const writeEvent = db.prepare('INSERT INTO arena_events (game, seq, value) VALUES (?, ?, ?)')
+  const removeEvents = db.prepare('DELETE FROM arena_events WHERE game = ?')
+  const readMemory = db.prepare('SELECT value FROM arena_memories WHERE game = ? AND seat = ?')
+  const writeMemory = db.prepare('INSERT INTO arena_memories (game, seat, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(game, seat) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+  const readMemories = db.prepare('SELECT seat, value, updated_at FROM arena_memories WHERE game = ? ORDER BY seat')
+  const removeMemories = db.prepare('DELETE FROM arena_memories WHERE game = ?')
+  const readLessonRows = db.prepare('SELECT key, value FROM arena_lessons')
+  const writeLesson = db.prepare('INSERT INTO arena_lessons (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+  const removeLesson = db.prepare('DELETE FROM arena_lessons WHERE key = ?')
+  const readRatingRows = db.prepare('SELECT seat, value FROM arena_ratings WHERE game = ? ORDER BY seat')
+  const writeRating = db.prepare('INSERT INTO arena_ratings (game, seat, value) VALUES (?, ?, ?) ON CONFLICT(game, seat) DO UPDATE SET value = excluded.value')
+  const removeRatings = db.prepare('DELETE FROM arena_ratings WHERE game = ?')
+  const readAllRatingRows = db.prepare('SELECT value FROM arena_ratings')
+  const readRuleVersionRows = db.prepare('SELECT value FROM arena_rule_versions ORDER BY CAST(key AS INTEGER)')
+  const writeRuleVersion = db.prepare('INSERT INTO arena_rule_versions (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+  const writeSeedRuleVersion = db.prepare('INSERT INTO arena_rule_versions (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING')
+
+  const parseGameRow = (row) => {
+    if (row === undefined) return undefined
+    try {
+      const value = JSON.parse(row.value)
+      if (!isRecord(value) || typeof value.id !== 'string' || value.id.length === 0) throw new Error('missing id')
+      return value
+    } catch (error) {
+      try { onBadRecord?.(`arena game ${row.key}: ${error?.message ?? error}`) } catch { /* diagnostics never fail */ }
+      return undefined
+    }
+  }
+  const listGames = () => {
+    const games = []
+    for (const row of listRows.all()) {
+      const game = parseGameRow(row)
+      if (game !== undefined) games.push(game)
+    }
+    return games.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
+  }
+  const getGame = (id) => parseGameRow(readGame.get(id))
+  const saveGame = (game) => writeGame.run(game.id, JSON.stringify(game))
+  const deleteGame = (id) => opened.transaction(() => {
+    removeEvents.run(id)
+    removeMemories.run(id)
+    removeRatings.run(id)
+    removeGame.run(id)
+  })
+  const listEvents = (id, after = 0) => {
+    const events = []
+    for (const row of readEvents.all(id, after)) {
+      try { events.push(JSON.parse(row.value)) } catch (error) {
+        try { onBadRecord?.(`arena event ${id}#${events.length + after + 1}: ${error?.message ?? error}`) } catch { /* ignore */ }
+      }
+    }
+    return events
+  }
+  /** Append drafts with the next seq and one shared wall-clock timestamp. */
+  const appendEvents = (id, drafts) => {
+    let seq = Number(readMaxSeq.get(id)?.seq ?? 0)
+    const at = Date.now()
+    const saved = []
+    for (const value of drafts) {
+      seq += 1
+      const event = { ...value, seq, at }
+      writeEvent.run(id, seq, JSON.stringify(event))
+      saved.push(event)
+    }
+    return saved
+  }
+  const getMemory = (gameId, seat) => {
+    const row = readMemory.get(gameId, seat)
+    if (row === undefined) return { text: '', updatedAt: null }
+    try {
+      const value = JSON.parse(row.value)
+      return { text: typeof value?.text === 'string' ? value.text : '', updatedAt: Number(value?.updatedAt) || null }
+    } catch {
+      return { text: typeof row.value === 'string' ? row.value : '', updatedAt: null }
+    }
+  }
+  const setMemory = (gameId, seat, text) => {
+    const now = Date.now()
+    writeMemory.run(gameId, seat, JSON.stringify({ text, updatedAt: now }), now)
+    return { text, updatedAt: now }
+  }
+  const listMemories = (gameId) => {
+    const memories = []
+    for (const row of readMemories.all(gameId)) {
+      try {
+        const value = JSON.parse(row.value)
+        memories.push({ seat: Number(row.seat), text: typeof value?.text === 'string' ? value.text : '', updatedAt: Number(value?.updatedAt ?? row.updated_at) || null })
+      } catch {
+        memories.push({ seat: Number(row.seat), text: String(row.value ?? ''), updatedAt: Number(row.updated_at) || null })
+      }
+    }
+    return memories
+  }
+  const listLessons = () => {
+    const lessons = []
+    for (const row of readLessonRows.all()) {
+      try {
+        const value = JSON.parse(row.value)
+        if (typeof value?.id === 'string' && typeof value?.text === 'string') lessons.push(value)
+      } catch (error) {
+        try { onBadRecord?.(`arena lesson ${row.key}: ${error?.message ?? error}`) } catch { /* diagnostics never fail */ }
+      }
+    }
+    return lessons.sort((left, right) => (Number(right.approvedAt) || 0) - (Number(left.approvedAt) || 0)).slice(0, 200)
+  }
+  const addLesson = (lesson) => {
+    writeLesson.run(lesson.id, JSON.stringify(lesson))
+    return lesson
+  }
+  const deleteLesson = (id) => {
+    removeLesson.run(id)
+    return listLessons()
+  }
+  const saveRatings = (gameId, rows) => {
+    removeRatings.run(gameId)
+    for (const row of rows) writeRating.run(gameId, row.seat, JSON.stringify(row))
+  }
+  const listRatings = (gameId) => {
+    const ratings = []
+    for (const row of readRatingRows.all(gameId)) {
+      try { ratings.push(JSON.parse(row.value)) } catch { /* ignore broken row */ }
+    }
+    return ratings
+  }
+  const readRuleVersions = () => {
+    const versions = []
+    for (const row of readRuleVersionRows.all()) {
+      try {
+        const value = JSON.parse(row.value)
+        if (Number.isInteger(value?.version) && value.version > 0
+          && typeof value?.text === 'string' && value.text.length > 0) versions.push(value)
+      } catch (error) {
+        try { onBadRecord?.(`arena rule version ${row.key}: ${error?.message ?? error}`) } catch { /* ignore */ }
+      }
+    }
+    return versions.sort((left, right) => left.version - right.version)
+  }
+  /**
+   * Keep shipped rulebook seeds available even in an existing database. A
+   * newer seed (v6 standard-flow update) is backfilled once, while every
+   * already-pinned or God-accepted version stays byte-for-byte untouched.
+   */
+  const ensureRuleVersions = () => {
+    const current = readRuleVersions()
+    const present = new Set(current.map(version => version.version))
+    const missing = ARENA_RULE_SEEDS.filter(seed => !present.has(seed.version))
+    if (missing.length === 0) return current
+    const now = Date.now()
+    const seeded = missing.map((seed, index) => ({
+      ...seed,
+      createdAt: now - (missing.length - 1 - index),
+    }))
+    opened.transaction(() => {
+      for (const version of seeded) writeSeedRuleVersion.run(String(version.version), JSON.stringify(version))
+    })
+    return readRuleVersions()
+  }
+  const listRuleVersions = () => ensureRuleVersions()
+  const latestRuleVersion = () => {
+    const versions = listRuleVersions()
+    return versions[versions.length - 1]
+  }
+  const addRuleVersion = (version) => {
+    writeRuleVersion.run(String(version.version), JSON.stringify(version))
+    return version
+  }
+  const arenaStatistics = () => {
+    const ratings = []
+    for (const row of readAllRatingRows.all()) {
+      try { ratings.push(JSON.parse(row.value)) } catch { /* ignore broken row */ }
+    }
+    return summarizeArenaRatings(ratings)
+  }
+  return {
+    listGames, getGame, saveGame, deleteGame, listEvents, appendEvents,
+    getMemory, setMemory, listMemories, listLessons, addLesson, deleteLesson, saveRatings, listRatings,
+    listRuleVersions, latestRuleVersion, addRuleVersion, arenaStatistics,
+  }
+}
+
+/** Structural validation for the nine seat configs posted by the arena setup. */
+function normalizeArenaModelRef(raw, label) {
+  if (!isRecord(raw)) throw new ArenaRequestError('bad-model', `${label}缺少模型`)
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (provider.length === 0 || model.length === 0) {
+    throw new ArenaRequestError('bad-model', `${label}的 provider/model 不能为空`)
+  }
+  if (provider.length > 160 || model.length > 240) throw new ArenaRequestError('bad-model', `${label}的模型名太长了`)
+  const reasoningEffort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim() : ''
+  return { provider, model, ...(reasoningEffort.length > 0 ? { reasoningEffort } : {}) }
+}
+
+function normalizeArenaSeatsInput(input) {
+  if (!Array.isArray(input)) throw new ArenaRequestError('bad-seats', 'seats 必须是 9 个席位的数组')
+  if (input.length !== ARENA_SEAT_COUNT) throw new ArenaRequestError('bad-seats', `需要恰好 ${ARENA_SEAT_COUNT} 个席位`)
+  const seen = new Set()
+  const seats = []
+  for (const raw of input) {
+    if (!isRecord(raw)) throw new ArenaRequestError('bad-seats', '每个席位必须是一个对象')
+    if (!Number.isInteger(raw.seat) || raw.seat < 1 || raw.seat > ARENA_SEAT_COUNT) {
+      throw new ArenaRequestError('bad-seats', '席位号必须是 1 到 9 的整数')
+    }
+    if (seen.has(raw.seat)) throw new ArenaRequestError('bad-seats', `席位 ${raw.seat} 重复了`)
+    seen.add(raw.seat)
+    const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+    if (name.length > 24) throw new ArenaRequestError('bad-seats', `席位 ${raw.seat} 的名字不能超过 24 个字`)
+    seats.push({
+      seat: raw.seat,
+      name: name.length > 0 ? name : `席位 ${raw.seat}`,
+      model: normalizeArenaModelRef(raw.model, `席位 ${raw.seat} `),
+    })
+  }
+  return seats.sort((left, right) => left.seat - right.seat)
+}
+
+/** Validate the adjustable arena knobs sent with a new game or a live update. */
+function normalizeArenaSettingsInput(input, options = {}) {
+  const forNew = options.forNew === true
+  if (input === undefined || input === null) {
+    if (forNew) return { timeoutMs: ARENA_CALL_TIMEOUT_MS, reviewQuota: ARENA_REVIEW_DEFAULT_QUOTA }
+    return { timeoutMs: ARENA_CALL_TIMEOUT_MS }
+  }
+  if (!isRecord(input)) throw new ArenaRequestError('bad-settings', 'settings 必须是一个对象')
+  const settings = {}
+  const timeoutMs = input.timeoutMs
+  if (timeoutMs === undefined) {
+    if (forNew) settings.timeoutMs = ARENA_CALL_TIMEOUT_MS
+  } else {
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || !Number.isInteger(timeoutMs)) {
+      throw new ArenaRequestError('bad-settings', '单步超时必须是整数毫秒')
+    }
+    if (timeoutMs < ARENA_TIMEOUT_MIN_MS || timeoutMs > ARENA_TIMEOUT_MAX_MS) {
+      throw new ArenaRequestError('bad-settings', `单步超时必须在 ${ARENA_TIMEOUT_MIN_MS / 1000}–${ARENA_TIMEOUT_MAX_MS / 1000} 秒之间`)
+    }
+    settings.timeoutMs = timeoutMs
+  }
+  const reviewQuota = input.reviewQuota
+  if (reviewQuota === undefined) {
+    if (forNew) settings.reviewQuota = ARENA_REVIEW_DEFAULT_QUOTA
+  } else {
+    if (!Number.isInteger(reviewQuota) || reviewQuota < ARENA_REVIEW_MIN_QUOTA || reviewQuota > ARENA_REVIEW_MAX_QUOTA) {
+      throw new ArenaRequestError('bad-settings', `每席复盘次数必须是 ${ARENA_REVIEW_MIN_QUOTA}–${ARENA_REVIEW_MAX_QUOTA} 的整数`)
+    }
+    settings.reviewQuota = reviewQuota
+  }
+  return settings
+}
+
+/** Per-game timeout knob; old snapshots without settings keep the 60s default. */
+function arenaTimeoutMsOf(game) {
+  const raw = Number(game?.settings?.timeoutMs)
+  return Number.isFinite(raw) && raw >= ARENA_TIMEOUT_MIN_MS && raw <= ARENA_TIMEOUT_MAX_MS
+    ? raw
+    : ARENA_CALL_TIMEOUT_MS
+}
+
+/** Per-seat review-meeting quota; old snapshots without it get the default. */
+function arenaReviewQuotaOf(game) {
+  const raw = Number(game?.settings?.reviewQuota)
+  return Number.isInteger(raw) && raw >= ARENA_REVIEW_MIN_QUOTA && raw <= ARENA_REVIEW_MAX_QUOTA
+    ? raw
+    : ARENA_REVIEW_DEFAULT_QUOTA
+}
+
+/** Loophole proposals the user has neither accepted nor ignored yet. */
+function arenaPendingLoopholeIndexes(game) {
+  const loopholes = game?.god?.judge?.loopholes
+  if (!Array.isArray(loopholes)) return []
+  const decision = isRecord(game?.god?.ruleDecision) ? game.god.ruleDecision : {}
+  const decided = new Set()
+  for (const item of [...(Array.isArray(decision.accepted) ? decision.accepted : []), ...(Array.isArray(decision.rejected) ? decision.rejected : [])]) {
+    const index = typeof item === 'number' ? item : item?.index
+    if (Number.isInteger(index)) decided.add(index)
+  }
+  return loopholes.map((_, index) => index).filter(index => !decided.has(index))
+}
+
+/** `done` only after both confirmation queues (rules and lessons) are empty. */
+function refreshArenaGodStatus(game) {
+  if (!isRecord(game?.god) || !isRecord(game.god.judge) || game.god.judge.status !== 'done') return
+  const pendingLessons = Array.isArray(game.god.judge.pendingLessons) ? game.god.judge.pendingLessons.length : 0
+  game.god.status = pendingLessons > 0 || arenaPendingLoopholeIndexes(game).length > 0
+    ? 'awaiting-confirm'
+    : 'done'
+}
+
+/** Keep the list response small; the full state only travels for a selected game. */
+function summarizeArenaGame(game) {
+  const state = isRecord(game.state) ? game.state : {}
+  return {
+    id: game.id,
+    createdAt: game.createdAt,
+    updatedAt: game.updatedAt,
+    startedAt: game.startedAt ?? null,
+    endedAt: game.endedAt ?? null,
+    status: game.status,
+    day: state.day,
+    phase: state.phase,
+    winner: state.winner ?? null,
+    winReason: state.winReason ?? null,
+    usage: game.usage ?? { calls: 0, inputTokens: 0, outputTokens: 0 },
+    timeoutMs: arenaTimeoutMsOf(game),
+    reviewQuota: arenaReviewQuotaOf(game),
+    pauseReason: game.pauseReason ?? null,
+    review: isRecord(game.review)
+      ? { status: game.review.status, error: game.review.error ?? null }
+      : null,
+    god: isRecord(game.god)
+      ? {
+          status: game.god.status ?? null,
+          review: isRecord(game.god.review) ? { status: game.god.review.status } : null,
+          judge: isRecord(game.god.judge) ? { status: game.god.judge.status, error: game.god.judge.error ?? null } : null,
+        }
+      : null,
+  }
+}
+
+/** Pick the game the arena panel should focus when it does not name one. */
+function activeArenaGameId(games) {
+  return games.find(game =>
+    game.status === 'running' || game.status === 'paused' || game.status === 'interrupted')?.id
+    ?? games[0]?.id ?? null
+}
+
 export function apply(ctx) {
   hostLog(ctx, `apply: connection=${typeof ctx.connection?.fetch?.register}`)
   let ledger
   let todoStore
   let autoRunner = null
+  let arenaStore
+  let arenaRuntime = null
+  /** gameId -> AbortController of the runner currently asking the model. */
+  const arenaActive = new Map()
+  /** gameId -> AbortController of the review-meeting / God-judgment runner. */
+  const arenaPostgame = new Map()
+  /** gameId -> partial stream text shown as the current step while it generates. */
+  const arenaLive = new Map()
 
   /** Open once per process; a failure leaves the routes answering 503. */
   const open = () => {
@@ -2466,6 +2835,13 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     try { autoRunner?.stop() } catch { /* already stopped */ }
     autoRunner = null
+    try {
+      for (const controller of arenaActive.values()) controller.abort()
+    } catch { /* best effort */ }
+    arenaActive.clear()
+    arenaLive.clear()
+    arenaRuntime = null
+    arenaStore = undefined
     try {
       ledger?.db.close()
     } catch {
@@ -2709,6 +3085,1260 @@ export function apply(ctx) {
       rev: 1,
       counts: { threads: threads.length, turns: turns.length },
     })
+  })
+
+  // ── 养蛊 / arena ────────────────────────────────────────────────────────
+  // A game is a deterministic rules state plus an event log. The Host owns
+  // the loop; the panel only reads snapshots and sends explicit controls.
+  // The LLM is called directly (ctx.llm) — never as a Session/Agent.
+  const arena = () => {
+    const opened = open()
+    if (opened === null) return null
+    if (arenaStore === undefined) {
+      arenaStore = createArenaStore(opened, (message) => hostLog(ctx, `arena store: ${message}`))
+    }
+    return arenaStore
+  }
+  const arenaAvailable = () =>
+    arenaRuntime !== null && typeof arenaRuntime.llm?.stream === 'function'
+
+  const readArenaBody = async (request) => {
+    let body
+    try {
+      body = await readJson(request)
+    } catch {
+      throw new ArenaRequestError('bad-json', 'request body must be valid JSON')
+    }
+    if (!isRecord(body)) throw new ArenaRequestError('bad-body', 'request body must be a JSON object')
+    return body
+  }
+
+  const arenaReply = async (work) => {
+    try {
+      return json({ ok: true, api: API_VERSION, ...(await work()) })
+    } catch (error) {
+      if (error instanceof ArenaRequestError) {
+        hostLog(ctx, `arena request rejected: ${error.code}: ${error.message}`)
+        return json({ ok: false, error: error.code, detail: error.message, api: API_VERSION }, error.status)
+      }
+      throw error
+    }
+  }
+
+  /** Validate every seat's provider/model against the live DSH catalog. */
+  const verifyArenaModels = async (llm, seats) => {
+    let providers
+    try {
+      providers = await llm.listProviders()
+    } catch (error) {
+      throw new ArenaRequestError('model-unavailable', `读取 DSH 模型目录失败：${error?.message ?? error}`, 503)
+    }
+    if (!Array.isArray(providers)) throw new ArenaRequestError('model-unavailable', 'DSH 模型目录不可用', 503)
+    const providerIds = new Set(providers.map(provider => String(provider?.id ?? '')))
+    const byProvider = new Map()
+    const effortCache = new Map()
+    const resolveModelInfo = typeof llm.resolveModelInfo === 'function' ? llm.resolveModelInfo.bind(llm) : null
+    for (const seat of seats) {
+      const label = typeof seat.label === 'string' && seat.label.length > 0 ? seat.label : `第 ${seat.seat} 席`
+      const providerId = seat.model.provider
+      if (!providerIds.has(providerId)) {
+        throw new ArenaRequestError('model-unavailable', `${label}的 provider「${providerId}」不在 DSH 当前可用模型目录里`)
+      }
+      if (!byProvider.has(providerId)) {
+        try {
+          byProvider.set(providerId, await llm.listModels(providerId))
+        } catch (error) {
+          throw new ArenaRequestError('model-unavailable', `读取 provider「${providerId}」的模型列表失败：${error?.message ?? error}`)
+        }
+      }
+      const models = byProvider.get(providerId)
+      if (!Array.isArray(models) || !models.some(model => String(model?.id ?? '') === seat.model.model)) {
+        throw new ArenaRequestError('model-unavailable', `${label}的模型「${providerId}/${seat.model.model}」不在 DSH 当前可用模型目录里`)
+      }
+      if (typeof seat.model.reasoningEffort === 'string' && seat.model.reasoningEffort.length > 0 && resolveModelInfo !== null) {
+        const key = `${providerId}/${seat.model.model}`
+        let info = effortCache.get(key)
+        if (info === undefined) {
+          try {
+            info = await resolveModelInfo(providerId, seat.model.model)
+          } catch {
+            info = null
+          }
+          effortCache.set(key, info)
+        }
+        const efforts = Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts : []
+        if (!efforts.some(effort => String(effort?.id ?? '') === seat.model.reasoningEffort)) {
+          throw new ArenaRequestError(
+            'bad-reasoning',
+            `${label}的推理等级「${seat.model.reasoningEffort}」不被模型 ${providerId}/${seat.model.model} 支持`,
+          )
+        }
+      }
+    }
+  }
+
+  const arenaSeatOf = (game, seat) =>
+    Array.isArray(game?.state?.seats) ? game.state.seats.find(item => item.seat === seat) : undefined
+
+  /** A model that rejects tools is remembered for the rest of this Host process. */
+  const arenaNoToolModels = new Set()
+
+  /**
+   * One raw generation round: collect text, reasoning, tool calls and the
+   * assistant content blocks needed to continue a native tool loop.
+   */
+  const arenaStreamRound = async (llm, model, prompt, messages, tools, signal) => {
+    const options = {
+      provider: model.provider,
+      model: model.model,
+      system: prompt.system,
+      messages,
+      signal,
+    }
+    if (Array.isArray(tools) && tools.length > 0) options.tools = tools
+    if (typeof model.reasoningEffort === 'string' && model.reasoningEffort.length > 0) {
+      options.reasoningEffort = model.reasoningEffort
+    }
+    const byIndex = new Map()
+    let usage = null
+    let finish = null
+    let replayState
+    for await (const chunk of llm.stream(options)) {
+      if (chunk === null || chunk === undefined) continue
+      if (chunk.type === 'block-start' && typeof chunk.index === 'number') {
+        if (!byIndex.has(chunk.index)) {
+          byIndex.set(chunk.index, chunk.blockType === 'tool-call'
+            ? { type: 'tool-call', id: '', name: '', arguments: '' }
+            : { type: chunk.blockType === 'reasoning' ? 'reasoning' : 'text', text: '' })
+        }
+      } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+        const index = Number.isInteger(chunk.index) ? chunk.index : 0
+        const block = byIndex.get(index) ?? { type: 'text', text: '' }
+        if (block.type === 'text') block.text += chunk.text
+        byIndex.set(index, block)
+      } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+        const index = Number.isInteger(chunk.index) ? chunk.index : 0
+        const block = byIndex.get(index) ?? { type: 'reasoning', text: '' }
+        if (block.type === 'reasoning') block.text += chunk.text
+        byIndex.set(index, block)
+      } else if (chunk.type === 'tool-call-delta' && typeof chunk.argumentsDelta === 'string') {
+        const index = Number.isInteger(chunk.index) ? chunk.index : 0
+        const block = byIndex.get(index) ?? { type: 'tool-call', id: '', name: '', arguments: '' }
+        if (block.type === 'tool-call') {
+          if (typeof chunk.id === 'string' && chunk.id.length > 0) block.id = chunk.id
+          if (typeof chunk.name === 'string' && chunk.name.length > 0) block.name = chunk.name
+          block.arguments += chunk.argumentsDelta
+        }
+        byIndex.set(index, block)
+      } else if (chunk.type === 'block-end' && chunk.block !== null && typeof chunk.block === 'object') {
+        const index = Number.isInteger(chunk.index) ? chunk.index : byIndex.size
+        const source = chunk.block
+        if (source.type === 'text' && typeof source.text === 'string') {
+          byIndex.set(index, { type: 'text', text: source.text })
+        } else if (source.type === 'reasoning' && typeof source.text === 'string') {
+          byIndex.set(index, { type: 'reasoning', text: source.text })
+        } else if (source.type === 'tool-call' && typeof source.name === 'string') {
+          byIndex.set(index, {
+            type: 'tool-call',
+            id: typeof source.id === 'string' ? source.id : '',
+            name: source.name,
+            arguments: typeof source.arguments === 'string' ? source.arguments : JSON.stringify(source.arguments ?? {}),
+          })
+        }
+      } else if (chunk.type === 'usage' && isRecord(chunk.usage)) {
+        usage = chunk.usage
+      } else if (chunk.type === 'finish') {
+        finish = chunk.reason ?? null
+        if (chunk.replayState !== undefined) replayState = chunk.replayState
+      }
+    }
+    if (finish !== null && (finish.kind === 'error' || finish.kind === 'aborted')) {
+      const failure = isRecord(finish.failure) ? finish.failure : {}
+      const error = new Error(typeof failure.message === 'string' && failure.message.length > 0 ? failure.message : `模型调用${finish.kind}`)
+      if (typeof failure.code === 'string') error.code = failure.code
+      throw error
+    }
+    const blocks = [...byIndex.entries()].sort((left, right) => left[0] - right[0]).map(([, block]) => block)
+    for (const block of blocks) {
+      if (block.type === 'tool-call' && (typeof block.id !== 'string' || block.id.length === 0)) block.id = randomUUID()
+    }
+    const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('')
+    const reasoning = blocks.filter(block => block.type === 'reasoning').map(block => block.text).join('')
+    const toolCalls = blocks
+      .filter(block => block.type === 'tool-call' && block.name.length > 0)
+      .map(block => ({ id: block.id, name: block.name, arguments: block.arguments || '{}' }))
+    const inputTokens = typeof usage?.inputTokens === 'number' && Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
+    const outputTokens = typeof usage?.outputTokens === 'number' && Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
+    return { text, reasoning, blocks, toolCalls, finish, replayState, inputTokens, outputTokens }
+  }
+
+  /**
+   * One player/God turn. Without tools this is the old one-shot stream. With
+   * tools it runs a bounded native tool-call loop: execute the Host-side tool,
+   * append the assistant tool-call message and tool result, and ask again.
+   */
+  const arenaStream = async (llm, seat, prompt, signal, onProgress, toolOptions = {}) => {
+    const model = seat.model
+    const modelKey = `${model.provider}/${model.model}`
+    const messages = [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }]
+    const tools = Array.isArray(toolOptions.tools) ? toolOptions.tools : []
+    const maxToolRounds = Number.isInteger(toolOptions.maxToolRounds) ? toolOptions.maxToolRounds : ARENA_MAX_TOOL_ROUNDS
+    let toolRoundsLeft = tools.length > 0 && !arenaNoToolModels.has(modelKey) ? maxToolRounds : 0
+    let accumulatedReasoning = ''
+    let inputTokens = 0
+    let outputTokens = 0
+    let calls = 0
+    try {
+      for (;;) {
+        const useTools = toolRoundsLeft > 0
+        let result
+        try {
+          result = await arenaStreamRound(llm, model, prompt, messages, useTools ? tools : undefined, signal)
+        } catch (error) {
+          // Only a provider that rejected the tool declarations gets the
+          // no-tools fallback. Ordinary failures must surface as errors
+          // instead of silently calling the model twice.
+          const message = `${error?.code ?? ''} ${error?.message ?? error}`
+          const mentionsTool = /tool|function/i.test(message)
+          const rejectsTool = /not\s+support|does\s+not\s+support|doesn't\s+support|unsupported|not\s+allowed|not\s+permitted|(?:tool|function)\s+(?:is\s+)?(?:unknown|invalid)|(?:unknown|invalid)\s+(?:tool|function)/i.test(message)
+          if (useTools && calls === 0 && !signal?.aborted && mentionsTool && rejectsTool) {
+            arenaNoToolModels.add(modelKey)
+            toolRoundsLeft = 0
+            continue
+          }
+          throw error
+        }
+        calls += 1
+        inputTokens += result.inputTokens
+        outputTokens += result.outputTokens
+        accumulatedReasoning += result.reasoning
+        onProgress?.({ text: result.text, reasoning: accumulatedReasoning, round: calls - 1 })
+        if (useTools && result.toolCalls.length > 0) {
+          // Keep the provider transcript faithful so the next round can replay signatures.
+          const validReplay = result.replayState !== null && typeof result.replayState === 'object'
+            && Array.isArray(result.replayState.blocks)
+            && result.replayState.blocks.length === result.blocks.length
+            ? result.replayState
+            : undefined
+          messages.push({
+            id: randomUUID(),
+            role: 'assistant',
+            content: result.blocks.map(block => {
+              if (block.type === 'reasoning') return { type: 'reasoning', text: block.text }
+              if (block.type === 'tool-call') return { type: 'tool-call', id: block.id, name: block.name, arguments: block.arguments }
+              return { type: 'text', text: block.text }
+            }),
+            source: { kind: 'model', provider: model.provider, model: model.model, ...(validReplay === undefined ? {} : { replayState: validReplay }) },
+          })
+          for (const toolCall of result.toolCalls) {
+            let outcome
+            try {
+              outcome = await toolOptions.executeTool(toolCall.name, toolCall.arguments)
+            } catch (error) {
+              outcome = { text: `工具执行失败：${error?.message ?? error}`, isError: true }
+            }
+            messages.push({
+              id: randomUUID(),
+              role: 'tool',
+              toolCallId: toolCall.id,
+              isError: outcome.isError === true,
+              content: [{ type: 'text', text: outcome.text }],
+              source: { kind: 'tool', callId: toolCall.id },
+            })
+          }
+          toolRoundsLeft -= 1
+          continue
+        }
+        return { text: result.text, reasoning: accumulatedReasoning, inputTokens, outputTokens, calls }
+      }
+    } catch (error) {
+      error.arenaUsage = { inputTokens, outputTokens, calls }
+      throw error
+    }
+  }
+
+  /** Record usage for one logical step; tool rounds and retries each add calls. */
+  const addArenaUsageBatch = (gameId, usage) => {
+    const store = arena()
+    if (store === null) return undefined
+    const game = store.getGame(gameId)
+    if (game === undefined) return undefined
+    const current = isRecord(game.usage) ? game.usage : {}
+    game.usage = {
+      calls: (Number(current.calls) || 0) + (Number(usage?.calls) || 0),
+      inputTokens: (Number(current.inputTokens) || 0) + (Number(usage?.inputTokens) || 0),
+      outputTokens: (Number(current.outputTokens) || 0) + (Number(usage?.outputTokens) || 0),
+    }
+    game.updatedAt = Date.now()
+    store.saveGame(game)
+    return game
+  }
+
+  /** Add one completed model call to a game's running usage (keeps status untouched). */
+  const addArenaUsage = (gameId, inputTokens, outputTokens) => {
+    return addArenaUsageBatch(gameId, { calls: 1, inputTokens, outputTokens })
+  }
+
+  /** Visibility-preserving list of a game's events for a prompt. */
+  const arenaEventsFor = (game) => {
+    const store = arena()
+    return store === null ? [] : store.listEvents(game.id, 0)
+  }
+
+  /** Stop an in-flight model call from writing into the current game. */
+  const abortArenaRunner = (gameId) => {
+    const controller = arenaActive.get(gameId)
+    if (controller !== undefined) {
+      try { controller.abort() } catch { /* already aborted */ }
+      arenaActive.delete(gameId)
+    }
+    const postgame = arenaPostgame.get(gameId)
+    if (postgame !== undefined) {
+      try { postgame.abort() } catch { /* already aborted */ }
+      arenaPostgame.delete(gameId)
+    }
+    arenaLive.delete(gameId)
+  }
+
+  /**
+   * Transition a running game to suspended. User pause, format exhaustion and
+   * budget exhaustion all leave a clearly named reason on the snapshot.
+   */
+  const pauseArenaGame = (gameId, reason) => {
+    const store = arena()
+    if (store === null) return undefined
+    const game = store.getGame(gameId)
+    if (game === undefined || game.status !== 'running') return game
+    game.status = 'paused'
+    game.pauseReason = { ...reason, at: Date.now() }
+    game.updatedAt = Date.now()
+    store.saveGame(game)
+    abortArenaRunner(gameId)
+    return game
+  }
+
+  /**
+   * Native tools offered to arena players on their own turns. They are
+   * executed by this Host loop, not registered as DSH agent tools.
+   */
+  const ARENA_MEMORY_TOOLS = [
+    {
+      name: 'memory_read',
+      description: '读取你本局专属的私有记忆本全文。只有你自己能读写它；每局开局为空。',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    {
+      name: 'memory_write',
+      description: `覆盖写入你本局专属的私有记忆本，内容由你决定（任何想记下的信息、判断或计划）。上限 ${ARENA_MEMORY_MAX_CHARS} 字；写空字符串等于清空。`,
+      parameters: {
+        type: 'object',
+        properties: { content: { type: 'string', description: `新的私有记忆全文，最多 ${ARENA_MEMORY_MAX_CHARS} 字` } },
+        required: ['content'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'experience_read',
+      description: '只读查询已确认的公共经验库（往期玩家经上帝整理、用户确认后留下的经验）。局中不能写公共经验库。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '关键词；留空返回最新条目' },
+          limit: { type: 'integer', minimum: 1, maximum: ARENA_LESSON_READ_MAX, description: `最多返回几条，默认 3，最多 ${ARENA_LESSON_READ_MAX}` },
+        },
+        additionalProperties: false,
+      },
+    },
+  ]
+
+  const executeArenaTool = async (gameId, seat, name, rawArguments) => {
+    const store = arena()
+    if (store === null) return { text: '存储暂不可用。', isError: true }
+    let args = {}
+    if (typeof rawArguments === 'string' && rawArguments.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawArguments)
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('需要 JSON 对象')
+        args = parsed
+      } catch (error) {
+        return { text: `工具参数不是合法 JSON 对象：${error?.message ?? error}`, isError: true }
+      }
+    }
+    if (name === 'memory_read') {
+      const memory = store.getMemory(gameId, seat)
+      const header = memory.text.length === 0 ? '你的私有记忆本目前是空的。' : `你的私有记忆（${memory.text.length}/${ARENA_MEMORY_MAX_CHARS} 字）：`
+      return { text: memory.text.length === 0 ? header : `${header}\n${memory.text}`, isError: false }
+    }
+    if (name === 'memory_write') {
+      if (typeof args.content !== 'string') return { text: 'memory_write 需要 content 字符串参数。', isError: true }
+      const content = args.content.trim()
+      if (content.length > ARENA_MEMORY_MAX_CHARS) {
+        return { text: `私有记忆最多 ${ARENA_MEMORY_MAX_CHARS} 字，本次写入 ${content.length} 字，没有保存；请精简后重写。`, isError: true }
+      }
+      store.setMemory(gameId, seat, content)
+      return { text: content.length === 0 ? '私有记忆已清空。' : `已写入你的私有记忆（${content.length}/${ARENA_MEMORY_MAX_CHARS} 字）。`, isError: false }
+    }
+    if (name === 'experience_read') {
+      const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+      const rawLimit = args.limit
+      const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= ARENA_LESSON_READ_MAX ? rawLimit : 3
+      const lessons = store.listLessons()
+      const matched = lessons.filter(lesson => query.length === 0 || String(lesson.text ?? '').toLowerCase().includes(query) || String(lesson.rationale ?? '').toLowerCase().includes(query))
+      if (matched.length === 0) return { text: '公共经验库里没有匹配的已确认条目。', isError: false }
+      const lines = matched.slice(0, limit).map((lesson, index) => `${index + 1}. ${String(lesson.text ?? '')}${typeof lesson.rationale === 'string' && lesson.rationale.length > 0 ? `（理由：${lesson.rationale}）` : ''}`)
+      return { text: `公共经验库（往期经验，仅供参考，不是本局规则；${matched.length > limit ? `共 ${matched.length} 条匹配，显示前 ${limit} 条` : `${matched.length} 条`}）：\n${lines.join('\n')}`, isError: false }
+    }
+    return { text: `未知工具：${String(name)}`, isError: true }
+  }
+
+  const arenaPlayerToolOptions = (gameId, seat) => ({
+    tools: ARENA_MEMORY_TOOLS,
+    maxToolRounds: ARENA_MAX_TOOL_ROUNDS,
+    executeTool: (name, args) => executeArenaTool(gameId, seat, name, args),
+  })
+
+  /** The runner: one serial loop per game, committing only after a full step. */
+  const runArenaGame = async (gameId, controller) => {
+    const runtime = arenaRuntime
+    const opened = open()
+    if (runtime === null || opened === null) return
+    const store = arena()
+    if (store === null) return
+    try {
+      for (;;) {
+        if (controller.signal.aborted) return
+        const game = store.getGame(gameId)
+        if (game === undefined || game.status !== 'running') return
+        const call = nextArenaCall(game.state)
+        if (call === null) {
+          // Defensive only: a consistent state sets `ended` only with a winner.
+          if (game.state?.winner !== null && game.state?.phase === 'ended') {
+            game.status = 'finished'
+            game.endedAt = game.endedAt ?? Date.now()
+            game.updatedAt = Date.now()
+            store.saveGame(game)
+            void runArenaPostgame(gameId)
+          }
+          return
+        }
+        const usageNow = isRecord(game.usage) ? game.usage : {}
+        if (game.state.day > ARENA_MAX_DAYS) {
+          pauseArenaGame(gameId, { kind: 'limit', message: `已超过本局 ${ARENA_MAX_DAYS} 天的上限` })
+          return
+        }
+        if ((Number(usageNow.calls) || 0) >= ARENA_MAX_CALLS) {
+          pauseArenaGame(gameId, { kind: 'limit', message: `已达到本局 ${ARENA_MAX_CALLS} 次模型调用的上限` })
+          return
+        }
+        if ((Number(usageNow.inputTokens) || 0) >= ARENA_MAX_INPUT_TOKENS) {
+          pauseArenaGame(gameId, { kind: 'limit', message: `已达到本局 ${ARENA_MAX_INPUT_TOKENS} input tokens 的上限` })
+          return
+        }
+        const seat = arenaSeatOf(game, call.seat)
+        if (seat === undefined) {
+          pauseArenaGame(gameId, { kind: 'error', message: `第 ${call.seat} 席没有配置` })
+          return
+        }
+        const events = arenaEventsFor(game)
+        const prompt = buildArenaPrompt(game.state, events, call)
+        const timeoutMs = arenaTimeoutMsOf(game)
+        let parsed = null
+        let lastError = ''
+        let finalReasoning = ''
+        for (let attempt = 0; attempt <= ARENA_RETRY_LIMIT; attempt += 1) {
+          if (controller.signal.aborted) return
+          const askPrompt = attempt === 0
+            ? prompt
+            : {
+                system: prompt.system,
+                user: `${prompt.user}\n\n【格式纠正】上一次回复不合法：${lastError}\n请只按上面要求的格式重新回答；不要解释。`,
+              }
+          const live = { seat: call.seat, kind: call.kind, text: '', reasoning: '', startedAt: Date.now() }
+          arenaLive.set(gameId, live)
+          const timeoutSignal = AbortSignal.timeout(timeoutMs)
+          const askSignal = AbortSignal.any([controller.signal, timeoutSignal])
+          let result
+          try {
+            result = await arenaStream(
+              runtime.llm, seat, askPrompt, askSignal,
+              (snapshot) => { live.text = snapshot.text; live.reasoning = snapshot.reasoning },
+              arenaPlayerToolOptions(gameId, call.seat),
+            )
+          } catch (error) {
+            if (error?.arenaUsage !== undefined) addArenaUsageBatch(gameId, error.arenaUsage)
+            arenaLive.delete(gameId)
+            if (controller.signal.aborted) return
+            if (timeoutSignal.aborted) {
+              pauseArenaGame(gameId, { kind: 'timeout', message: `第 ${call.seat} 号这一步超过 ${Math.round(timeoutMs / 1000)} 秒没有返回，已暂停` })
+              return
+            }
+            pauseArenaGame(gameId, { kind: 'model-error', message: `第 ${call.seat} 号这一步的模型调用失败：${error?.message ?? error}` })
+            return
+          }
+          arenaLive.delete(gameId)
+          if (controller.signal.aborted) return
+          addArenaUsageBatch(gameId, result)
+          parsed = parseArenaReply(call, result.text)
+          if (parsed.ok) {
+            finalReasoning = typeof result.reasoning === 'string' ? result.reasoning.trim() : ''
+            break
+          }
+          lastError = parsed.error
+        }
+        if (parsed === null || !parsed.ok) {
+          if (controller.signal.aborted) return
+          pauseArenaGame(gameId, { kind: 'invalid-output', message: `第 ${call.seat} 号这一步没有给出合法格式：${lastError}` })
+          return
+        }
+        if (controller.signal.aborted) return
+        const latest = store.getGame(gameId)
+        if (latest === undefined || latest.status !== 'running') return
+        let applied
+        try {
+          applied = applyArenaReply(latest.state, store.listEvents(gameId, 0), call, parsed.value)
+        } catch (error) {
+          pauseArenaGame(gameId, { kind: 'invalid-output', message: `第 ${call.seat} 号的行动不合法：${error?.message ?? error}` })
+          return
+        }
+        const now = Date.now()
+        latest.state = applied.state
+        latest.updatedAt = now
+        const finished = applied.state.phase === 'ended' && applied.state.winner !== null
+        if (finished) {
+          latest.status = 'finished'
+          latest.endedAt = now
+          latest.pauseReason = null
+        }
+        const drafts = []
+        if (finalReasoning.length > 0) {
+          drafts.push({
+            day: call.day,
+            kind: 'thought',
+            visibility: 'god',
+            actor: call.seat,
+            text: finalReasoning.slice(0, 40_000),
+            data: { call: call.kind },
+          })
+        }
+        drafts.push(...applied.events)
+        opened.transaction(() => {
+          store.appendEvents(gameId, drafts)
+          store.saveGame(latest)
+        })
+        if (finished) {
+          void runArenaPostgame(gameId)
+          return
+        }
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        try { pauseArenaGame(gameId, { kind: 'error', message: `AI狼人杀运行失败：${error?.message ?? error}` }) } catch { /* best effort */ }
+      }
+      hostLog(ctx, `arena run ${gameId} failed: ${error?.message ?? error}`)
+    } finally {
+      arenaLive.delete(gameId)
+      if (arenaActive.get(gameId) === controller) arenaActive.delete(gameId)
+    }
+  }
+
+  const startArenaRunner = (gameId) => {
+    if (arenaActive.has(gameId)) return
+    if (!arenaAvailable()) return
+    const controller = new AbortController()
+    arenaActive.set(gameId, controller)
+    void runArenaGame(gameId, controller).catch((error) => {
+      hostLog(ctx, `arena runner crashed: ${error?.message ?? error}`)
+      if (arenaActive.get(gameId) === controller) arenaActive.delete(gameId)
+    })
+  }
+
+  const arenaGodModelOf = (game) => {
+    const raw = isRecord(game?.godModel) ? game.godModel : null
+    if (raw !== null && typeof raw.provider === 'string' && raw.provider.length > 0 && typeof raw.model === 'string' && raw.model.length > 0) {
+      return {
+        provider: raw.provider,
+        model: raw.model,
+        ...(typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.length > 0 ? { reasoningEffort: raw.reasoningEffort } : {}),
+      }
+    }
+    const fallback = arenaSeatOf(game, 1)?.model
+    if (fallback === undefined) return null
+    return {
+      provider: fallback.provider,
+      model: fallback.model,
+      ...(typeof fallback.reasoningEffort === 'string' && fallback.reasoningEffort.length > 0 ? { reasoningEffort: fallback.reasoningEffort } : {}),
+    }
+  }
+
+  const advanceArenaReview = (review, quota) => {
+    review.seatIndex += 1
+    if (review.seatIndex >= ARENA_SEAT_COUNT) {
+      if (review.round >= quota) {
+        review.status = 'done'
+        review.finishedAt = Date.now()
+      } else {
+        review.round += 1
+        review.seatIndex = 0
+      }
+    }
+  }
+
+  /**
+   * Post-game pipeline: all-seat review meeting (quota posts per seat, each
+   * may submit lesson candidates), then the configured God AI judges with the
+   * complete god log (inner OS included), scores every seat, picks one MVP,
+   * reports rule loopholes and proposes lessons for user confirmation.
+   */
+  const runArenaPostgame = async (gameId) => {
+    const runtime = arenaRuntime
+    const opened = open()
+    const store = arena()
+    if (runtime === null || opened === null || store === null) return
+    if (arenaPostgame.has(gameId)) return
+    let probe = store.getGame(gameId)
+    if (probe === undefined || probe.status !== 'finished') return
+    if (isRecord(probe.god) && (probe.god.status === 'done' || probe.god.status === 'awaiting-confirm')) return
+    const controller = new AbortController()
+    arenaPostgame.set(gameId, controller)
+    try {
+      let game = store.getGame(gameId)
+      if (game === undefined || game.status !== 'finished') return
+      if (!isRecord(game.god)) {
+        const quota = arenaReviewQuotaOf(game)
+        const now = Date.now()
+        game.god = {
+          model: arenaGodModelOf(game),
+          status: quota > 0 ? 'meeting' : 'judging',
+          review: {
+            status: quota > 0 ? 'running' : 'skipped',
+            quota,
+            round: 1,
+            seatIndex: 0,
+            totalPosts: 0,
+            errors: [],
+            startedAt: quota > 0 ? now : null,
+            finishedAt: quota > 0 ? null : now,
+          },
+          judge: { status: 'pending' },
+        }
+        game.updatedAt = now
+        store.saveGame(game)
+      }
+      if (game.god.judge?.status === 'done') return
+      const quota = arenaReviewQuotaOf(game)
+      if (quota === 0 && game.god.review?.status !== 'skipped' && game.god.review?.status !== 'done') {
+        game.god.review = { status: 'skipped', quota: 0, round: 0, seatIndex: 0, totalPosts: 0, errors: [], startedAt: null, finishedAt: Date.now() }
+        game.god.status = 'judging'
+        game.updatedAt = Date.now()
+        store.saveGame(game)
+      }
+      if (quota > 0 && game.god.review?.status !== 'done' && game.god.review?.status !== 'skipped') {
+        game.god.review = {
+          ...(isRecord(game.god.review) ? game.god.review : {}),
+          status: 'running',
+          quota,
+          round: Math.max(1, Number(game.god.review?.round) || 1),
+          seatIndex: Math.max(0, Math.min(ARENA_SEAT_COUNT - 1, Number(game.god.review?.seatIndex) || 0)),
+          totalPosts: Number(game.god.review?.totalPosts) || 0,
+          errors: Array.isArray(game.god.review?.errors) ? game.god.review.errors.slice(-40) : [],
+        }
+        game.god.status = 'meeting'
+        game.updatedAt = Date.now()
+        store.saveGame(game)
+        for (;;) {
+          if (controller.signal.aborted) return
+          game = store.getGame(gameId)
+          if (game === undefined || game.status !== 'finished') return
+          const review = game.god?.review
+          if (!isRecord(review) || review.status === 'done' || review.status === 'skipped') break
+          if (review.round > quota) {
+            review.status = 'done'
+            review.finishedAt = Date.now()
+            game.god.status = 'judging'
+            game.updatedAt = Date.now()
+            store.saveGame(game)
+            break
+          }
+          if (review.seatIndex >= ARENA_SEAT_COUNT) {
+            review.round += 1
+            review.seatIndex = 0
+            if (review.round > quota) {
+              review.status = 'done'
+              review.finishedAt = Date.now()
+              game.god.status = 'judging'
+            }
+            game.updatedAt = Date.now()
+            store.saveGame(game)
+            continue
+          }
+          const seatNo = review.seatIndex + 1
+          const seat = arenaSeatOf(game, seatNo)
+          const eventList = store.listEvents(gameId, 0)
+          let prompt
+          try {
+            prompt = buildArenaReviewPostPrompt(game.state, eventList, seatNo, review.round, quota)
+          } catch (error) {
+            review.errors = [...review.errors.slice(-40), { seat: seatNo, round: review.round, message: `复盘提示词构造失败：${error?.message ?? error}` }]
+            advanceArenaReview(review, quota)
+            if (review.status === 'done') game.god.status = 'judging'
+            game.updatedAt = Date.now()
+            store.saveGame(game)
+            continue
+          }
+          if (seat === undefined) {
+            review.errors = [...review.errors.slice(-40), { seat: seatNo, round: review.round, message: `第 ${seatNo} 席没有模型配置` }]
+            advanceArenaReview(review, quota)
+            if (review.status === 'done') game.god.status = 'judging'
+            game.updatedAt = Date.now()
+            store.saveGame(game)
+            continue
+          }
+          const live = { seat: seatNo, kind: 'review_post', text: '', reasoning: '', startedAt: Date.now() }
+          arenaLive.set(gameId, live)
+          const timeoutSignal = AbortSignal.timeout(arenaTimeoutMsOf(game))
+          const askSignal = AbortSignal.any([controller.signal, timeoutSignal])
+          let result = null
+          let callError = null
+          try {
+            result = await arenaStream(
+              runtime.llm, seat, prompt, askSignal,
+              (snapshot) => { live.text = snapshot.text; live.reasoning = snapshot.reasoning },
+              arenaPlayerToolOptions(gameId, seatNo),
+            )
+          } catch (error) {
+            callError = error
+            if (error?.arenaUsage !== undefined) addArenaUsageBatch(gameId, error.arenaUsage)
+          }
+          arenaLive.delete(gameId)
+          if (controller.signal.aborted) return
+          game = store.getGame(gameId)
+          if (game === undefined || game.status !== 'finished') return
+          const current = game.god.review
+          if (callError !== null) {
+            current.errors = [...current.errors.slice(-40), { seat: seatNo, round: current.round, message: String(callError?.message ?? callError) }]
+            advanceArenaReview(current, quota)
+            if (current.status === 'done') game.god.status = 'judging'
+            game.updatedAt = Date.now()
+            store.saveGame(game)
+            continue
+          }
+          addArenaUsageBatch(gameId, result)
+          game = store.getGame(gameId)
+          if (game === undefined || game.status !== 'finished') return
+          const reviewState = game.god.review
+          const parsedPost = parseArenaReviewPost(typeof result.text === 'string' ? result.text : '')
+          const drafts = []
+          if (typeof result.reasoning === 'string' && result.reasoning.trim().length > 0) {
+            drafts.push({
+              day: game.state.day,
+              kind: 'thought',
+              visibility: 'god',
+              actor: seatNo,
+              text: result.reasoning.trim().slice(0, 40_000),
+              data: { call: 'review_post', round: reviewState.round },
+            })
+          }
+          if (parsedPost.ok) {
+            drafts.push({
+              day: game.state.day,
+              kind: 'review_post',
+              visibility: 'public',
+              actor: seatNo,
+              text: parsedPost.value.text,
+              data: { round: reviewState.round, memories: parsedPost.value.memories },
+            })
+            reviewState.totalPosts = (Number(reviewState.totalPosts) || 0) + 1
+          } else {
+            reviewState.errors = [...reviewState.errors.slice(-40), { seat: seatNo, round: reviewState.round, message: parsedPost.error }]
+          }
+          advanceArenaReview(reviewState, quota)
+          if (reviewState.status === 'done') game.god.status = 'judging'
+          game.updatedAt = Date.now()
+          opened.transaction(() => {
+            if (drafts.length > 0) store.appendEvents(gameId, drafts)
+            store.saveGame(game)
+          })
+        }
+      }
+
+      // ── God judgment ─────────────────────────────────────────────────────
+      game = store.getGame(gameId)
+      if (game === undefined || game.status !== 'finished' || controller.signal.aborted) return
+      if (game.god.judge?.status === 'done') return
+      const godModel = arenaGodModelOf(game)
+      if (godModel === null) {
+        game.god.judge = { status: 'error', model: null, rubricVersion: ARENA_RUBRIC_VERSION, error: '没有可用的上帝模型', failedAt: Date.now() }
+        game.god.status = 'error'
+        game.updatedAt = Date.now()
+        store.saveGame(game)
+        return
+      }
+      game.god.judge = { status: 'running', model: godModel, rubricVersion: ARENA_RUBRIC_VERSION, startedAt: Date.now() }
+      game.god.status = 'judging'
+      game.updatedAt = Date.now()
+      store.saveGame(game)
+      const prompt = buildArenaGodPrompt(game.state, store.listEvents(gameId, 0), {
+        memories: store.listMemories(gameId).filter(item => item.text.trim().length > 0),
+        lessons: store.listLessons(),
+      })
+      const judgeSeat = { seat: 0, name: '上帝', model: godModel }
+      const live = { seat: null, kind: 'god_judge', text: '', reasoning: '', startedAt: Date.now() }
+      arenaLive.set(gameId, live)
+      const timeoutSignal = AbortSignal.timeout(arenaTimeoutMsOf(game))
+      const askSignal = AbortSignal.any([controller.signal, timeoutSignal])
+      let result = null
+      let judgeError = null
+      try {
+        result = await arenaStream(
+          runtime.llm, judgeSeat, prompt, askSignal,
+          (snapshot) => { live.text = snapshot.text; live.reasoning = snapshot.reasoning },
+          {},
+        )
+      } catch (error) {
+        judgeError = error
+        if (error?.arenaUsage !== undefined) addArenaUsageBatch(gameId, error.arenaUsage)
+      }
+      arenaLive.delete(gameId)
+      if (controller.signal.aborted) return
+      const afterJudge = store.getGame(gameId)
+      if (afterJudge === undefined || afterJudge.status !== 'finished') return
+      if (judgeError !== null) {
+        afterJudge.god.judge = { status: 'error', model: godModel, rubricVersion: ARENA_RUBRIC_VERSION, error: String(judgeError?.message ?? judgeError), failedAt: Date.now() }
+        afterJudge.god.status = 'error'
+        afterJudge.updatedAt = Date.now()
+        store.saveGame(afterJudge)
+        return
+      }
+      addArenaUsageBatch(gameId, result)
+      const latest = store.getGame(gameId)
+      if (latest === undefined || latest.status !== 'finished') return
+      const parsedGod = parseArenaGodReply(typeof result.text === 'string' ? result.text : '', latest.state)
+      if (!parsedGod.ok) {
+        latest.god.judge = { status: 'error', model: godModel, rubricVersion: ARENA_RUBRIC_VERSION, error: parsedGod.error, failedAt: Date.now() }
+        latest.god.status = 'error'
+        latest.updatedAt = Date.now()
+        store.saveGame(latest)
+        return
+      }
+      const now = Date.now()
+      const pendingLessons = parsedGod.value.lessons.map(item => ({
+        id: `lesson-${randomUUID()}`,
+        text: item.text,
+        rationale: item.rationale,
+        sourceSeats: item.sourceSeats,
+        sourceGameId: gameId,
+        createdAt: now,
+      }))
+      latest.god.judge = {
+        status: 'done',
+        model: godModel,
+        rubricVersion: ARENA_RUBRIC_VERSION,
+        summary: parsedGod.value.summary,
+        scores: parsedGod.value.scores,
+        mvp: parsedGod.value.mvp,
+        svp: parsedGod.value.svp,
+        titles: parsedGod.value.titles,
+        loopholes: parsedGod.value.loopholes,
+        pendingLessons,
+        createdAt: now,
+        finishedAt: now,
+      }
+      refreshArenaGodStatus(latest)
+      latest.updatedAt = now
+      const ratings = parsedGod.value.scores.map(score => {
+        const player = latest.state.players.find(item => item.seat === score.seat)
+        const config = arenaSeatOf(latest, score.seat)
+        const side = player?.role === 'wolf' ? 'wolves' : 'good'
+        return {
+          gameId,
+          seat: score.seat,
+          role: player?.role ?? null,
+          side,
+          won: latest.state.winner === side,
+          provider: config?.model?.provider ?? '',
+          model: config?.model?.model ?? '',
+          ...(typeof config?.model?.reasoningEffort === 'string' && config.model.reasoningEffort.length > 0 ? { reasoningEffort: config.model.reasoningEffort } : {}),
+          score: score.score,
+          comment: score.comment,
+          isMvp: score.seat === parsedGod.value.mvp,
+          isSvp: score.seat === parsedGod.value.svp,
+          titles: parsedGod.value.titles.filter(item => item.seat === score.seat).map(item => item.title),
+          judgeProvider: godModel.provider,
+          judgeModel: godModel.model,
+          ...(typeof godModel.reasoningEffort === 'string' && godModel.reasoningEffort.length > 0 ? { judgeReasoningEffort: godModel.reasoningEffort } : {}),
+          rubricVersion: ARENA_RUBRIC_VERSION,
+          rulesetVersion: latest.state.ruleset,
+          rulesVersion: arenaRulesVersionOf(latest.state),
+          createdAt: now,
+        }
+      })
+      opened.transaction(() => {
+        store.saveGame(latest)
+        store.saveRatings(gameId, ratings)
+      })
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        try {
+          const fresh = store.getGame(gameId)
+          if (fresh !== undefined) {
+            if (!isRecord(fresh.god)) {
+              fresh.god = {
+                model: arenaGodModelOf(fresh),
+                status: 'error',
+                review: { status: 'skipped', quota: 0, round: 0, seatIndex: 0, totalPosts: 0, errors: [], startedAt: null, finishedAt: Date.now() },
+                judge: { status: 'error', error: String(error?.message ?? error), model: arenaGodModelOf(fresh), rubricVersion: ARENA_RUBRIC_VERSION, failedAt: Date.now() },
+              }
+            } else {
+              fresh.god.status = 'error'
+              if (isRecord(fresh.god.review) && fresh.god.review.status === 'running') fresh.god.review.status = 'error'
+              if (isRecord(fresh.god.judge) && fresh.god.judge.status === 'running') fresh.god.judge = { ...fresh.god.judge, status: 'error', error: String(error?.message ?? error) }
+              if (!isRecord(fresh.god.judge)) fresh.god.judge = { status: 'error', error: String(error?.message ?? error), model: arenaGodModelOf(fresh), rubricVersion: ARENA_RUBRIC_VERSION, failedAt: Date.now() }
+            }
+            fresh.updatedAt = Date.now()
+            store.saveGame(fresh)
+          }
+        } catch { /* best effort */ }
+        hostLog(ctx, `arena postgame ${gameId} failed: ${error?.message ?? error}`)
+      }
+    } finally {
+      arenaLive.delete(gameId)
+      if (arenaPostgame.get(gameId) === controller) arenaPostgame.delete(gameId)
+    }
+  }
+
+  route('/arena', ['GET', 'POST'], async (request, opened) => arenaReply(async () => {
+    const store = arena()
+    if (store === null) throw new ArenaRequestError('storage-unavailable', 'ledger is unavailable', 503)
+    sweepArenaInterrupted()
+    if (request.method === 'GET') {
+      const url = new URL(request.url)
+      const gameId = url.searchParams.get('gameId') ?? ''
+      const afterRaw = Number(url.searchParams.get('after') ?? '0')
+      const after = Number.isFinite(afterRaw) && afterRaw > 0 ? Math.floor(afterRaw) : 0
+      const all = store.listGames()
+      const activeGameId = activeArenaGameId(all)
+      let detail
+      if (gameId.length > 0) {
+        const game = store.getGame(gameId)
+        if (game === undefined) throw new ArenaRequestError('not-found', '对局不存在', 404)
+        detail = { game, events: store.listEvents(gameId, after), memories: store.listMemories(gameId) }
+      }
+      const live = gameId.length > 0 ? arenaLive.get(gameId) : null
+      return {
+        available: arenaAvailable(),
+        games: all.map(summarizeArenaGame),
+        activeGameId,
+        lessons: store.listLessons(),
+        ruleVersions: store.listRuleVersions(),
+        statistics: store.arenaStatistics(),
+        ...(detail ?? {}),
+        ...(live === undefined || live === null ? {} : { live }),
+      }
+    }
+
+    const body = await readArenaBody(request)
+    const op = body.op
+    if (op === 'delete-lesson') {
+      if (typeof body.lessonId !== 'string' || body.lessonId.length === 0) {
+        throw new ArenaRequestError('bad-lesson-id', '缺少要删除的公共经验 id')
+      }
+      const lessons = store.deleteLesson(body.lessonId)
+      return { lessons, games: store.listGames().map(summarizeArenaGame) }
+    }
+    if (op === 'new') {
+      if (!arenaAvailable()) {
+        throw new ArenaRequestError('model-unavailable', '当前部署没有可用的模型服务，AI狼人杀开不了局', 503)
+      }
+      const blocking = store.listGames().find(game =>
+        game.status === 'running' || game.status === 'paused' || game.status === 'interrupted')
+      if (blocking !== undefined) {
+        throw new ArenaRequestError('arena-active', '还有一局没有结束，先继续或中止它再开新局', 409)
+      }
+      const seats = normalizeArenaSeatsInput(body.seats)
+      const settings = normalizeArenaSettingsInput(body.settings, { forNew: true })
+      const godModel = body.god === undefined || body.god === null
+        ? { ...seats[0].model }
+        : normalizeArenaModelRef(body.god, '上帝 AI ')
+      await verifyArenaModels(arenaRuntime.llm, [...seats, { seat: 0, label: '上帝 AI ', model: godModel }])
+      const now = Date.now()
+      const rule = store.latestRuleVersion()
+      const { state, events } = createArena({
+        seed: randomUUID(), seats,
+        rule: { version: rule.version, text: rule.text },
+      })
+      const game = {
+        v: 1,
+        id: `arena-${randomUUID()}`,
+        createdAt: now,
+        updatedAt: now,
+        startedAt: now,
+        endedAt: null,
+        status: 'running',
+        state,
+        usage: { calls: 0, inputTokens: 0, outputTokens: 0 },
+        settings,
+        godModel,
+        pauseReason: null,
+        review: null,
+      }
+      opened.transaction(() => {
+        store.saveGame(game)
+        store.appendEvents(game.id, events)
+      })
+      const initial = store.listEvents(game.id, 0)
+      startArenaRunner(game.id)
+      return { game: store.getGame(game.id) ?? game, events: initial }
+    }
+
+    if (typeof body.id !== 'string' || body.id.length === 0) {
+      throw new ArenaRequestError('bad-id', '缺少对局 id')
+    }
+    const game = store.getGame(body.id)
+    if (game === undefined) throw new ArenaRequestError('not-found', '对局不存在', 404)
+
+    if (op === 'pause') {
+      if (game.status !== 'running') throw new ArenaRequestError('not-running', '只有进行中的局可以暂停')
+      pauseArenaGame(game.id, { kind: 'user', message: '已暂停，点继续接着跑这一局' })
+      return { game: store.getGame(game.id), games: store.listGames().map(summarizeArenaGame) }
+    }
+    if (op === 'resume' || op === 'retry') {
+      if (game.status !== 'paused' && game.status !== 'interrupted') {
+        throw new ArenaRequestError('not-paused', '只有暂停或中断的局可以继续')
+      }
+      if (!arenaAvailable()) throw new ArenaRequestError('model-unavailable', '当前部署没有可用的模型服务，AI狼人杀开不了局', 503)
+      const other = store.listGames().find(item => item.id !== game.id
+        && (item.status === 'running' || item.status === 'paused' || item.status === 'interrupted'))
+      if (other !== undefined) throw new ArenaRequestError('arena-active', '还有另一局没有结束', 409)
+      game.status = 'running'
+      game.pauseReason = null
+      game.updatedAt = Date.now()
+      store.saveGame(game)
+      startArenaRunner(game.id)
+      return { game: store.getGame(game.id), games: store.listGames().map(summarizeArenaGame) }
+    }
+    if (op === 'settings') {
+      if (game.status === 'finished' || game.status === 'aborted') {
+        throw new ArenaRequestError('not-configurable', '这局已经结束了，不能再改阈值')
+      }
+      const settings = normalizeArenaSettingsInput(body.settings)
+      game.settings = { ...(isRecord(game.settings) ? game.settings : {}), ...settings }
+      game.updatedAt = Date.now()
+      store.saveGame(game)
+      return { game: store.getGame(game.id), games: store.listGames().map(summarizeArenaGame) }
+    }
+    if (op === 'abort') {
+      if (game.status !== 'running' && game.status !== 'paused' && game.status !== 'interrupted') {
+        throw new ArenaRequestError('not-active', '这局已经结束了')
+      }
+      game.status = 'aborted'
+      game.endedAt = Date.now()
+      game.updatedAt = Date.now()
+      game.pauseReason = null
+      store.saveGame(game)
+      abortArenaRunner(game.id)
+      return { game: store.getGame(game.id), games: store.listGames().map(summarizeArenaGame) }
+    }
+    if (op === 'review') {
+      if (game.status !== 'finished') throw new ArenaRequestError('not-finished', '只有已结束的局可以开始上帝评判')
+      if (arenaPostgame.has(game.id)) throw new ArenaRequestError('review-exists', '上帝评判正在生成')
+      if (isRecord(game.god) && (game.god.status === 'awaiting-confirm' || game.god.judge?.status === 'done')) {
+        throw new ArenaRequestError('review-exists', '这局的上帝评判已经完成')
+      }
+      if (isRecord(game.god)) {
+        if (isRecord(game.god.review) && game.god.review.status === 'running') game.god.review.status = 'paused'
+        if (isRecord(game.god.judge) && game.god.judge.status === 'running') {
+          game.god.judge = { ...game.god.judge, status: 'error', error: '上一次上帝评判没有正常结束，重新生成' }
+        }
+      }
+      game.updatedAt = Date.now()
+      store.saveGame(game)
+      void runArenaPostgame(game.id)
+      return { game: store.getGame(game.id), games: store.listGames().map(summarizeArenaGame) }
+    }
+    if (op === 'resolve-lessons') {
+      const judge = game.god?.judge
+      if (!isRecord(judge) || judge.status !== 'done' || !Array.isArray(judge.pendingLessons) || judge.pendingLessons.length === 0) {
+        throw new ArenaRequestError('no-pending', '这局目前没有待确认的经验条目')
+      }
+      const approveIds = Array.isArray(body.approve) ? body.approve.filter(id => typeof id === 'string' && id.length > 0) : []
+      const rejectIds = Array.isArray(body.reject) ? body.reject.filter(id => typeof id === 'string' && id.length > 0) : []
+      if (approveIds.length === 0 && rejectIds.length === 0) {
+        throw new ArenaRequestError('bad-lessons', '请选择要确认入库或忽略的条目')
+      }
+      if (approveIds.some(id => rejectIds.includes(id))) {
+        throw new ArenaRequestError('bad-lessons', '同一条经验不能同时批准和拒绝')
+      }
+      const pending = judge.pendingLessons
+      const pendingIds = new Set(pending.map(item => item.id))
+      const unknown = [...approveIds, ...rejectIds].filter(id => !pendingIds.has(id))
+      if (unknown.length > 0) throw new ArenaRequestError('bad-lessons', '有待确认列表里不存在的条目')
+      const now = Date.now()
+      const approvedLessons = pending
+        .filter(item => approveIds.includes(item.id))
+        .map(item => ({
+          id: item.id,
+          text: item.text,
+          rationale: typeof item.rationale === 'string' ? item.rationale : '',
+          sourceSeats: Array.isArray(item.sourceSeats) ? item.sourceSeats : [],
+          sourceGameId: game.id,
+          createdAt: item.createdAt ?? now,
+          approvedAt: now,
+          judgeProvider: judge.model?.provider ?? '',
+          judgeModel: judge.model?.model ?? '',
+          rubricVersion: judge.rubricVersion ?? ARENA_RUBRIC_VERSION,
+        }))
+      const removeIds = new Set([...approveIds, ...rejectIds])
+      judge.pendingLessons = pending.filter(item => !removeIds.has(item.id))
+      game.god.lessonDecision = { approved: approveIds, rejected: rejectIds, decidedAt: now }
+      refreshArenaGodStatus(game)
+      game.updatedAt = now
+      opened.transaction(() => {
+        for (const lesson of approvedLessons) store.addLesson(lesson)
+        store.saveGame(game)
+      })
+      return {
+        game: store.getGame(game.id),
+        lessons: store.listLessons(),
+        ruleVersions: store.listRuleVersions(),
+        statistics: store.arenaStatistics(),
+        games: store.listGames().map(summarizeArenaGame),
+      }
+    }
+    if (op === 'resolve-loopholes') {
+      const judge = game.god?.judge
+      if (!isRecord(judge) || judge.status !== 'done' || !Array.isArray(judge.loopholes) || judge.loopholes.length === 0) {
+        throw new ArenaRequestError('no-pending-rules', '这局目前没有待确认的规则漏洞提案')
+      }
+      const index = body.index
+      if (!Number.isInteger(index) || index < 0 || index >= judge.loopholes.length) {
+        throw new ArenaRequestError('bad-loophole', '规则漏洞提案的 index 无效')
+      }
+      const decision = body.decision
+      if (decision !== 'accept' && decision !== 'reject') {
+        throw new ArenaRequestError('bad-rule-decision', 'decision 只能是 accept 或 reject')
+      }
+      const pendingIndexes = arenaPendingLoopholeIndexes(game)
+      if (!pendingIndexes.includes(index)) {
+        throw new ArenaRequestError('rule-already-decided', '这条规则漏洞提案已经处理过了')
+      }
+      const loophole = judge.loopholes[index]
+      const now = Date.now()
+      const previous = isRecord(game.god.ruleDecision) ? game.god.ruleDecision : {}
+      const accepted = Array.isArray(previous.accepted) ? previous.accepted.slice() : []
+      const rejected = Array.isArray(previous.rejected) ? previous.rejected.slice() : []
+      let newVersion = null
+      if (decision === 'accept') {
+        const latest = store.latestRuleVersion()
+        const versionNumber = latest.version + 1
+        newVersion = {
+          version: versionNumber,
+          title: '上帝规则补丁',
+          source: 'god-loophole',
+          change: loophole.summary,
+          text: `${latest.text}\n\n【v${versionNumber} 补充规则】\n${loophole.proposedRule}`,
+          createdAt: now,
+          acceptedAt: now,
+          sourceGameId: game.id,
+          sourceLoopholeIndex: index,
+          evidenceSeqs: Array.isArray(loophole.evidenceSeqs) ? loophole.evidenceSeqs : [],
+          proposedRule: loophole.proposedRule,
+          baseVersion: latest.version,
+        }
+        accepted.push({ index, version: versionNumber, decidedAt: now })
+      } else {
+        rejected.push({ index, decidedAt: now })
+      }
+      game.god.ruleDecision = { accepted, rejected, decidedAt: now }
+      refreshArenaGodStatus(game)
+      game.updatedAt = now
+      opened.transaction(() => {
+        if (newVersion !== null) store.addRuleVersion(newVersion)
+        store.saveGame(game)
+      })
+      return {
+        game: store.getGame(game.id),
+        ruleVersions: store.listRuleVersions(),
+        statistics: store.arenaStatistics(),
+        games: store.listGames().map(summarizeArenaGame),
+      }
+    }
+    if (op === 'delete') {
+      abortArenaRunner(game.id)
+      store.deleteGame(game.id)
+      const games = store.listGames()
+      return {
+        deleted: game.id,
+        games: games.map(summarizeArenaGame),
+        activeGameId: activeArenaGameId(games),
+        ruleVersions: store.listRuleVersions(),
+        statistics: store.arenaStatistics(),
+      }
+    }
+    throw new ArenaRequestError('bad-op', 'op must be new, pause, resume, retry, settings, abort, review, resolve-lessons, resolve-loopholes, delete-lesson, or delete')
+  }))
+
+  // Swept lazily on the first arena request: applying the plugin itself must
+  // stay lazy (tests and old ledgers may create their tables after apply).
+  // A fresh apply has no live runner, so any row still saying `running` was
+  // interrupted with the previous process — sweep even without an llm service.
+  let arenaSwept = false
+  const sweepArenaInterrupted = () => {
+    if (arenaSwept) return
+    arenaSwept = true
+    try {
+      const store = arena()
+      if (store === null) return
+      for (const game of store.listGames()) {
+        if (game.status === 'running') {
+          game.status = 'interrupted'
+          game.pauseReason = { kind: 'interrupted', message: 'DSH 在这局进行中退出；点继续可以接着跑', at: Date.now() }
+          game.updatedAt = Date.now()
+          store.saveGame(game)
+        } else if (game.status === 'finished' && isRecord(game.god)) {
+          let changed = false
+          if (isRecord(game.god.review) && game.god.review.status === 'running') {
+            game.god.review.status = 'paused'
+            changed = true
+          }
+          if (isRecord(game.god.judge) && game.god.judge.status === 'running') {
+            game.god.judge = { ...game.god.judge, status: 'error', error: 'DSH 在上帝评判中退出；点重试上帝评判', failedAt: Date.now() }
+            changed = true
+          } else if (isRecord(game.god.judge) && game.god.judge.status === 'done') {
+            // Older ledgers only tracked pending lessons; a rule proposal may
+            // still be waiting even though god.status says done.
+            const before = game.god.status
+            refreshArenaGodStatus(game)
+            if (game.god.status !== before) changed = true
+          }
+          if (changed) {
+            if (game.god.status === 'judging' || game.god.status === 'meeting') game.god.status = 'error'
+            game.updatedAt = Date.now()
+            store.saveGame(game)
+          }
+        }
+      }
+    } catch (error) {
+      hostLog(ctx, `arena interrupted scan failed: ${error?.message ?? error}`)
+    }
+  }
+
+  // The arena runner needs the DSH llm service but is optional: without it
+  // the page can still replay old games and says why a new one cannot start.
+  ctx.inject(['llm'], (scope) => {
+    if (arenaRuntime !== null) return
+    const llm = scope.llm ?? scope.get?.('llm')
+    if (llm === undefined || llm === null) return
+    arenaRuntime = { llm }
+    scope.effect(() => () => {
+      try {
+        for (const controller of arenaActive.values()) controller.abort()
+        for (const controller of arenaPostgame.values()) controller.abort()
+      } catch { /* already gone */ }
+      arenaActive.clear()
+      arenaPostgame.clear()
+      arenaLive.clear()
+      arenaRuntime = null
+    }, 'dispatch-board: arena runtime')
   })
 
   hostLog(ctx, `routes registered: ${[...claimed].join(' ')}`)

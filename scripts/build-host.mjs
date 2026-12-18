@@ -19,6 +19,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 export const HOST_MODULES = [
   { source: 'src/todo.ts', output: 'host/todo.js' },
   { source: 'src/todo-auto.ts', output: 'host/todo-auto.js' },
+  { source: 'src/arena.ts', output: 'host/arena.js' },
 ]
 
 /** Render every Host helper from its TypeScript source. */

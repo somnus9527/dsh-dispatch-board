@@ -106,6 +106,7 @@ test('apply registers every ledger route exactly once', async () => {
   const h = harness()
   const paths = [...h.routes.keys()].sort()
   assert.deepEqual(paths, [
+    '/api/dispatch-board/arena',
     '/api/dispatch-board/export',
     '/api/dispatch-board/health',
     '/api/dispatch-board/import',
