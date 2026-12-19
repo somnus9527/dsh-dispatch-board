@@ -27,6 +27,7 @@ import { CODE_BLOCKS, findRanges, paintMatches, revealRange } from './find.ts'
 import { pickActiveTurn } from './turn-rail.ts'
 import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
 import type { RecoveredOutcome } from './turn-recovery.ts'
+import { goalRoundOf, pickGoalTurn, settleTurnOutcome } from './turn-reconcile.ts'
 import { ArenaView } from './arena-view.tsx'
 import {
   WORKSPACE_TAG_MAX_WIDTH,
@@ -369,6 +370,12 @@ interface Turn {
   changes?: TurnChanges
   /** Why the Host ended the turn: completed, aborted, error, max-tokens. */
   endReason?: string
+  /** Stop was requested locally; keep the turn live until Session confirms it. */
+  stopRequestedAt?: number
+  /** Goal round identity attached when the Session supplied an internal follow-up. */
+  goalId?: string
+  goalRevision?: number
+  goalRound?: number
   /**
    * This queued prompt was promoted into the running turn and waits for its
    * `user/message` to confirm where the Host put it.
@@ -3865,6 +3872,10 @@ function normalizeTurn(raw: any, index: number): Turn | undefined {
     ...(typeof raw.promptSeq === 'number' ? { promptSeq: raw.promptSeq } : {}),
     ...(raw.changes === undefined ? {} : { changes: normalizeTurnChanges(raw.changes) }),
     ...(typeof raw.endReason === 'string' ? { endReason: raw.endReason } : {}),
+    ...(typeof raw.stopRequestedAt === 'number' ? { stopRequestedAt: raw.stopRequestedAt } : {}),
+    ...(typeof raw.goalId === 'string' ? { goalId: raw.goalId } : {}),
+    ...(Number.isInteger(raw.goalRevision) ? { goalRevision: raw.goalRevision } : {}),
+    ...(Number.isInteger(raw.goalRound) ? { goalRound: raw.goalRound } : {}),
     ...(raw.steering === true ? { steering: true } : {}),
     ...(raw.steerAtTurn === null || typeof raw.steerAtTurn === 'number' ? { steerAtTurn: raw.steerAtTurn } : {}),
     ...(steers === undefined ? {} : { steers }),
@@ -4966,7 +4977,7 @@ class Board {
     // of that state: the settings popover reads them through the same snapshot.
     const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.ui.workspaceFilterIds.join(',')}|${this.ui.workspaceTagWidth ?? ''}|${this.ui.workspaceTagOrder?.join(',') ?? ''}|${this.taskFilterNonce}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelCatalogRev}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
-      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
+      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${turn?.stopRequestedAt ?? ''}:${turn?.goalId ?? ''}:${turn?.goalRound ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
     }).join(';')}`
     if (signature === this.lastSignature) return
     this.lastSignature = signature
@@ -6682,19 +6693,14 @@ class Board {
    */
   private settleTurnFromOutcome(thread: Thread, turn: Turn, outcome: RecoveredOutcome): void {
     this.forgetLive(thread, turn)
-    turn.endReason = outcome.reason
-    turn.endedAt = outcome.endedAt
-    if (outcome.reason === 'aborted') {
-      turn.status = 'stopped'
-      if (outcome.answer.length > 0) turn.report = outcome.answer
-    } else if (outcome.reason === 'error') {
-      turn.status = 'failed'
-      if (outcome.answer.length > 0) turn.report = outcome.answer
-      turn.error = outcome.error ?? this.ctx.locale.bind(NS)('turnFailed')
-    } else {
-      turn.status = 'done'
-      turn.report = outcome.answer.length > 0 ? outcome.answer : this.ctx.locale.bind(NS)('noOutput')
-    }
+    settleTurnOutcome(turn, {
+      reason: outcome.reason,
+      endedAt: outcome.endedAt,
+      answer: outcome.answer,
+      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+      failedLabel: this.ctx.locale.bind(NS)('turnFailed'),
+      noOutputLabel: this.ctx.locale.bind(NS)('noOutput'),
+    })
     if (turn.status !== 'stopped' && !this.panelOpen) this.unread += 1
     this.activeTurn.delete(thread.id)
     thread.updatedAt = Date.now()
@@ -6713,6 +6719,7 @@ class Board {
    */
   private settleIdleTurn(thread: Thread, turn: Turn): void {
     this.forgetLive(thread, turn)
+    delete turn.stopRequestedAt
     turn.status = 'stopped'
     turn.error = this.ctx.locale.bind(NS)('trackingLost')
     turn.endedAt = Date.now()
@@ -7709,21 +7716,39 @@ class Board {
     this.ensureTracking(thread)
   }
 
+  /** Pause an armed goal before cancelling its Session turn. */
+  private async pauseGoalForStop(sessionId: string): Promise<void> {
+    const goals = this.ctx.remote?.goals
+    if (goals === undefined || typeof goals.get !== 'function' || typeof goals.pause !== 'function') return
+    try {
+      const current = await this.call(() => goals.get(sessionId))
+      if (current === undefined || current === null || current.phase !== 'active') return
+      if (current.activation === 'disarmed') return
+      if (typeof current.id !== 'string' || !Number.isInteger(current.revision)) return
+      await this.call(() => goals.pause(sessionId, { id: current.id, revision: current.revision }))
+    } catch {
+      // Goal support is optional and a stale CAS is reconciled by the Session
+      // event stream. Stopping the ordinary turn must still be attempted.
+    }
+  }
+
   /**
-   * Stop what this card is doing: interrupt the running turn and withdraw the
-   * prompts of this card that are still queued.
+   * Stop what this card is doing: pause an armed goal, request cancellation of
+   * the Session turn, and withdraw this card's still-queued prompts.
    *
-   * The Host's cancel keeps its inbox, so without withdrawing them the next
-   * queued turn would start the moment the current one is interrupted. Only
-   * rows whose `rpcId` is one of this card's requests are touched.
+   * The card deliberately stays live until the authoritative `turn/end` arrives.
+   * This prevents a late `completed` event from being discarded just because the
+   * user clicked stop while the goal driver was between internal rounds.
    */
-  stop(thread: Thread): void {
+  async stop(thread: Thread): Promise<void> {
     const turn = liveTurn(thread)
     const continued = currentTurn(thread)?.sessionContinues !== undefined
     const running = turn !== undefined || continued
-    if (turn) {
-      turn.status = 'stopped'
-      turn.endedAt = Date.now()
+    if (!running) return
+    const requestedAt = Date.now()
+    if (turn !== undefined) {
+      if (turn.stopRequestedAt !== undefined) return
+      turn.stopRequestedAt = requestedAt
     }
     // The card's own turn already ended, so stopping here means stopping the
     // Session turn that outlived it; the card then settles on its own failure.
@@ -7734,7 +7759,14 @@ class Board {
     this.save()
     void this.dropQueuedTurns(thread)
     if (running && thread.sessionId) {
-      void this.ctx.remote.session.cancel({ sessionId: thread.sessionId }).catch(() => undefined)
+      await this.pauseGoalForStop(thread.sessionId)
+      try {
+        await this.call(() => this.ctx.remote.session.cancel({ sessionId: thread.sessionId }))
+      } catch {
+        // Keep the stop request on the live turn. A later Session event or the
+        // next reconciliation pass will settle the card from authoritative data.
+      }
+      if (hasActiveTurn(thread)) this.ensureTracking(thread)
     }
   }
 
@@ -8499,6 +8531,7 @@ class Board {
     if (event.type === 'user/message') {
       const source = event.data?.source
       const rpcId = source?.rpcId
+      const goalRound = goalRoundOf(event)
       // A steered prompt arrives inside the running turn, without a new
       // `turn/start`. The agent turn the card had seen when the steer was
       // accepted tells the two cases apart, so a promoted row never turns into
@@ -8519,7 +8552,7 @@ class Board {
       }
       const turn = typeof rpcId === 'string'
         ? thread.turns.find(candidate => candidate.requestId === rpcId)
-        : undefined
+        : goalRound === undefined ? undefined : pickGoalTurn(thread.turns)
       if (!turn) {
         // A prompt a person sent opens its own turn; its output must not land in
         // one of this card's turns. Runtime context (`time-context`, injected
@@ -8541,6 +8574,11 @@ class Board {
       if (turn.steering === true) {
         turn.steering = false
         turn.steerAtTurn = undefined
+      }
+      if (goalRound !== undefined) {
+        turn.goalId = goalRound.goalId
+        turn.goalRevision = goalRound.revision
+        turn.goalRound = goalRound.round
       }
       this.activeTurn.set(thread.id, turn.id)
       if (typeof event.seq === 'number') turn.promptSeq = event.seq
@@ -8581,7 +8619,7 @@ class Board {
     }
     if (event.type === 'turn/end') {
       const turn = this.turnOfEvent(thread, event)
-      if (!turn || !turnActive(turn)) return
+      if (!turn || (!turnActive(turn) && turn.stopRequestedAt === undefined)) return
       this.finishTurn(thread, turn, event)
     }
   }
@@ -8647,20 +8685,15 @@ class Board {
     const kind = typeof reason?.kind === 'string' ? reason.kind : 'completed'
     const answer = this.collectAnswer(thread, turn)
     this.forgetLive(thread, turn)
-    turn.endReason = kind
-    turn.endedAt = typeof event.time === 'number' ? event.time : Date.now()
-    if (kind === 'aborted') {
-      turn.status = 'stopped'
-      if (answer.length > 0) turn.report = answer
-    } else if (kind === 'error') {
-      turn.status = 'failed'
-      if (answer.length > 0) turn.report = answer
-      const message = reason?.error?.message
-      turn.error = typeof message === 'string' && message.length > 0 ? message : this.ctx.locale.bind(NS)('turnFailed')
-    } else {
-      turn.status = 'done'
-      turn.report = answer.length > 0 ? answer : this.ctx.locale.bind(NS)('noOutput')
-    }
+    const message = reason?.error?.message
+    settleTurnOutcome(turn, {
+      reason: kind,
+      endedAt: typeof event.time === 'number' ? event.time : Date.now(),
+      answer,
+      ...(typeof message === 'string' && message.length > 0 ? { error: message } : {}),
+      failedLabel: this.ctx.locale.bind(NS)('turnFailed'),
+      noOutputLabel: this.ctx.locale.bind(NS)('noOutput'),
+    })
     if (turn.status !== 'stopped' && !this.panelOpen) this.unread += 1
     this.activeTurn.delete(thread.id)
     thread.updatedAt = Date.now()
@@ -18727,6 +18760,7 @@ function ThreadCard(props: {
   const status = threadStatus(thread)
   const active = hasActiveTurn(thread)
   const live = liveTurn(thread)
+  const stopping = live?.stopRequestedAt !== undefined
   const waiting = live ?? turn
   // A reply sent while the card is working becomes the next queued turn of the
   // same Session, so the box no longer has to wait for the current one.
@@ -19240,7 +19274,7 @@ function ThreadCard(props: {
         {active ? (
           <>
             <span className="db-spacer" />
-            <button className="db-stop-btn" title={t('stopTurnHint')} onClick={() => board.stop(thread)}>
+            <button className="db-stop-btn" title={t('stopTurnHint')} disabled={stopping} onClick={() => { void board.stop(thread) }}>
               <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
                 <rect x="6" y="6" width="12" height="12" rx="2" />
               </svg>
