@@ -819,7 +819,22 @@ const ctx = {
         // Session ids that are not the demo source keep their own history short.
         return { ok: true, value: { records: sessionId === 's1' ? records : [], hasMore: false, cursor: 4 } }
       },
-      cancel: async () => ({ ok: true, value: { accepted: true } }),
+      cancel: async (request) => {
+        calls.push(['cancel', request])
+        const sessionId = request?.sessionId
+        if (typeof sessionId === 'string') {
+          const blocked = blockedSessions.has(sessionId)
+          const openIndex = openTurns.findIndex(item => item.sessionId === sessionId)
+          const open = openIndex >= 0 ? openTurns.splice(openIndex, 1)[0] : undefined
+          if (blocked || open !== undefined) {
+            const log = sessionLog(sessionId)
+            const start = [...log].reverse().find(event => event.type === 'turn/start')
+            const turn = open?.turn ?? start?.data?.turn ?? agentTurnOf.get(sessionId) ?? 1
+            endTurn(sessionId, turn, open?.text ?? '', 'aborted')
+          }
+        }
+        return { ok: true, value: { accepted: true } }
+      },
       selectModel: async (request) => { calls.push(['selectModel', request]); return { ok: true, value: { accepted: true } } },
     },
   },
