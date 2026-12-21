@@ -123,6 +123,19 @@ interface SetupSeat {
   effort: string
 }
 
+interface ArenaPreflightState {
+  status: 'running' | 'passed' | 'failed'
+  results: Array<{
+    provider?: string
+    model?: string
+    reasoningEffort?: string
+    labels?: string[]
+    ok?: boolean
+    elapsedMs?: number
+    error?: string
+  }>
+}
+
 interface ArenaModelChoice {
   value: string
   effort: string
@@ -1208,6 +1221,7 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
   const [setupGodEffort, setSetupGodEffort] = useState('')
   const [setupRosterNote, setSetupRosterNote] = useState('')
   const [setupError, setSetupError] = useState<string | null>(null)
+  const [setupPreflight, setSetupPreflight] = useState<ArenaPreflightState | null>(null)
   const [lessonSelection, setLessonSelection] = useState<string[]>([])
   const [libraryOpen, setLibraryOpen] = useState(false)
   const [libraryError, setLibraryError] = useState<string | null>(null)
@@ -1486,6 +1500,7 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
       ? '首次开局：9 席先用默认模型填充；开局后会记住这次选的模型。'
       : `沿用上次选的 ${roster.length} 个模型并随机分到 9 席${roster.length < 9 ? '（不足时循环复用）' : ''}。`)
     setSetupError(null)
+    setSetupPreflight(null)
     setSetup(identities.map((identity, index) => ({
       seat: index + 1,
       name: identity.name,
@@ -1536,13 +1551,25 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
     })
     setBusy(true)
     setSetupError(null)
+    setSetupPreflight({ status: 'running', results: [] })
+    const request = {
+      op: 'new',
+      seats,
+      god: modelRefOf(setupGodValue, setupGodEffort),
+      settings: { timeoutMs: timeoutNumber * 1000, reviewQuota: quotaNumber },
+      preflight: true,
+    }
     try {
-      const reply = await arenaRequest('', {
-        op: 'new',
-        seats,
-        god: modelRefOf(setupGodValue, setupGodEffort),
-        settings: { timeoutMs: timeoutNumber * 1000, reviewQuota: quotaNumber },
-      })
+      const reply = await arenaRequest('', request)
+      if (reply.preflight !== undefined) {
+        const results = Array.isArray(reply.preflight.results) ? reply.preflight.results : []
+        const passed = reply.preflight.ok === true
+        setSetupPreflight({ status: passed ? 'passed' : 'failed', results })
+        if (!passed || reply.game === undefined || reply.game === null) {
+          setSetupError('有模型未通过开局前连通性检测，请修改模型或点击重试。')
+          return
+        }
+      }
       const newGame = reply.game
       if (newGame !== undefined && newGame !== null && typeof newGame.id === 'string') {
         savePrefs({
@@ -1568,6 +1595,9 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
         setTimeoutError(null)
       }
     } catch (cause) {
+      setSetupPreflight(previous => previous?.status === 'running'
+        ? { status: 'failed', results: previous.results }
+        : previous)
       setSetupError(errorText(cause))
     } finally {
       setBusy(false)
@@ -2737,13 +2767,37 @@ export function ArenaView({ t, snapshot }: ArenaViewProps) {
             <p className="db-arena-setup-note">
               本局上限：{ARENA_MAX_DAYS} 天 / {ARENA_MAX_CALLS} 次模型调用 / {fmtNumber(ARENA_MAX_INPUT_TOKENS)} input tokens。自动开跑，同一时间只跑一局。没有性格人设：所有 AI 统一为“竭尽全力争胜”，可以撒谎、伪装、钻规则漏洞。每席有独立的 {ARENA_MEMORY_MAX_CHARS} 字私有小本本，公共经验库局中只读；赛后上帝 AI 总结评判、打分并选唯一 MVP，经验须你确认后才入库。
             </p>
+            {setupPreflight !== null ? (
+              <div className={`db-arena-preflight is-${setupPreflight.status}`} role={setupPreflight.status === 'running' ? 'status' : 'region'} aria-label="开局前模型连通性检测">
+                <div className="db-arena-preflight-head">
+                  <strong>{setupPreflight.status === 'running' ? '正在检测模型连通性…' : setupPreflight.status === 'passed' ? '模型连通性检测通过' : '模型连通性检测未通过'}</strong>
+                  <span>{setupPreflight.status === 'running' ? '只对重复路由检测一次，不写入对局记录。' : '检测使用一次极短请求，不计入本局调用上限。'}</span>
+                </div>
+                {setupPreflight.results.length > 0 ? (
+                  <div className="db-arena-preflight-list">
+                    {setupPreflight.results.map((item, index) => {
+                      const route = `${item.provider ?? ''}/${item.model ?? ''}`
+                      const labels = Array.isArray(item.labels) && item.labels.length > 0 ? item.labels.join('、') : '未标注席位'
+                      return (
+                        <div className="db-arena-preflight-row" key={`${route}-${item.reasoningEffort ?? ''}-${index}`}>
+                          <span className={`db-arena-preflight-dot ${item.ok === true ? 'is-ok' : 'is-fail'}`} aria-hidden="true" />
+                          <span className="db-arena-preflight-route" title={route}>{route}{item.reasoningEffort ? ` · ${item.reasoningEffort}` : ''}</span>
+                          <span className="db-arena-preflight-labels">{labels}</span>
+                          <span className="db-arena-preflight-detail">{item.ok === true ? `正常 · ${item.elapsedMs ?? 0} ms` : (item.error ?? '调用失败')}</span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {setupError !== null ? <div className="db-arena-dialog-error" role="alert">{setupError}</div> : null}
             <div className="db-arena-dialog-foot db-arena-setup-foot">
               <span className="db-arena-setup-foot-note">9 席共 {setupRoster.length || 1} 种模型 · 随机分配</span>
               <span className="db-arena-spacer" />
               <button type="button" className="db-arena-btn is-quiet" disabled={busy} onClick={() => setSetup(null)}>取消</button>
               <button type="button" className="db-arena-btn is-primary" data-db="arena-create" disabled={busy} onClick={() => { void submitSetup() }}>
-                {busy ? '正在校验 9 席模型…' : '开始看戏'}
+                {busy ? '正在检测模型…' : '开始看戏'}
               </button>
             </div>
           </div>

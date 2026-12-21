@@ -4,7 +4,8 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -107,6 +108,7 @@ function createFakeServices(options = {}) {
       async modelCatalog() { return { default: null, groups: [], failures: [], routableProviders: [] } },
       async create(request) {
         calls.push({ name: 'create', request })
+        if (typeof options.hooks?.create === 'function') await options.hooks.create(request)
         const id = request.sessionId ?? `session-fake-${++sessionSeq}`
         if (sessions.has(id)) throw new Error(`session ${id} already exists`)
         const session = { id, workspaceId: request.workspaceId, agentPreset: request.agentPreset, events: [], nextSeq: 0, turn: 0, running: false, pendingInput: [], requestIds: new Set(), guardAtPrompt: undefined, canceled: 0 }
@@ -172,9 +174,14 @@ function createFakeServices(options = {}) {
           output: { records: [], truncated: false },
         }
       },
-      cancel(request) {
+      async cancel(request) {
         calls.push({ name: 'cancel', sessionId: request.sessionId })
         const session = sessions.get(request.sessionId)
+        if (typeof services.cancelBehavior === 'function') {
+          const behavior = await services.cancelBehavior(request, session)
+          if (behavior instanceof Error) throw behavior
+          if (behavior !== undefined) return behavior
+        }
         if (session !== undefined && session.running) {
           session.canceled += 1
           session.running = false
@@ -190,6 +197,7 @@ function createFakeServices(options = {}) {
       },
     },
   }
+  services.cancelBehavior = options.cancelBehavior
   return services
 }
 
@@ -197,6 +205,8 @@ function createFakeServices(options = {}) {
 function harness(options = {}) {
   const routes = new Map()
   const home = mkdtempSync(join(tmpdir(), 'dispatch-board-auto-'))
+  const controlTokenFile = options.controlBearer === undefined ? '' : join(home, 'control.token')
+  if (controlTokenFile.length > 0) writeFileSync(controlTokenFile, `${options.controlBearer}\n`, { mode: 0o600 })
   const disposers = []
   const services = createFakeServices(options)
   const ctx = {
@@ -230,15 +240,23 @@ function harness(options = {}) {
       },
     },
   }
-  apply(ctx)
+  apply(ctx, controlTokenFile.length > 0 ? {
+    todoControl: { enabled: true, bearerFile: controlTokenFile },
+  } : undefined)
 
-  const call = async (path, { method = 'GET', body } = {}) => {
+  const call = async (path, { method = 'GET', body, headers = {}, bearer = options.controlBearer } = {}) => {
     const candidates = routes.get(`/api/dispatch-board${path}`) ?? []
     const route = candidates.find(candidate => candidate.methods.includes(method))
     assert.ok(route, `route ${method} ${path} should be registered`)
+    const requestHeaders = {
+      ...headers,
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+    }
     const request = new Request(`http://localhost/api/dispatch-board${path}`, {
       method,
-      ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(Object.keys(requestHeaders).length > 0 ? { headers: requestHeaders } : {}),
     })
     const response = await route.fetch(request)
     return { status: response.status, body: await response.json() }
@@ -440,6 +458,375 @@ test('pending input ends the run as needs-human, cancels it, and does not retry'
   assert.equal('nextRetryAt' in run, false)
   assert.equal(h.services.calls.some(call => call.name === 'cancel' && call.sessionId === run.sessionId), true)
   assert.equal(h.services.tools.checkGuards({ agent: { id: run.sessionId, session: { id: run.sessionId } }, name: 'ask_user_question' }), undefined)
+})
+
+test('Host control cancellation calls session.cancel, closes only the active run, and is idempotent', async (t) => {
+  const h = harness({ outcomes: [{ kind: 'hang', tool: false }], controlBearer: 'auto-control-secret' })
+  t.after(async () => { await h.dispose() })
+  const todo = await h.addTodo({ title: '可取消实施', policy: { permission: 'workspace-write', retry: { max: 0 }, timeoutMs: 60_000 } })
+  await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: Date.now() + 25 } })
+  const running = await h.waitFor(async () => {
+    const reply = await h.call('/todos')
+    return reply.body.runs[0]?.status === 'running' ? reply.body : undefined
+  }, 'run running')
+  const run = running.runs[0]
+  const cancelled = await h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id.slice(0, 12) } })
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body))
+  assert.equal(cancelled.body.result.status, 'cancelled')
+  assert.equal(cancelled.body.result.runId, run.id)
+  assert.equal(typeof cancelled.body.requestId, 'string')
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 1)
+  const after = await h.call('/todos')
+  assert.equal(after.body.runs[0].status, 'cancelled')
+  assert.equal(after.body.schedules[0].state, 'fired', 'cancelling a run does not cancel its fired schedule')
+  const state = await h.call('/state')
+  assert.equal(state.body.threads.length, 1, 'the task card remains')
+  assert.equal(state.body.turns.length, 1, 'the turn history remains')
+
+  const repeated = await h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id } })
+  assert.equal(repeated.status, 200)
+  assert.equal(repeated.body.result.status, 'already-terminal')
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 1, 'repeat is idempotent')
+})
+
+test('todo-control bearer is scoped to the route and reports 404/409 distinctly', async (t) => {
+  const h = harness({ controlBearer: 'auto-control-secret' })
+  t.after(async () => { await h.dispose() })
+  const first = await h.addTodo({ title: '歧义一' })
+  const second = await h.addTodo({ title: '歧义二' })
+  // Rename ids directly so both share a prefix; no run is created.
+  const db = new DatabaseSync(join(h.home, 'storages', 'dispatch-board.db'))
+  const renameTodo = (from, to) => {
+    const row = db.prepare('SELECT value FROM todos WHERE key = ?').get(from)
+    const value = JSON.parse(row.value)
+    value.id = to
+    db.prepare('DELETE FROM todos WHERE key = ?').run(from)
+    db.prepare('INSERT INTO todos (key, value) VALUES (?, ?)').run(to, JSON.stringify(value))
+  }
+  renameTodo(first.id, 'amb-1')
+  renameTodo(second.id, 'amb-2')
+  db.close()
+
+  for (const bearer of [null, '', 'wrong-bearer', 'auto-control-secret-extra']) {
+    const reply = await h.call('/todo-control', {
+      method: 'POST', bearer, body: { op: 'cancel', id: 'amb-1', runId: 'ignored' },
+    })
+    assert.equal(reply.status, 401, JSON.stringify(reply.body))
+    assert.equal(reply.body.ok, false)
+    assert.equal(reply.body.error, 'unauthorized')
+    assert.equal(typeof reply.body.requestId, 'string')
+  }
+  // Wrong bearer never reaches id resolution, even for an ambiguous prefix.
+  const unauthorized = await h.call('/todo-control', {
+    method: 'POST', bearer: 'wrong-bearer', body: { op: 'cancel', id: 'amb' },
+  })
+  assert.equal(unauthorized.status, 401)
+
+  const missing = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: 'does-not-exist' }, headers: { 'x-request-id': 'qqtrace-404' },
+  })
+  assert.equal(missing.status, 404)
+  assert.equal(missing.body.ok, false)
+  assert.equal(missing.body.error, 'not-found')
+  assert.equal(missing.body.requestId, 'qqtrace-404')
+
+  const ambiguous = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: 'amb' }, headers: { 'x-request-id': 'qqtrace-409' },
+  })
+  assert.equal(ambiguous.status, 409)
+  assert.equal(ambiguous.body.ok, false)
+  assert.equal(ambiguous.body.error, 'ambiguous-id')
+  assert.equal(ambiguous.body.requestId, 'qqtrace-409')
+  assert.notEqual(missing.body.error, ambiguous.body.error)
+
+  const log = readFileSync(join(h.home, 'storages', 'dispatch-board.host.log'), 'utf8')
+  for (const text of [JSON.stringify(missing.body), JSON.stringify(ambiguous.body), log]) {
+    assert.equal(text.includes('auto-control-secret'), false, 'the bearer must never be echoed or logged')
+  }
+  // Ambiguous and unauthorized calls did not mutate either todo.
+  const listed = await h.call('/todos')
+  assert.deepEqual(listed.body.todos.map(todo => todo.id).sort(), ['amb-1', 'amb-2'])
+})
+
+test('cancelling a queued automatic run prevents prompt and never marks it running', async (t) => {
+  let releaseCreate
+  const createGate = new Promise(resolve => { releaseCreate = resolve })
+  const h = harness({
+    outcomes: [{ kind: 'completed', text: '不应被派发' }],
+    hooks: { create: () => createGate },
+    controlBearer: 'auto-control-secret',
+  })
+  t.after(async () => {
+    releaseCreate?.()
+    await h.dispose()
+  })
+  const todo = await h.addTodo({ title: '排队取消', policy: { permission: 'workspace-write', retry: { max: 0 }, timeoutMs: 60_000 } })
+  await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: Date.now() + 20 } })
+  await h.waitFor(() => h.services.calls.some(call => call.name === 'create'), 'queued run entering create')
+  const queued = (await h.call('/todos')).body.runs[0]
+  assert.equal(queued.status, 'queued')
+
+  const reply = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: todo.id }, headers: { 'x-request-id': 'qqtrace-queued' },
+  })
+  assert.equal(reply.status, 200, JSON.stringify(reply.body))
+  assert.equal(reply.body.ok, true)
+  assert.equal(reply.body.requestId, 'qqtrace-queued')
+  assert.equal(reply.body.result.requestId, 'qqtrace-queued')
+  assert.equal(reply.body.result.status, 'cancelled')
+  assert.equal(reply.body.result.runId, queued.id)
+  assert.equal(reply.body.result.todoId, todo.id)
+  assert.equal(reply.body.result.previousStatus, 'queued')
+  assert.equal(h.services.calls.some(call => call.name === 'cancel'), false, 'queued runs have no session turn to cancel')
+
+  releaseCreate()
+  await delay(40)
+  const after = await h.call('/todos')
+  assert.equal(after.body.runs.length, 1)
+  assert.equal(after.body.runs[0].status, 'cancelled')
+  assert.equal(after.body.schedules[0].state, 'fired', 'the fired schedule record is unchanged')
+  assert.equal(h.services.calls.some(call => call.name === 'prompt'), false, 'cancelled queued run is never prompted')
+  assert.equal(h.services.calls.some(call => call.name === 'cancel'), false)
+})
+
+test('retry-cleared clears only the pending retry marker and leaves the terminal run', async (t) => {
+  const h = harness({ controlBearer: 'auto-control-secret' })
+  t.after(async () => { await h.dispose() })
+  const todo = await h.addTodo({ title: '待重试' })
+  const created = await h.call('/todo-runs', {
+    method: 'POST', body: { op: 'create', todoId: todo.id, launch: 'direct', prompt: '执行' },
+  })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const run = created.body.run
+  const failed = await h.call('/todo-runs', {
+    method: 'POST', body: { op: 'update', id: run.id, patch: { status: 'failed', nextRetryAt: Date.now() + 60_000 } },
+  })
+  assert.equal(failed.status, 200, JSON.stringify(failed.body))
+  assert.equal(typeof failed.body.run.nextRetryAt, 'number')
+
+  const cleared = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: todo.id }, headers: { 'x-request-id': 'qqtrace-retry' },
+  })
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body))
+  assert.equal(cleared.body.ok, true)
+  assert.equal(cleared.body.requestId, 'qqtrace-retry')
+  assert.equal(cleared.body.result.status, 'retry-cleared')
+  assert.equal(cleared.body.result.runId, run.id)
+  assert.equal(cleared.body.result.todoId, todo.id)
+  assert.equal(cleared.body.result.previousStatus, 'failed')
+  assert.equal(h.services.calls.some(call => call.name === 'cancel'), false)
+  const after = await h.call('/todos')
+  assert.equal(after.body.runs[0].status, 'failed')
+  assert.equal('nextRetryAt' in after.body.runs[0], false)
+  assert.equal(after.body.todos[0].stage, 'open', 'clearing a retry does not change the todo stage')
+
+  const repeated = await h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id } })
+  assert.equal(repeated.status, 200)
+  assert.equal(repeated.body.result.status, 'already-terminal')
+  assert.equal(repeated.body.result.runId, run.id)
+  assert.equal(repeated.body.result.previousStatus, 'failed')
+  assert.equal(h.services.calls.some(call => call.name === 'cancel'), false)
+})
+
+test('needs-input cancellation calls session.cancel once and preserves an armed schedule', async (t) => {
+  const h = harness({ controlBearer: 'auto-control-secret' })
+  t.after(async () => { await h.dispose() })
+  const todo = await h.addTodo({ title: '待确认实施' })
+  const at = Date.now() + 60 * 60 * 1000
+  const armed = await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at } })
+  assert.equal(armed.status, 200, JSON.stringify(armed.body))
+  const created = await h.call('/todo-runs', {
+    method: 'POST', body: { op: 'create', todoId: todo.id, launch: 'direct', sessionId: 'session-needs', prompt: '执行' },
+  })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const run = created.body.run
+  const waiting = await h.call('/todo-runs', {
+    method: 'POST', body: { op: 'update', id: run.id, patch: { status: 'needs-input', startedAt: Date.now() } },
+  })
+  assert.equal(waiting.status, 200, JSON.stringify(waiting.body))
+
+  const reply = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: todo.id.slice(0, 8) }, headers: { 'x-request-id': 'qqtrace-needs' },
+  })
+  assert.equal(reply.status, 200, JSON.stringify(reply.body))
+  assert.equal(reply.body.result.status, 'cancelled')
+  assert.equal(reply.body.result.previousStatus, 'needs-input')
+  assert.equal(reply.body.result.runId, run.id)
+  assert.equal(reply.body.result.todoId, todo.id)
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 1)
+  assert.equal(h.services.calls.find(call => call.name === 'cancel').sessionId, 'session-needs')
+
+  const after = await h.call('/todos')
+  assert.equal(after.body.runs[0].status, 'cancelled')
+  const schedule = after.body.schedules.find(row => row.todoId === todo.id)
+  assert.equal(schedule.state, 'armed', 'cancelling the active run does not cancel the schedule')
+  assert.equal(schedule.at, at)
+
+  const repeated = await h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id } })
+  assert.equal(repeated.status, 200)
+  assert.equal(repeated.body.result.status, 'already-terminal')
+  assert.equal(repeated.body.result.previousStatus, 'cancelled')
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 1, 'repeat never calls session.cancel again')
+})
+
+test('session.cancel failure is an explicit failure and leaves the active run untouched', async (t) => {
+  const h = harness({ outcomes: [{ kind: 'hang', tool: false }], controlBearer: 'auto-control-secret' })
+  t.after(async () => { await h.dispose() })
+  const todo = await h.addTodo({ title: '取消失败', policy: { permission: 'workspace-write', retry: { max: 0 }, timeoutMs: 60_000 } })
+  await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: Date.now() + 20 } })
+  const running = await h.waitFor(async () => {
+    const reply = await h.call('/todos')
+    return reply.body.runs[0]?.status === 'running' ? reply.body : undefined
+  }, 'run running')
+  const run = running.runs[0]
+
+  h.services.cancelBehavior = () => new Error('session cancel exploded')
+  const failed = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: todo.id }, headers: { 'x-request-id': 'qqtrace-cancelfail' },
+  })
+  assert.equal(failed.status, 502, JSON.stringify(failed.body))
+  assert.equal(failed.body.ok, false, 'a failed session.cancel must never be wrapped as ok:true')
+  assert.equal(failed.body.error, 'session-cancel-failed')
+  assert.equal(failed.body.requestId, 'qqtrace-cancelfail')
+  assert.equal(failed.body.result.status, 'cancel-failed')
+  assert.equal(failed.body.result.requestId, 'qqtrace-cancelfail')
+  assert.equal(failed.body.result.todoId, todo.id)
+  assert.equal(failed.body.result.runId, run.id)
+  assert.equal(failed.body.result.previousStatus, 'running')
+  assert.equal((await h.call('/todos')).body.runs[0].status, 'running', 'the run stays active after a failed cancel')
+  assert.equal((await h.call('/state')).body.turns[0].status, 'running', 'the task card is not stopped')
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 1)
+  assert.equal(JSON.stringify(failed.body).includes('auto-control-secret'), false)
+  const log = readFileSync(join(h.home, 'storages', 'dispatch-board.host.log'), 'utf8')
+  assert.equal(log.includes('auto-control-secret'), false, 'host log never contains the bearer')
+  assert.equal(log.includes('session cancel exploded'), true, 'host log records the failure cause')
+
+  // A non-throwing but unaccepted cancel is also a failure.
+  h.services.cancelBehavior = () => ({ accepted: false })
+  const refused = await h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id } })
+  assert.equal(refused.status, 502)
+  assert.equal(refused.body.ok, false)
+  assert.equal(refused.body.error, 'session-cancel-failed')
+  assert.equal((await h.call('/todos')).body.runs[0].status, 'running')
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 2)
+
+  h.services.cancelBehavior = undefined
+  const succeeded = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: todo.id }, headers: { 'x-request-id': 'qqtrace-retryok' },
+  })
+  assert.equal(succeeded.status, 200, JSON.stringify(succeeded.body))
+  assert.equal(succeeded.body.ok, true)
+  assert.equal(succeeded.body.result.status, 'cancelled')
+  assert.equal(succeeded.body.result.previousStatus, 'running')
+  assert.equal(succeeded.body.requestId, 'qqtrace-retryok')
+  assert.equal((await h.call('/todos')).body.runs[0].status, 'cancelled')
+  assert.equal((await h.call('/state')).body.turns[0].status, 'stopped')
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 3)
+})
+
+test('multiple active runs are rejected with 409 and nothing is modified', async (t) => {
+  const h = harness({ controlBearer: 'auto-control-secret' })
+  t.after(async () => { await h.dispose() })
+  const todo = await h.addTodo({ title: '双活动' })
+  const first = await h.call('/todo-runs', {
+    method: 'POST', body: { op: 'create', todoId: todo.id, launch: 'direct', prompt: '第一轮' },
+  })
+  assert.equal(first.status, 200)
+  const settled = await h.call('/todo-runs', {
+    method: 'POST', body: { op: 'update', id: first.body.run.id, patch: { status: 'failed', endedAt: Date.now() } },
+  })
+  assert.equal(settled.status, 200)
+  const second = await h.call('/todo-runs', {
+    method: 'POST', body: { op: 'create', todoId: todo.id, launch: 'direct', prompt: '第二轮' },
+  })
+  assert.equal(second.status, 200)
+  // Force a second active row to exist so the invariant breach is exercised.
+  const db = new DatabaseSync(join(h.home, 'storages', 'dispatch-board.db'))
+  const row = db.prepare('SELECT value FROM todo_runs WHERE key = ?').get(first.body.run.id)
+  const value = JSON.parse(row.value)
+  value.status = 'running'
+  value.endedAt = Date.now()
+  value.sessionId = 'session-one'
+  db.prepare('UPDATE todo_runs SET value = ? WHERE key = ?').run(JSON.stringify(value), first.body.run.id)
+  db.close()
+
+  const reply = await h.call('/todo-control', {
+    method: 'POST', body: { op: 'cancel', id: todo.id }, headers: { 'x-request-id': 'qqtrace-multi' },
+  })
+  assert.equal(reply.status, 409, JSON.stringify(reply.body))
+  assert.equal(reply.body.ok, false)
+  assert.equal(reply.body.error, 'multiple-active-runs')
+  assert.equal(reply.body.requestId, 'qqtrace-multi')
+  const after = await h.call('/todos')
+  assert.deepEqual(after.body.runs.map(run => run.status).sort(), ['queued', 'running'])
+  assert.equal(h.services.calls.some(call => call.name === 'cancel'), false, 'no session.cancel for an inconsistent ledger')
+})
+
+test('concurrent cancellation calls session.cancel once and the later call reports already-terminal', async (t) => {
+  const h = harness({ outcomes: [{ kind: 'hang', tool: false }], controlBearer: 'auto-control-secret' })
+  t.after(async () => { await h.dispose() })
+  const todo = await h.addTodo({ title: '并发取消', policy: { permission: 'workspace-write', retry: { max: 0 }, timeoutMs: 60_000 } })
+  await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: Date.now() + 20 } })
+  const running = await h.waitFor(async () => {
+    const reply = await h.call('/todos')
+    return reply.body.runs[0]?.status === 'running' ? reply.body : undefined
+  }, 'run running')
+  const run = running.runs[0]
+  // Hold the first cancellation inside session.cancel so both requests overlap.
+  h.services.cancelBehavior = async () => { await delay(40); return undefined }
+  const [left, right] = await Promise.all([
+    h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id }, headers: { 'x-request-id': 'qqtrace-a' } }),
+    h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id }, headers: { 'x-request-id': 'qqtrace-b' } }),
+  ])
+  assert.equal(left.status, 200)
+  assert.equal(right.status, 200)
+  assert.deepEqual([left.body.result.status, right.body.result.status].sort(), ['already-terminal', 'cancelled'])
+  assert.notEqual(left.body.requestId, right.body.requestId)
+  const cancelled = left.body.result.status === 'cancelled' ? left : right
+  const later = cancelled === left ? right : left
+  assert.equal(cancelled.body.result.runId, run.id)
+  assert.equal(cancelled.body.result.previousStatus, 'running')
+  assert.equal(later.body.result.previousStatus, 'cancelled')
+  assert.equal(later.body.requestId === 'qqtrace-a' || later.body.requestId === 'qqtrace-b', true)
+  assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 1, 'concurrent callers share one session.cancel')
+  const after = await h.call('/todos')
+  assert.equal(after.body.runs[0].status, 'cancelled')
+  const state = await h.call('/state')
+  assert.equal(state.body.threads.length, 1)
+  assert.equal(state.body.turns.length, 1)
+  assert.equal(state.body.turns[0].status, 'stopped')
+})
+
+test('late automatic completion cannot overwrite a cancelled run', async (t) => {
+  for (const outcome of [
+    { kind: 'completed', text: '迟到的成功', delayMs: 90 },
+    { kind: 'error', message: '迟到的失败', delayMs: 90 },
+  ]) {
+    const h = harness({ outcomes: [outcome], controlBearer: 'auto-control-secret' })
+    try {
+      const todo = await h.addTodo({ title: '迟到结果', policy: { permission: 'workspace-write', retry: { max: 2 }, timeoutMs: 60_000 } })
+      await h.call('/todos', { method: 'POST', body: { op: 'schedule', id: todo.id, at: Date.now() + 20 } })
+      const running = await h.waitFor(async () => {
+        const reply = await h.call('/todos')
+        return reply.body.runs[0]?.status === 'running' ? reply.body : undefined
+      }, 'run running')
+      const run = running.runs[0]
+      const reply = await h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: todo.id } })
+      assert.equal(reply.status, 200, JSON.stringify(reply.body))
+      assert.equal(reply.body.result.status, 'cancelled')
+      await delay(160)
+      const after = await h.call('/todos')
+      assert.equal(after.body.runs.length, 1, 'late outcome must not create a retry run')
+      assert.equal(after.body.runs[0].status, 'cancelled', 'late success/failure must not overwrite cancelled')
+      assert.equal('nextRetryAt' in after.body.runs[0], false)
+      assert.equal(h.services.calls.filter(call => call.name === 'cancel').length, 1)
+      const state = await h.call('/state')
+      assert.equal(state.body.turns[0].status, 'stopped')
+      void run
+    } finally {
+      await h.dispose()
+    }
+  }
 })
 
 test('an automatic run that exceeds its timeout is cancelled and fails as timeout without retry', async (t) => {

@@ -110,7 +110,7 @@ test('a todo round trips through add, update, stage, and reopen', async () => {
   const h = harness()
   const empty = await h.call('/todos')
   assert.equal(empty.status, 200)
-  assert.deepEqual(empty.body, { ok: true, api: 1, todos: [], runs: [], schedules: [], auto: { available: false } })
+  assert.deepEqual(empty.body, { ok: true, api: 1, todos: [], runs: [], schedules: [], refinements: [], proposals: [], auto: { available: false } })
 
   const added = await addTodo(h, {
     title: '  第一版标题  ',
@@ -429,4 +429,85 @@ test('the HTTP run-create route never accepts a forged automatic trigger', async
   assert.equal(reply.status, 400)
   assert.match(reply.body.detail, /manual/)
   assert.equal((await h.call('/todos')).body.runs.length, 0)
+})
+
+test('todo rev advances on every write and survives a reread', async () => {
+  const h = harness()
+  const todo = await addTodo(h)
+  assert.equal(todo.rev, 1)
+  const updated = await h.call('/todos', { method: 'POST', body: { op: 'update', id: todo.id, patch: { context: '新上下文' } } })
+  assert.equal(updated.body.todo.rev, 2)
+  const staged = await h.call('/todos', { method: 'POST', body: { op: 'stage', id: todo.id, stage: 'done' } })
+  assert.equal(staged.body.todo.rev, 3)
+  const reopened = await h.call('/todos', { method: 'POST', body: { op: 'stage', id: todo.id, stage: 'open' } })
+  assert.equal(reopened.body.todo.rev, 4)
+  const listed = await h.call('/todos')
+  assert.equal(listed.body.todos[0].rev, 4)
+})
+
+test('a refinement is a separate record; converting it creates one same-thread run', async () => {
+  const h = harness()
+  const todo = await addTodo(h, { workspaceId: 'w1', workspacePath: '/tmp/w1' })
+  const created = await h.call('/todo-refinements', {
+    method: 'POST', body: { op: 'create', todoId: todo.id, prompt: '请细化这个待办' },
+  })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const refinement = created.body.refinement
+  assert.equal(refinement.status, 'active')
+  assert.equal(refinement.baseRev, todo.rev)
+  assert.equal(refinement.brief.goal, todo.goal)
+  assert.equal(refinement.prompt, '请细化这个待办')
+  assert.equal((await h.call('/todos')).body.runs.length, 0, 'refinement creates no TodoRun')
+
+  const second = await h.call('/todo-refinements', {
+    method: 'POST', body: { op: 'create', todoId: todo.id, prompt: '再来一条' },
+  })
+  assert.equal(second.status, 409)
+  assert.equal(second.body.error, 'active-refinement')
+
+  const bound = await h.call('/todo-refinements', {
+    method: 'POST', body: { op: 'update', id: refinement.id, patch: { threadId: 'th1', sessionId: 's1', startTurnId: 'turn1' } },
+  })
+  assert.equal(bound.status, 200)
+  assert.equal(bound.body.refinement.threadId, 'th1')
+
+  const wrong = await h.call('/todo-runs', {
+    method: 'POST',
+    body: { op: 'create', todoId: todo.id, launch: 'refine', prompt: '开始实施', threadId: 'th-other', startTurnId: 'turn2', sessionId: 's1', refinementId: refinement.id },
+  })
+  assert.equal(wrong.status, 400, 'a refine run must keep the refinement thread and session')
+
+  const run = await h.call('/todo-runs', {
+    method: 'POST',
+    body: { op: 'create', todoId: todo.id, launch: 'refine', prompt: '开始实施', threadId: 'th1', startTurnId: 'turn2', sessionId: 's1', refinementId: refinement.id },
+  })
+  assert.equal(run.status, 200, JSON.stringify(run.body))
+  assert.equal(run.body.run.launch, 'refine')
+  assert.equal(run.body.run.refinementId, refinement.id)
+  assert.equal(run.body.run.threadId, 'th1')
+  assert.equal(run.body.run.startTurnId, 'turn2')
+  const after = await h.call('/todos')
+  assert.equal(after.body.refinements[0].status, 'converted')
+  assert.equal(after.body.refinements[0].runId, run.body.run.id)
+  assert.equal(after.body.runs.length, 1)
+
+  const again = await h.call('/todo-refinements', {
+    method: 'POST', body: { op: 'create', todoId: todo.id, prompt: '再来一次' },
+  })
+  assert.equal(again.status, 409)
+  assert.equal(again.body.error, 'active-run')
+})
+
+test('closing a refinement keeps its record and lets a new one start after the run ends', async () => {
+  const h = harness()
+  const todo = await addTodo(h)
+  const first = await h.call('/todo-refinements', { method: 'POST', body: { op: 'create', todoId: todo.id, prompt: '第一轮' } })
+  const closed = await h.call('/todo-refinements', {
+    method: 'POST', body: { op: 'update', id: first.body.refinement.id, patch: { status: 'closed' } },
+  })
+  assert.equal(closed.status, 200)
+  assert.equal(closed.body.refinement.status, 'closed')
+  const again = await h.call('/todo-refinements', { method: 'POST', body: { op: 'create', todoId: todo.id, prompt: '第二轮' } })
+  assert.equal(again.status, 200)
+  assert.equal((await h.call('/todos')).body.refinements.length, 2, 'closed records stay readable')
 })

@@ -121,7 +121,7 @@ test('the tool and skill register with the phase-one contracts', () => {
   assert.equal(tool.name, 'dispatch_todo')
   assert.equal(tool.host, 'independent')
   assert.equal(tool.parameters.type, 'object')
-  assert.deepEqual(tool.parameters.properties.action.enum, ['add', 'list', 'get', 'update', 'complete', 'drop', 'reopen'])
+  assert.deepEqual(tool.parameters.properties.action.enum, ['add', 'list', 'get', 'update', 'propose', 'complete', 'drop', 'reopen'])
   assert.equal(typeof tool.execute, 'function')
   assert.equal(typeof tool.output.render, 'function')
   assert.deepEqual(tool.output.render({}, { text: 'hi' }), [{ type: 'text', text: 'hi' }])
@@ -329,4 +329,102 @@ test('complete, drop, and reopen move stages; an active run blocks closing', asy
   const list = await h.invoke({ action: 'list' })
   const item = list.todos.find(todo => todo.id === b.id)
   assert.equal(item.runStatus, 'queued')
+})
+
+/** Open a refinement for one todo and bind it to the tool's default Session. */
+async function openRefinement(h, todoId, sessionId = 's1') {
+  const created = await h.call('/todo-refinements', { method: 'POST', body: { op: 'create', todoId, prompt: '请细化这个待办' } })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const bound = await h.call('/todo-refinements', {
+    method: 'POST', body: { op: 'update', id: created.body.refinement.id, patch: { sessionId, threadId: `th-${todoId}`, startTurnId: 'turn-1' } },
+  })
+  assert.equal(bound.status, 200, JSON.stringify(bound.body))
+  return bound.body.refinement
+}
+
+test('propose creates a pending brief proposal but never writes the todo', async () => {
+  const h = harness()
+  const added = await h.invoke({ action: 'add', goal: '旧目标', context: '旧上下文' })
+  const todo = (await h.call('/todos')).body.todos[0]
+
+  await assert.rejects(h.invoke({ action: 'propose', id: added.id, goal: '新目标' }), /细化会话/)
+  await openRefinement(h, added.id)
+
+  const out = await h.invoke({ action: 'propose', id: added.id, goal: '新目标', context: null })
+  assert.equal(out.ok, true)
+  assert.equal(out.action, 'propose')
+  assert.equal(typeof out.proposalId, 'string')
+  assert.match(out.text, /确认/)
+  assert.match(out.text, /没有改变/)
+
+  const snap = await h.call('/todos')
+  assert.equal(snap.body.todos[0].goal, '旧目标', 'propose must not touch the todo')
+  assert.equal(snap.body.todos[0].context, '旧上下文')
+  assert.equal(snap.body.proposals.length, 1)
+  const proposal = snap.body.proposals[0]
+  assert.equal(proposal.status, 'pending')
+  assert.equal(proposal.baseRev, todo.rev)
+  assert.equal(proposal.schema, undefined)
+  const byField = Object.fromEntries(proposal.changes.map(change => [change.field, change]))
+  assert.equal(byField.goal.before, '旧目标')
+  assert.equal(byField.goal.after, '新目标')
+  assert.equal(byField.context.before, '旧上下文')
+  assert.equal(byField.context.after, null)
+
+  const decided = await h.call('/todo-proposals', { method: 'POST', body: { op: 'decide', id: proposal.id, accept: true } })
+  assert.equal(decided.status, 200, JSON.stringify(decided.body))
+  assert.equal(decided.body.proposal.status, 'accepted')
+  assert.equal(decided.body.todo.goal, '新目标')
+  assert.equal('context' in decided.body.todo, false, 'null clears an optional field')
+  assert.equal(decided.body.todo.rev, todo.rev + 1)
+  assert.equal(decided.body.proposal.appliedRev, decided.body.todo.rev)
+  assert.match(decided.body.proposal.appliedRev === undefined ? '' : 'ok', /ok/)
+})
+
+test('propose is refused outside its refinement session or with an unknown todo', async () => {
+  const h = harness()
+  const added = await h.invoke({ action: 'add', goal: '一条待办' })
+  await openRefinement(h, added.id, 's1')
+  await assert.rejects(h.invoke({ action: 'propose', id: added.id, goal: 'x' }, { sessionId: 's2', cwd: '/ws/two' }), /细化会话/)
+  await assert.rejects(h.invoke({ action: 'propose', id: 'missing', goal: 'x' }), /细化的是待办/)
+  await assert.rejects(h.invoke({ action: 'propose', id: added.id }), /至少需要一项/)
+})
+
+test('a proposal is stale after the rev moved and a rejection leaves the todo unchanged', async () => {
+  const h = harness()
+  const added = await h.invoke({ action: 'add', goal: '原始目标' })
+  await openRefinement(h, added.id)
+  const first = await h.invoke({ action: 'propose', id: added.id, goal: '提案目标' })
+  // Someone edits the todo while the confirmation card is still pending.
+  await h.invoke({ action: 'update', id: added.id, goal: '手动改过的目标' })
+  const stale = await h.call('/todo-proposals', { method: 'POST', body: { op: 'decide', id: first.proposalId, accept: true } })
+  assert.equal(stale.status, 200)
+  assert.equal(stale.body.stale, true)
+  assert.equal(stale.body.proposal.status, 'stale')
+  assert.equal((await h.call('/todos')).body.todos[0].goal, '手动改过的目标')
+
+  const second = await h.invoke({ action: 'propose', id: added.id, context: '补上下文' })
+  assert.equal(second.ok, true)
+  const rejected = await h.call('/todo-proposals', { method: 'POST', body: { op: 'decide', id: second.proposalId, accept: false } })
+  assert.equal(rejected.status, 200)
+  assert.equal(rejected.body.proposal.status, 'rejected')
+  assert.equal('context' in (await h.call('/todos')).body.todos[0], false)
+})
+
+test('propose can fill a missing workspace but never replaces one already bound', async () => {
+  const h = harness()
+  const added = await h.invoke({ action: 'add', goal: '无空间待办', workspace: null })
+  await openRefinement(h, added.id)
+  const out = await h.invoke({ action: 'propose', id: added.id, workspace: '二号工作区' })
+  const snap = await h.call('/todos')
+  const proposal = snap.body.proposals[0]
+  assert.equal(proposal.status, 'pending')
+  const change = proposal.changes[0]
+  assert.equal(change.field, 'workspace')
+  assert.equal(change.afterWorkspaceId, 'w2')
+  assert.equal(change.afterWorkspacePath, '/ws/two')
+  const decided = await h.call('/todo-proposals', { method: 'POST', body: { op: 'decide', id: out.proposalId, accept: true } })
+  assert.equal(decided.body.todo.workspaceId, 'w2')
+  assert.equal(decided.body.todo.workspacePath, '/ws/two')
+  await assert.rejects(h.invoke({ action: 'propose', id: added.id, workspace: 'w1' }), /已经绑定工作区/)
 })

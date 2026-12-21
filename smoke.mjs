@@ -925,6 +925,8 @@ const registrations = new Map()
 function interpolate(key, params) {
   if (/^(agent|permission)\./.test(key)) return ctx.locale.zh[key]
   const dict = {
+    todoRefineBadge: '细化', todoRefineSwitchedLine: '权限已切换：{from} → {to}',
+    todoRefineContinue: '继续细化', todoRefine: '细化',
     viewArena: 'AI狼人杀',
     panel: '调度台', subtitle: '{workspaces} 个工作区 · {running} 个任务在跑', all: '全部工作区',
     emptyTitle: '还没有派发记录', emptyBody: '在下面输入 # 选会话', composerPlaceholder: '输入 # 选会话',
@@ -1028,6 +1030,11 @@ function interpolate(key, params) {
     workspaceTagNeedsInput: '需要确认', workspaceTagRunning: '运行中', workspaceTagFailed: '异常',
     workspaceTagDone: '已完成', workspaceTagStopped: '已停止', workspaceTagEmpty: '还没有未收纳任务',
     workspaceTagIdle: '无任务',
+    wsGitClean: '干净', wsGitChanges: '{n} 改动', wsGitCleanTitle: '没有未提交改动',
+    wsGitChangesTitle: '未提交改动 {n} 个文件', wsGitDetached: '游离 HEAD', wsGitNoCommit: '暂无提交',
+    wsGitNotRepo: '非 git 目录', wsGitNotRepoTitle: '这个工作区的主目录不是 git 仓库',
+    wsGitMissing: '目录不可用', wsGitMissingTitle: '这个工作区的主目录不存在或不可读',
+    wsGitBranchTitle: '当前分支', wsGitCommitTitle: '最近一次提交',
     wsOrderTitle: '全部 workspace', wsOrderHint: '拖动左侧手柄调整顺序',
     wsOrderManualHint: '手动排序中 · 拖动可继续调整', wsOrderManual: '手动排序',
     wsOrderReset: '恢复默认排序', wsOrderResetHint: '按最近使用与使用频率自动排序', wsOrderDrag: '拖动排序',
@@ -1091,6 +1098,14 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
 // The panel persists through the Host's sqlite-backed domain now, so this
 // double answers the same routes in memory. It also lets the one-shot legacy
 // import run for real, which is what the old-ledger cases below exercise.
+const initialWorkspaceGit = () => ({
+  w1: {
+    state: 'git', branch: 'feat/work-plate', detached: false, changes: 3,
+    commit: { hash: 'a1b2c3d', subject: '补齐工作区工位牌', committedAt: Date.now() - 2 * 60 * 60 * 1000 },
+  },
+  w2: { state: 'non-git' },
+  w3: { state: 'missing' },
+})
 const boardHost = {
   rev: 0,
   importedAt: null,
@@ -1099,10 +1114,16 @@ const boardHost = {
   global: { rev: 0 },
   /** Attached directories per workspace main path; the panel reads this through `/roots`. */
   roots: {},
+  /** Read-only git summaries the panel reads through `/workspace-git`. */
+  workspaceGit: initialWorkspaceGit(),
+  /** One entry per `/workspace-git` read: whether it asked the Host to skip its cache. */
+  workspaceGitReads: [],
   /** Durable todo records and their implementation runs. */
   todos: [],
   todoRuns: [],
   todoSchedules: [],
+  todoRefinements: [],
+  todoProposals: [],
   autoAvailable: true,
   arena: { games: [], events: new Map(), activeGameId: null, lastNew: null, lessons: [], ratings: [] },
   qqRelay: { available: false, enabled: true, failNext: false, posts: [] },
@@ -1112,6 +1133,8 @@ const hostTurns = () => [...boardHost.turns.values()]
 const hostGlobal = () => boardHost.global
 let todoSeq = 0
 let runSeq = 0
+let refineSeq = 0
+let proposalSeq = 0
 function resetBoardHost() {
   boardHost.rev = 0
   boardHost.importedAt = null
@@ -1120,6 +1143,8 @@ function resetBoardHost() {
   boardHost.todos.length = 0
   boardHost.todoRuns.length = 0
   boardHost.todoSchedules.length = 0
+  boardHost.todoRefinements.length = 0
+  boardHost.todoProposals.length = 0
   boardHost.autoAvailable = true
   boardHost.arena.games.length = 0
   boardHost.arena.events.clear()
@@ -1127,6 +1152,8 @@ function resetBoardHost() {
   boardHost.arena.lastNew = null
   boardHost.arena.lessons.length = 0
   boardHost.arena.ratings.length = 0
+  boardHost.workspaceGit = initialWorkspaceGit()
+  boardHost.workspaceGitReads.length = 0
   boardHost.global = { rev: 0 }
 }
 const boardHostState = () => ({
@@ -1168,6 +1195,10 @@ const boardFetch = async (input, init = {}) => {
     boardHost.roots[body.path] = body.roots
     return boardHostReply({ ok: true, api: 1, supported: true, roots: boardHost.roots })
   }
+  if (route === 'workspace-git' && method === 'GET') {
+    boardHost.workspaceGitReads.push(url.searchParams.get('fresh') === '1')
+    return boardHostReply({ ok: true, api: 1, workspaces: boardHost.workspaceGit })
+  }
   if (route === 'state' || route === 'export') return boardHostReply(boardHostState())
   if (route === 'import' && method === 'POST') {
     if (boardHost.importedAt) return boardHostReply({ ok: false, error: 'already-imported' }, 409)
@@ -1205,6 +1236,8 @@ const boardFetch = async (input, init = {}) => {
       todos: boardHost.todos.map(todo => JSON.parse(JSON.stringify(todo))),
       runs: boardHost.todoRuns.map(run => JSON.parse(JSON.stringify(run))),
       schedules: boardHost.todoSchedules.map(schedule => JSON.parse(JSON.stringify(schedule))),
+      refinements: boardHost.todoRefinements.map(item => JSON.parse(JSON.stringify(item))),
+      proposals: boardHost.todoProposals.map(item => JSON.parse(JSON.stringify(item))),
       auto: { available: boardHost.autoAvailable },
     })
   }
@@ -1240,6 +1273,7 @@ const boardFetch = async (input, init = {}) => {
         ...(todoText(body.workspaceId) ? { workspaceId: body.workspaceId.trim() } : {}),
         ...(todoText(body.workspacePath) ? { workspacePath: body.workspacePath.trim() } : {}),
         ...(typeof body.dueAt === 'number' ? { dueAt: body.dueAt } : {}),
+        rev: 1,
       }
       boardHost.todos.unshift(todo)
       return boardHostReply({ ok: true, api: 1, todo })
@@ -1272,6 +1306,7 @@ const boardFetch = async (input, init = {}) => {
         todo.title = todoText(patch.title) ?? todo.goal.split('\n')[0].slice(0, 72)
       }
       todo.updatedAt = Date.now()
+      todo.rev = (todo.rev ?? 0) + 1
       return boardHostReply({ ok: true, api: 1, todo })
     }
     if (body?.op === 'stage') {
@@ -1281,6 +1316,7 @@ const boardFetch = async (input, init = {}) => {
       if (body.stage !== 'open' && active) return boardHostReply({ ok: false, error: 'active-run' }, 409)
       todo.stage = body.stage
       todo.updatedAt = Date.now()
+      todo.rev = (todo.rev ?? 0) + 1
       if (body.stage !== 'open') {
         const schedule = boardHost.todoSchedules.find(item => item.todoId === todo.id)
         if (schedule?.state === 'armed') { schedule.state = 'cancelled'; schedule.updatedAt = Date.now() }
@@ -1341,8 +1377,17 @@ const boardFetch = async (input, init = {}) => {
         ...(body.threadId ? { threadId: body.threadId } : {}),
         ...(body.startTurnId ? { startTurnId: body.startTurnId } : {}),
         ...(body.sessionId ? { sessionId: body.sessionId } : {}),
+        ...(body.refinementId ? { refinementId: body.refinementId } : {}),
       }
       boardHost.todoRuns.unshift(run)
+      if (body.refinementId) {
+        const refinement = boardHost.todoRefinements.find(item => item.id === body.refinementId)
+        if (refinement) {
+          refinement.status = 'converted'
+          refinement.runId = run.id
+          refinement.updatedAt = Date.now()
+        }
+      }
       return boardHostReply({ ok: true, api: 1, run })
     }
     if (body?.op === 'update') {
@@ -1358,6 +1403,99 @@ const boardFetch = async (input, init = {}) => {
         else run[key] = patch[key]
       }
       return boardHostReply({ ok: true, api: 1, run })
+    }
+    return boardHostReply({ ok: false, error: 'bad-op' }, 400)
+  }
+  if (route === 'todo-refinements' && method === 'POST') {
+    if (body?.op === 'create') {
+      const todo = boardHost.todos.find(item => item.id === body.todoId)
+      if (!todo) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      if (todo.stage !== 'open') return boardHostReply({ ok: false, error: 'not-open' }, 409)
+      if (boardHost.todoRuns.some(run => run.todoId === todo.id && ['queued', 'running', 'needs-input'].includes(run.status))) {
+        return boardHostReply({ ok: false, error: 'active-run' }, 409)
+      }
+      if (boardHost.todoRefinements.some(item => item.todoId === todo.id && item.status === 'active')) {
+        return boardHostReply({ ok: false, error: 'active-refinement' }, 409)
+      }
+      const now = Date.now()
+      const refinement = {
+        v: 1,
+        id: `refine-${++refineSeq}`,
+        todoId: todo.id,
+        createdAt: now,
+        updatedAt: now,
+        status: 'active',
+        brief: {
+          title: todo.title,
+          goal: todo.goal,
+          ...(todo.context ? { context: todo.context } : {}),
+          ...(todo.prohibitions ? { prohibitions: todo.prohibitions } : {}),
+          ...(todo.acceptance ? { acceptance: todo.acceptance } : {}),
+          ...(todo.workspaceId ? { workspaceId: todo.workspaceId } : {}),
+          ...(todo.workspacePath ? { workspacePath: todo.workspacePath } : {}),
+        },
+        baseRev: todo.rev ?? 0,
+        prompt: body.prompt,
+      }
+      boardHost.todoRefinements.unshift(refinement)
+      return boardHostReply({ ok: true, api: 1, refinement })
+    }
+    if (body?.op === 'update') {
+      const refinement = boardHost.todoRefinements.find(item => item.id === body.id)
+      if (!refinement) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      const patch = body.patch ?? {}
+      for (const key of ['status', 'threadId', 'sessionId', 'startTurnId', 'runId', 'error']) {
+        if (!Object.hasOwn(patch, key)) continue
+        if (patch[key] === null) delete refinement[key]
+        else refinement[key] = patch[key]
+      }
+      refinement.updatedAt = Date.now()
+      return boardHostReply({ ok: true, api: 1, refinement })
+    }
+    return boardHostReply({ ok: false, error: 'bad-op' }, 400)
+  }
+  if (route === 'todo-proposals' && method === 'POST') {
+    if (body?.op === 'decide') {
+      const proposal = boardHost.todoProposals.find(item => item.id === body.id)
+      if (!proposal) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      if (proposal.status !== 'pending') return boardHostReply({ ok: false, error: 'proposal-settled' }, 409)
+      const now = Date.now()
+      if (body.accept !== true) {
+        proposal.status = 'rejected'
+        proposal.updatedAt = now
+        proposal.decidedAt = now
+        return boardHostReply({ ok: true, api: 1, proposal })
+      }
+      const todo = boardHost.todos.find(item => item.id === proposal.todoId)
+      if (!todo) return boardHostReply({ ok: false, error: 'not-found' }, 404)
+      if ((todo.rev ?? 0) !== proposal.baseRev) {
+        proposal.status = 'stale'
+        proposal.updatedAt = now
+        proposal.decidedAt = now
+        proposal.error = '待办已更新'
+        return boardHostReply({ ok: true, api: 1, proposal, stale: true })
+      }
+      for (const change of proposal.changes ?? []) {
+        if (change.field === 'workspace') {
+          if (todo.workspaceId) continue
+          todo.workspaceId = change.afterWorkspaceId
+          todo.workspacePath = change.afterWorkspacePath
+          continue
+        }
+        if (change.field === 'title' && change.after === null) {
+          todo.title = todo.goal.split('\n')[0].slice(0, 72)
+          continue
+        }
+        if (change.after === null) delete todo[change.field]
+        else todo[change.field] = change.after
+      }
+      todo.updatedAt = now
+      todo.rev = (todo.rev ?? 0) + 1
+      proposal.status = 'accepted'
+      proposal.updatedAt = now
+      proposal.decidedAt = now
+      proposal.appliedRev = todo.rev
+      return boardHostReply({ ok: true, api: 1, todo, proposal })
     }
     return boardHostReply({ ok: false, error: 'bad-op' }, 400)
   }
@@ -1408,6 +1546,42 @@ const boardFetch = async (input, init = {}) => {
       })
     }
     if (method === 'POST' && body?.op === 'new') {
+      const preflightRoutes = new Map()
+      if (Array.isArray(body.seats)) {
+        for (const seat of body.seats) {
+          const key = `${seat.model?.provider ?? ''}/${seat.model?.model ?? ''}/${seat.model?.reasoningEffort ?? ''}`
+          const item = preflightRoutes.get(key) ?? {
+            provider: seat.model?.provider,
+            model: seat.model?.model,
+            reasoningEffort: seat.model?.reasoningEffort,
+            labels: [],
+            ok: true,
+            elapsedMs: 1,
+          }
+          item.labels.push(`${seat.seat} 号席位`)
+          preflightRoutes.set(key, item)
+        }
+      }
+      if (body.god) {
+        const key = `${body.god.provider ?? ''}/${body.god.model ?? ''}/${body.god.reasoningEffort ?? ''}`
+        const item = preflightRoutes.get(key) ?? {
+          provider: body.god.provider,
+          model: body.god.model,
+          reasoningEffort: body.god.reasoningEffort,
+          labels: [],
+          ok: true,
+          elapsedMs: 1,
+        }
+        item.labels.push('上帝 AI')
+        preflightRoutes.set(key, item)
+      }
+      const preflight = body.preflight === true
+        ? {
+            ok: true,
+            timeoutMs: 15000,
+            results: [...preflightRoutes.values()],
+          }
+        : null
       const created = createArena({ seed: 'smoke-arena-seed', seats: body.seats })
       const now = Date.now()
       const game = {
@@ -1423,7 +1597,7 @@ const boardFetch = async (input, init = {}) => {
       arena.events.set(game.id, events)
       arena.activeGameId = game.id
       arena.lastNew = body
-      return boardHostReply({ ok: true, api: 1, game, events })
+      return boardHostReply({ ok: true, api: 1, game, events, ...(preflight === null ? {} : { preflight }) })
     }
     if (method === 'POST' && body?.op === 'delete') {
       const index = arena.games.findIndex(game => game.id === body.id)
@@ -1689,6 +1863,39 @@ expect(Boolean(document.querySelector('.db-badge.is-workspace') || document.quer
 expect(document.querySelectorAll('.db-ws-card').length === 3, 'every workspace should have a card')
 expect(text().includes('点卡片筛选 · 左侧 icon 设派发目标'), 'the hint should explain card filtering and the target icon')
 expect(document.querySelectorAll('[data-db="ws-target-toggle"]').length === 3, 'every workspace card should carry its own target icon')
+// The workspace cards carry a read-only git plate: branch, dirty file count,
+// and the latest commit. Non-git and missing directories degrade quietly, and
+// the plate stays inside the card button so clicking it still filters the feed.
+const wsGitPlate = (id) => document.querySelector(`.db-ws-card[data-workspace-id="${id}"] [data-db="workspace-git"]`)
+await waitFor(() => wsGitPlate('w1') !== null, 'the workspace git plate to load')
+const w1GitPlate = wsGitPlate('w1')
+expect(w1GitPlate.dataset.state === 'git', 'a repository should show the git plate')
+expect(w1GitPlate.textContent.includes('feat/work-plate'), `the plate should show the branch, saw ${w1GitPlate.textContent}`)
+expect(w1GitPlate.textContent.includes('3 改动'), `the plate should show the dirty file count, saw ${w1GitPlate.textContent}`)
+expect(w1GitPlate.textContent.includes('a1b2c3d'), `the plate should show the short hash, saw ${w1GitPlate.textContent}`)
+expect(w1GitPlate.textContent.includes('补齐工作区工位牌'), `the plate should show the commit subject, saw ${w1GitPlate.textContent}`)
+expect(w1GitPlate.textContent.includes('2 小时前'), `the plate should show the relative commit time, saw ${w1GitPlate.textContent}`)
+expect(wsGitPlate('w2')?.dataset.state === 'non-git' && wsGitPlate('w2').textContent.includes('非 git 目录'),
+  'a non-git directory should degrade to one quiet line')
+expect(wsGitPlate('w3')?.dataset.state === 'missing' && wsGitPlate('w3').textContent.includes('目录不可用'),
+  'a missing directory should degrade to one quiet line')
+await click(w1GitPlate)
+expect(document.querySelector('.db-ws-card[data-workspace-id="w1"]').classList.contains('is-selected'),
+  'clicking the git plate should still toggle the workspace filter')
+await click(w1GitPlate)
+expect(document.querySelectorAll('.db-ws-card.is-selected').length === 0, 'clicking the plate again should clear the filter')
+boardHost.workspaceGit.w1 = {
+  state: 'git', branch: 'main', detached: false, changes: 0,
+  commit: { hash: 'd4e5f6a', subject: '整理卡片', committedAt: Date.now() - 30_000 },
+}
+const refreshSessions = [...document.querySelectorAll('button')].find(node => node.textContent === '刷新会话列表')
+expect(Boolean(refreshSessions), 'the header refresh control should exist')
+await click(refreshSessions)
+await waitFor(() => wsGitPlate('w1')?.textContent.includes('d4e5f6a'), 'refresh to update the git plate')
+expect(wsGitPlate('w1').textContent.includes('main') && wsGitPlate('w1').textContent.includes('干净'),
+  `refresh should show the new branch and clean state, saw ${wsGitPlate('w1').textContent}`)
+expect(wsGitPlate('w1').textContent.includes('刚刚'), `refresh should show the new relative time, saw ${wsGitPlate('w1').textContent}`)
+expect(boardHost.workspaceGitReads.includes(true), 'an explicit refresh should ask the Host to skip its cache')
 // With no workspace there is nothing to continue or hand off: the bar shows no
 // control, so the empty continuation picker from the old flow cannot appear.
 expect(!document.querySelector('.db-target-wrap'), 'no target control before a workspace is picked')
@@ -4654,75 +4861,148 @@ await waitFor(() => todoCard(createdTodo.id)?.textContent.includes('修复登录
   'the card should show the edited title')
 todoCardNow = todoCard(createdTodo.id)
 
-// "在派单框预览" backfills the composed prompt and the policy, keeps a chip,
-// and removing the chip turns the same text into an ordinary dispatch.
-await click(todoAction(todoCardNow, 'todo-preview'))
-await waitFor(() => document.querySelector('[data-db="todo-link"]') !== null, 'preview should add the pending todo chip')
-expect(document.querySelector('[data-db="todo-view"]') === null, 'preview should switch to the dispatch view')
-const previewPrompt = composerValue()
-expect(previewPrompt.includes('# 调度台待办：修复登录流程（已修订）'), 'preview should backfill the composed prompt')
-expect(previewPrompt.includes('错误在 src/auth.ts') && previewPrompt.includes('不要改 DSH 源码')
-  && previewPrompt.includes('npm test 全绿，登录回归通过'), 'preview prompt should carry the brief')
-expect(previewPrompt.includes('完成后请在最后一条消息按以下格式汇报：'), 'preview prompt should include the report template')
-expect(document.querySelector('[data-db="todo-link"]').textContent.includes('修复登录流程（已修订）'),
-  'the chip should name the linked todo')
-await click(document.querySelector('[data-db="todo-link"] button'))
-await flush()
-expect(document.querySelector('[data-db="todo-link"]') === null, 'the chip × should drop the todo link')
-
-// Re-preview to link again, then change the prompt and send through the composer.
-await click(document.querySelector('[data-db="view-todo"]'))
-await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo view should come back')
-await click(todoAction(todoCard(createdTodo.id), 'todo-preview'))
-await waitFor(() => document.querySelector('[data-db="todo-link"]') !== null, 're-preview should link the todo again')
-const editedPreviewPrompt = `${composerValue()}\n\n补充：先写回归测试。`
-await typeIntoEditor(composerTextarea(), editedPreviewPrompt)
-await flush()
-expect(composerValue() === editedPreviewPrompt, 'the preview prompt should stay editable')
-
-const callsBeforePreviewSend = calls.length
-const threadsBeforePreview = [...boardHost.threads.values()].length
-const todoBeforePreview = JSON.stringify(boardHost.todos[0])
-await click(todoSendButton())
-await waitFor(() => boardHost.todoRuns.length === 1, 'sending a linked preview should create one run')
-await waitFor(() => boardHost.todoRuns[0].status === 'succeeded', 'the preview run should follow its turn to succeeded')
-const previewRun = boardHost.todoRuns[0]
-expect(previewRun.launch === 'composer' && previewRun.trigger === 'manual', 'a preview send records launch=composer')
-expect(previewRun.prompt === editedPreviewPrompt, 'the run should snapshot the prompt actually sent')
-expect(previewRun.brief.title === '修复登录流程（已修订）' && previewRun.brief.goal === '让登录流程恢复正常',
-  'the run brief should snapshot the todo at launch')
-expect(previewRun.brief.context === '错误在 src/auth.ts，最近改动了 token 校验'
-  && previewRun.brief.prohibitions === '不要改 DSH 源码', 'the brief snapshot should carry context and prohibitions')
-expect(previewRun.policy.model === 'deepseek/deepseek-v4.1-pro' && previewRun.policy.effort === 'high'
-  && previewRun.policy.permission === 'workspace-write' && previewRun.policy.agentPreset === 'standard',
-  'the run policy should record the actual composer controls')
-expect(previewRun.policy.report.enabled === true
-  && previewRun.policy.report.template.id === 'builtin:standard'
-  && previewRun.policy.report.template.version === 1
-  && previewRun.policy.report.template.body.includes('结论：完成 / 部分完成 / 阻塞'),
-  'the run policy should snapshot the whole report template')
-expect(typeof previewRun.threadId === 'string' && typeof previewRun.startTurnId === 'string'
-  && typeof previewRun.sessionId === 'string', 'the run should be bound to its thread, turn, and Session')
-await waitFor(() => [...boardHost.threads.values()].length === threadsBeforePreview + 1,
-  'the preview dispatch thread should reach the debounced ledger write')
-const previewThread = [...boardHost.threads.values()].find(thread => thread.id === previewRun.threadId)
-expect(previewThread?.title === '修复登录流程（已修订）', 'the dispatch card title should be the todo title')
-expect(previewRun.report?.includes('结论：完成') === true, 'the final reply should be saved as the run report snapshot')
-expect(boardHost.todos[0].stage === 'open' && JSON.stringify(boardHost.todos[0]) === todoBeforePreview,
-  'a successful run must not mark the todo done or edit it')
-const previewCalls = calls.slice(callsBeforePreviewSend)
-expect(previewCalls.some(([name, request]) => name === 'selectModel'
+// 「细化」 opens a read-only refinement task card. Its FIRST turn carries the
+// refinement prompt and the full brief; it creates no TodoRun and no status.
+const callsBeforeRefine = calls.length
+const threadsBeforeRefine = [...boardHost.threads.values()].length
+await click(todoAction(todoCardNow, 'todo-refine'))
+await waitFor(() => boardHost.todoRefinements.length === 1, 'refine should create a refinement record')
+await waitFor(() => typeof boardHost.todoRefinements[0]?.threadId === 'string', 'the refinement should bind its task card')
+const refinement = boardHost.todoRefinements[0]
+expect(document.querySelector('[data-db="todo-view"]') === null, 'refine should switch to the dispatch view')
+expect(refinement.status === 'active' && refinement.todoId === createdTodo.id && refinement.baseRev === createdTodo.rev,
+  'the refinement should be active and snapshot the todo rev')
+expect(boardHost.todoRuns.length === 0, 'a refinement must not create a TodoRun')
+const refineCalls = calls.slice(callsBeforeRefine)
+const refinePromptCall = refineCalls.find(([name]) => name === 'prompt')
+expect(Boolean(refinePromptCall), 'the refinement should send its first turn')
+const refineFirstText = refinePromptCall[1].content[0].text
+expect(refineFirstText.includes('# 调度台待办：细化'), 'the first refinement turn carries the refinement prompt')
+expect(refineFirstText.includes('修复登录流程（已修订）') && refineFirstText.includes('让登录流程恢复正常')
+  && refineFirstText.includes('错误在 src/auth.ts') && refineFirstText.includes('不要改 DSH 源码')
+  && refineFirstText.includes('npm test 全绿，登录回归通过'), 'the first refinement turn carries the full brief')
+expect(refineFirstText.includes('不要修改工作区文件') && refineFirstText.includes('dispatch_todo 工具的 propose'),
+  'the refinement prompt states the read-only boundary and the proposal route')
+expect(!refineFirstText.includes('完成后请在最后一条消息按以下格式汇报：'), 'refinement must not ask for an implementation report')
+expect(refineCalls.some(([name, request]) => name === 'create'
+  && request?.workspaceId === 'w1' && request?.agentPreset === 'standard'),
+  'the refinement Session composes with the todo workspace and agent preset')
+expect(refineCalls.some(([name, request]) => name === 'selectModel'
   && request.sessionId === 's-new' && request.provider === 'deepseek'
   && request.model === 'deepseek-v4.1-pro' && request.reasoningEffort === 'high'),
-  'the preview run should apply its model and effort to the Session')
-expect(previewCalls.some(([name, sessionId, line]) => name === 'execute' && sessionId === 's-new'
-  && line === '/permission workspace-write'), 'the preview run should apply its permission preset')
-expect(previewCalls.some(([name, opts]) => name === 'create' && opts?.agentPreset === 'standard'),
-  'a new preview run should compose the Session with its agent preset')
+  'refinement applies the todo model and effort')
+expect(refineCalls.some(([name, sessionId, line]) => name === 'execute' && sessionId === 's-new'
+  && line === '/permission read-only'), 'refinement switches the Session to the native read-only preset')
+await waitFor(() => document.querySelector(`.db-card[data-thread-id="${refinement.threadId}"]`) !== null,
+  'the refinement should render as a task card in the dispatch feed')
+await waitFor(() => document.querySelector('[data-db="refine-implement"]') !== null,
+  'the refinement card should offer 开始实施')
+let refineCard = document.querySelector(`.db-card[data-thread-id="${refinement.threadId}"]`)
+expect(refineCard.querySelector('[data-db="refine-badge"]')?.textContent === '细化', 'the card should be marked 细化')
+expect(refineCard.querySelector('[data-db="refine-bar"]').textContent.includes('修复登录流程（已修订）'),
+  'the refinement card should carry a todo chip')
+await waitFor(() => [...boardHost.threads.values()].length === threadsBeforeRefine + 1,
+  'the refinement task card should reach the debounced ledger write')
+const refineThread = [...boardHost.threads.values()].find(thread => thread.id === refinement.threadId)
+expect(refineThread?.title === '修复登录流程（已修订）' && refineThread?.workspaceId === 'w1',
+  'the refinement card title and workspace come from the todo')
+
+// A later reply is the user's own text: no second prompt envelope is injected.
+await waitFor(() => refineCard.getAttribute('data-status') === 'done', 'the first refinement turn should settle')
+await click([...refineCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+await typeIntoEditor(refineCard.querySelector('.db-reply .db-input'), '先补充一个点：回归测试要覆盖 token 过期')
+const replyPromptCount = calls.filter(([name]) => name === 'prompt').length
+await click([...refineCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+await waitFor(() => calls.filter(([name]) => name === 'prompt').length === replyPromptCount + 1,
+  'a refinement reply should send exactly one prompt')
+const replyCall = calls.filter(([name]) => name === 'prompt').at(-1)
+expect(replyCall[1].content[0].text === '先补充一个点：回归测试要覆盖 token 过期',
+  'a later refinement reply is sent verbatim with no prompt envelope')
+expect(calls.filter(([name]) => name === 'prompt').at(-1)[1].content.some(part => part.type === 'text' && part.text.includes('## 你要做的事')) === false,
+  'the refinement instructions are not injected on later turns')
+await waitFor(() => refineCard.getAttribute('data-status') === 'done', 'the refinement reply turn should settle')
+
+// A pending model proposal renders as a per-field confirm card. Accepting it
+// writes the brief through the Host; the card then disappears.
+const proposalRev = boardHost.todos[0].rev
+boardHost.todoProposals.unshift({
+  v: 1, id: 'proposal-smoke-1', todoId: createdTodo.id, refinementId: refinement.id,
+  sessionId: refinement.sessionId, baseRev: proposalRev, createdAt: Date.now(), updatedAt: Date.now(),
+  status: 'pending',
+  changes: [
+    { field: 'context', before: boardHost.todos[0].context, after: '错误在 src/auth.ts 的 token 刷新分支' },
+    { field: 'acceptance', before: boardHost.todos[0].acceptance, after: 'npm test 全绿，登录回归通过，补 token 过期用例' },
+  ],
+})
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo view should come back with the pending proposal')
+await waitFor(() => todoAction(todoCard(createdTodo.id), 'todo-refine').textContent === '继续细化',
+  'an active refinement should turn the button into 继续细化')
+await click(todoAction(todoCard(createdTodo.id), 'todo-refine'))
+await waitFor(() => document.querySelector('[data-db="todo-proposal"]') !== null,
+  'the pending brief proposal should render as a confirm card on the refinement card')
+refineCard = document.querySelector(`.db-card[data-thread-id="${refinement.threadId}"]`)
+const proposalCard = refineCard.querySelector('[data-db="todo-proposal"]')
+expect(proposalCard.textContent.includes('错误在 src/auth.ts，最近改动了 token 校验')
+  && proposalCard.textContent.includes('错误在 src/auth.ts 的 token 刷新分支'),
+  'the confirm card should show the old value and the proposed value per field')
+expect(proposalCard.querySelectorAll('[data-field]').length === 2, 'the confirm card should list both changed fields')
+expect(proposalCard.textContent.includes('补 token 过期用例'), 'the confirm card should show the proposed acceptance')
+expect(boardHost.todos[0].context === '错误在 src/auth.ts，最近改动了 token 校验',
+  'a pending proposal must not change the todo before confirmation')
+await click(proposalCard.querySelector('[data-db="proposal-accept"]'))
+await waitFor(() => boardHost.todos[0].context === '错误在 src/auth.ts 的 token 刷新分支',
+  'confirming the proposal should write the todo brief through the Host')
+expect(boardHost.todos[0].acceptance === 'npm test 全绿，登录回归通过，补 token 过期用例'
+  && boardHost.todos[0].rev === proposalRev + 1, 'confirmation applies every field and bumps the todo rev')
+expect(boardHost.todoProposals[0].status === 'accepted', 'the accepted proposal stays as the audit record')
+await waitFor(() => document.querySelector('[data-db="todo-proposal"]') === null,
+  'the confirm card should disappear after it is accepted')
+refineCard = document.querySelector(`.db-card[data-thread-id="${refinement.threadId}"]`)
+
+// Saying exactly “实施” in the refinement card is an application command: it
+// switches the live Session to the todo policy and starts one same-thread run.
+expect(document.querySelector('[data-db="refine-implement"]').disabled === false,
+  '开始实施 should be available once the refinement turn settles')
+await click([...refineCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+await typeIntoEditor(refineCard.querySelector('.db-reply .db-input'), '实施')
+const commandsBeforeImplement = calls.length
+await click([...refineCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+await waitFor(() => boardHost.todoRuns.length === 1, 'saying 实施 should create one implementation run')
+await waitFor(() => boardHost.todoRuns[0].status === 'succeeded', 'the converted implementation run should succeed')
+const refineRun = boardHost.todoRuns[0]
+expect(refineRun.launch === 'refine' && refineRun.trigger === 'manual' && refineRun.refinementId === refinement.id,
+  'the same-session run records launch=refine and its refinement id')
+expect(refineRun.threadId === refinement.threadId && refineRun.sessionId === refinement.sessionId
+  && typeof refineRun.startTurnId === 'string', 'the implementation run stays on the refinement thread and Session')
+expect(refineRun.brief.title === '修复登录流程（已修订）' && refineRun.brief.goal === '让登录流程恢复正常',
+  'the same-session run snapshots the todo brief')
+expect(refineRun.brief.context === '错误在 src/auth.ts 的 token 刷新分支'
+  && refineRun.brief.acceptance === 'npm test 全绿，登录回归通过，补 token 过期用例',
+  'the same-session run uses the confirmed brief, not the refinement snapshot')
+expect(refineRun.policy.permission === 'workspace-write' && refineRun.policy.agentPreset === 'standard',
+  'the same-session run uses the todo implementation policy')
+expect(refineRun.report?.includes('结论：完成') === true, 'the converted run stores its report snapshot')
+const implementCalls = calls.slice(commandsBeforeImplement)
+const implementPrompt = implementCalls.find(([name]) => name === 'prompt')
+expect(Boolean(implementPrompt), 'saying 实施 should send the implementation prompt, not the literal word')
+expect(implementPrompt[1].content[0].text.startsWith('# 调度台待办：修复登录流程（已修订）'),
+  'the implementation prompt replaces the literal 实施 command')
+expect(implementPrompt[1].content[0].text.includes('完成后请在最后一条消息按以下格式汇报：'),
+  'the converted implementation run gets the normal report instructions')
+expect(implementCalls.some(([name, sessionId, line]) => name === 'execute' && sessionId === 's-new'
+  && line === '/permission workspace-write'), 'the live Session permission switches to the todo implementation preset')
+await waitFor(() => boardHost.todoRefinements[0].status === 'converted'
+  && boardHost.todoRefinements[0].runId === refineRun.id, 'the refinement record should be marked converted')
+expect(refineCard.querySelector('[data-db="refine-switch"]')?.textContent.includes('权限已切换'),
+  'the card should make the permission switch visible')
+expect(boardHost.todos[0].stage === 'open', 'a refinement-derived implementation run must not mark the todo done')
+const threadsAfterImplement = [...boardHost.threads.values()].filter(thread => thread.id === refineRun.threadId)
+expect(threadsAfterImplement.length === 1, 'the implementation reuses the refinement card instead of adding another')
 
 // Back in the todo view the card derives "implemented" from the successful run.
 await click(document.querySelector('[data-db="view-todo"]'))
-await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo card should be back after the preview run')
+await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo card should be back after the converted run')
 todoCardNow = todoCard(createdTodo.id)
 expect(todoCardNow.getAttribute('data-todo-state') === 'implemented', 'a successful run derives 已实施 while still open')
 expect(todoCardNow.querySelectorAll('.db-todo-run').length === 1, 'the card should list the run history')
@@ -4730,9 +5010,10 @@ expect(todoCardNow.querySelector('.db-todo-run').getAttribute('data-run-status')
   'the run row should show the mapped run status')
 expect(todoCardNow.querySelector('.db-todo-report')?.textContent.includes('结论：完成') === true,
   'the run row should expose the report snapshot')
-expect(todoAction(todoCardNow, 'todo-launch').disabled === true
-  && todoAction(todoCardNow, 'todo-preview').disabled === true,
+expect(todoAction(todoCardNow, 'todo-launch').disabled === true,
   'rerunnable=false should block another implementation after success')
+expect(todoAction(todoCardNow, 'todo-refine').disabled === false,
+  'refinement stays available after a successful implementation')
 expect(todoAction(todoCardNow, 'todo-blocked') !== null, 'the card should say why it is blocked')
 
 // "查看过程" jumps back to the dispatch card (or its Session) that owns the run.
@@ -4761,15 +5042,16 @@ const directRun = boardHost.todoRuns[0]
 expect(directRun.launch === 'direct' && directRun.trigger === 'manual', 'the primary button records launch=direct')
 expect(directRun.prompt.startsWith('# 调度台待办：修复登录流程（已修订）'), 'the direct prompt is the composed todo prompt')
 expect(directRun.prompt.includes('让登录流程恢复正常') && directRun.prompt.includes('补充：先写回归测试。') === false,
-  'the direct prompt uses the full goal, not the edited preview text')
+  'the direct prompt uses the full goal and never an old preview edit')
 expect(directRun.prompt.endsWith(STANDARD_REPORT_TEMPLATE.body), 'the direct prompt ends with the built-in template')
-expect(directRun.brief.context === '错误在 src/auth.ts，最近改动了 token 校验'
-  && directRun.brief.workspaceId === 'w1', 'the direct run snapshots the todo brief')
+expect(directRun.brief.context === '错误在 src/auth.ts 的 token 刷新分支'
+  && directRun.brief.acceptance === 'npm test 全绿，登录回归通过，补 token 过期用例'
+  && directRun.brief.workspaceId === 'w1', 'the direct run snapshots the latest confirmed todo brief')
 expect(directRun.policy.model === 'deepseek/deepseek-v4.1-pro' && directRun.policy.effort === 'high'
   && directRun.policy.permission === 'workspace-write' && directRun.policy.agentPreset === 'standard'
   && directRun.policy.report.enabled === true && directRun.policy.report.template.id === 'builtin:standard',
   'the direct run snapshots every policy field and template')
-expect(directRun.threadId !== previewRun.threadId, 'each implementation gets its own thread')
+expect(directRun.threadId !== refineRun.threadId, 'each implementation gets its own thread')
 await waitFor(() => [...boardHost.threads.values()].length === threadsBeforeDirect + 1,
   'the direct dispatch thread should reach the debounced ledger write')
 expect([...boardHost.threads.values()].length === threadsBeforeDirect + 1, 'the direct run creates a new thread')
@@ -4804,8 +5086,33 @@ let noWorkspaceCard = todoCard(noWorkspaceTodo.id)
 expect(noWorkspaceCard.querySelector('[data-db="todo-workspace"]').className.includes('is-not-ready'), 'it should be marked not ready')
 expect(noWorkspaceCard.querySelector('[data-db="todo-workspace"]').textContent.includes('todoNotReady'),
   'the not-ready label should be rendered')
-expect(todoAction(noWorkspaceCard, 'todo-launch').disabled === true && todoAction(noWorkspaceCard, 'todo-preview').disabled === true,
-  'a todo without a workspace must not start or preview')
+expect(todoAction(noWorkspaceCard, 'todo-launch').disabled === true,
+  'a todo without a workspace must not start implementation')
+expect(todoAction(noWorkspaceCard, 'todo-refine').disabled === false,
+  'a todo without a workspace can still start refinement')
+// The refinement path needs no workspace: no workspaceId on the create call,
+// a plain “未挂工作区” badge, and an explicit no-code prompt boundary.
+const callsBeforeNoWsRefine = calls.length
+await click(todoAction(noWorkspaceCard, 'todo-refine'))
+await waitFor(() => boardHost.todoRefinements.some(item => item.todoId === noWorkspaceTodo.id),
+  'a todo without a workspace should create a refinement record')
+const noWsRefinement = boardHost.todoRefinements.find(item => item.todoId === noWorkspaceTodo.id)
+await waitFor(() => typeof noWsRefinement.threadId === 'string', 'the no-workspace refinement should bind its card')
+const noWsRefineCalls = calls.slice(callsBeforeNoWsRefine)
+const noWsRefineCreate = noWsRefineCalls.find(([name]) => name === 'create')
+expect(Boolean(noWsRefineCreate) && !Object.hasOwn(noWsRefineCreate[1], 'workspaceId'),
+  'a no-workspace refinement must not pass a workspaceId to session.create')
+const noWsRefinePrompt = noWsRefineCalls.find(([name]) => name === 'prompt')
+expect(noWsRefinePrompt[1].content[0].text.includes('没有绑定工作区')
+  && noWsRefinePrompt[1].content[0].text.includes('不要假装读过代码'),
+  'the no-workspace refinement prompt states that no code was read')
+const noWsRefineCard = document.querySelector(`.db-card[data-thread-id="${noWsRefinement.threadId}"]`)
+expect(noWsRefineCard !== null && noWsRefineCard.querySelector('.db-badge.is-unbound') !== null,
+  'the no-workspace refinement card should show the 未挂工作区 badge')
+expect(document.querySelectorAll('[data-db="todo-view"]').length === 0, 'refining should show the dispatch view')
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => todoCard(noWorkspaceTodo.id) !== null, 'the todo view should come back after the no-workspace refinement')
+noWorkspaceCard = todoCard(noWorkspaceTodo.id)
 expect(todoAction(noWorkspaceCard, 'todo-blocked').textContent.includes('todoErrNoWorkspace'),
   'the card should explain that a workspace is required')
 
@@ -5585,6 +5892,8 @@ expect(boardHost.arena.lastNew?.god?.provider === 'openai' && boardHost.arena.la
 expect(boardHost.arena.lastNew?.settings?.timeoutMs === 90000
   && boardHost.arena.lastNew?.settings?.reviewQuota === 1,
   'the setup should send the configured timeout and review quota')
+expect(boardHost.arena.lastNew?.preflight === true,
+  'starting an arena game should request the model connectivity preflight')
 const arenaCachedPrefs = JSON.parse(window.localStorage.getItem('dsh.dispatch-board.arena-prefs.v2') ?? 'null')
 expect(arenaCachedPrefs?.timeoutSec === 90 && Array.isArray(arenaCachedPrefs?.models)
   && arenaCachedPrefs.models.some(model => model.value === 'deepseek/deepseek-v4.1-pro' && model.effort === 'high')

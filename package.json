@@ -63,6 +63,7 @@
     "test:drive": "node test/drive.mjs"
   },
   "dependencies": {
+    "@deepseek-ai/schemastery": "3.20.1",
     "@lexical/history": "0.49.0",
     "@lexical/plain-text": "0.49.0",
     "@lexical/text": "0.49.0",

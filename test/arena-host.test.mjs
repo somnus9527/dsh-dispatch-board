@@ -53,6 +53,7 @@ const GOD_REPLY = {
 
 /** A valid, if unimaginative, reply for whichever prompt this is. */
 function defaultReply(text, call) {
+  if (text.includes('极短的连通性测试')) return 'OK'
   if (call?.isGod) {
     const winnerWolves = /胜方：狼人阵营/.test(text)
     const sideOf = (seat) => {
@@ -412,6 +413,37 @@ test('seats and God models are validated against the live catalog before a game 
   assert.equal(badQuota.status, 400)
   assert.equal(badQuota.body.error, 'bad-settings')
   assert.equal(fake.calls.length, 0)
+})
+
+test('preflight probes each distinct selected route once and blocks the game on a failed probe', async () => {
+  const fake = makeLlm()
+  const h = harness({ llm: fake.llm })
+  const passed = await h.call('/arena', {
+    method: 'POST',
+    body: { op: 'new', preflight: true, seats: arenaSeats(), god: { provider: 'prov-b', model: 'm2' }, settings: { reviewQuota: 0 } },
+  })
+  assert.equal(passed.status, 200, JSON.stringify(passed.body))
+  assert.equal(passed.body.preflight.ok, true)
+  assert.equal(passed.body.preflight.results.length, 2, 'duplicate seat routes are probed once')
+  assert.equal(fake.calls.filter(call => call.userText.includes('极短的连通性测试')).length, 2)
+
+  const broken = makeLlm({
+    handler(text, call) {
+      if (text.includes('极短的连通性测试') && call.provider === 'prov-b') throw new Error('provider offline')
+      return defaultReply(text, call)
+    },
+  })
+  const brokenHost = harness({ llm: broken.llm })
+  const failed = await brokenHost.call('/arena', {
+    method: 'POST',
+    body: { op: 'new', preflight: true, seats: arenaSeats(), god: { provider: 'prov-b', model: 'm2' } },
+  })
+  assert.equal(failed.status, 200, JSON.stringify(failed.body))
+  assert.equal(failed.body.preflight.ok, false)
+  assert.equal(failed.body.game, undefined)
+  assert.equal(failed.body.preflight.results.find(item => item.provider === 'prov-b').ok, false)
+  const empty = await brokenHost.call('/arena')
+  assert.deepEqual(empty.body.games, [])
 })
 
 test('a missing God model defaults to seat 1 and reviewQuota 0 skips the meeting then judges directly', async () => {

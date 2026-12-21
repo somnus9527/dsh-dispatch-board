@@ -14,13 +14,21 @@
  * table, all written inside a transaction.
  */
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, realpathSync, statSync, truncateSync } from 'node:fs'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, truncateSync } from 'node:fs'
 import { dirname, isAbsolute, join, sep } from 'node:path'
 import { homedir } from 'node:os'
+let schemaFactory
+try {
+  schemaFactory = (await import('@deepseek-ai/schemastery')).default
+} catch {
+  // The source checkout test harness does not install DSH's peer dependency;
+  // the packaged Desktop runtime does. Keep a harmless fallback for tests.
+}
 import {
   TODO_DEFAULT_TIMEOUT_MS, TODO_MAX_TIMEOUT_MS, TODO_MIN_TIMEOUT_MS, TODO_RETRY_MAX_LIMIT,
   briefFromTodo, composeTodoPrompt, resolveTodoPolicy,
+  normalizeTodoProposal, normalizeTodoRefinement,
 } from './host/todo.js'
 import {
   TODO_AUTO_TICK_MS, autoRequestId, analyzeTodoAutoTurn, mayAutoRetry,
@@ -34,9 +42,20 @@ import {
   buildArenaPrompt, buildArenaReviewPostPrompt, createArena, nextArenaCall, parseArenaGodReply,
   parseArenaReply, parseArenaReviewPost, ARENA_RULE_SEEDS, summarizeArenaRatings, arenaRulesVersionOf,
 } from './host/arena.js'
+import { createWorkspaceGitReader } from './host/workspace-git.js'
 
 export const name = 'dsh-dispatch-board'
 export const inject = ['connection']
+
+/** Host-owned control configuration. The bearer lives in a protected file, not in the profile YAML. */
+export const Config = schemaFactory === undefined
+  ? { type: 'object', properties: { todoControl: { type: 'object' } } }
+  : schemaFactory.object({
+      todoControl: schemaFactory.object({
+        enabled: schemaFactory.boolean().default(false),
+        bearerFile: schemaFactory.string().default(''),
+      }).default({}),
+    })
 
 /** Route prefix below `/api`; must match the client's request URLs. */
 const API = '/api/dispatch-board'
@@ -250,6 +269,7 @@ function normalizeStoredTodo(raw) {
   out.rerunnable = raw.rerunnable === true
   out.stage = TODO_STAGES.includes(raw.stage) ? raw.stage : 'open'
   out.policy = normalizeStoredTodoPolicy(raw.policy)
+  out.rev = Number.isInteger(raw.rev) && raw.rev >= 0 ? raw.rev : 0
   return out
 }
 
@@ -260,10 +280,10 @@ function normalizeStoredTodoRun(raw) {
   if (typeof raw.todoId !== 'string' || raw.todoId.length === 0) return undefined
   const out = { ...raw, v: 1, id: raw.id, todoId: raw.todoId }
   out.trigger = raw.trigger === 'schedule' || raw.trigger === 'retry' ? raw.trigger : 'manual'
-  out.launch = raw.launch === 'composer' ? 'composer' : 'direct'
+  out.launch = raw.launch === 'composer' ? 'composer' : (raw.launch === 'refine' ? 'refine' : 'direct')
   out.createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now()
   out.status = TODO_RUN_STATUSES.includes(raw.status) ? raw.status : 'queued'
-  for (const field of ['threadId', 'startTurnId', 'sessionId']) {
+  for (const field of ['threadId', 'startTurnId', 'sessionId', 'refinementId']) {
     if (typeof raw[field] !== 'string' || raw[field].length === 0) delete out[field]
   }
   out.brief = isRecord(raw.brief) ? raw.brief : { title: '', goal: '' }
@@ -469,6 +489,53 @@ function hostLog(ctx, message) {
   }
 }
 
+/**
+ * Read one request header from either a WHATWG Request/Headers pair or the
+ * plain request facts DSH's web server hands to authentication providers.
+ * Array-valued credentials are rejected rather than guessed at.
+ */
+function requestHeader(request, name) {
+  const headers = request?.headers
+  if (headers === undefined || headers === null) return ''
+  if (typeof Headers === 'function' && headers instanceof Headers) return headers.get(name) ?? ''
+  const lower = name.toLowerCase()
+  let raw = headers[lower] ?? headers[name]
+  if (raw === undefined) {
+    const key = Object.keys(headers).find(candidate => candidate.toLowerCase() === lower)
+    if (key !== undefined) raw = headers[key]
+  }
+  if (Array.isArray(raw)) return ''
+  return typeof raw === 'string' ? raw : ''
+}
+
+/** Constant-time comparison for the control bearer (never log either side). */
+function secretEquals(actual, expected) {
+  if (typeof actual !== 'string' || typeof expected !== 'string' || expected.length === 0) return false
+  const left = Buffer.from(actual, 'utf8')
+  const right = Buffer.from(expected, 'utf8')
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+/**
+ * The control credential is scoped to exactly one route and method. DSH's
+ * authentication providers see raw request facts, so the scope has to be
+ * enforced here as well as in the handler.
+ */
+function isTodoControlRequest(request) {
+  if (typeof request?.method !== 'string' || request.method.toUpperCase() !== 'POST') return false
+  const rawUrl = typeof request.url === 'string' ? request.url : request.url?.href
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return false
+  let parsed
+  try {
+    parsed = new URL(rawUrl, 'http://dsh.local')
+  } catch {
+    return false
+  }
+  return parsed.pathname === '/api/dispatch-board/todo-control'
+    && parsed.search.length === 0
+    && parsed.hash.length === 0
+}
+
 /** One opened ledger: schema, row accessors, and the transaction seam. */
 function openLedger(file) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
@@ -491,6 +558,8 @@ function openLedger(file) {
     CREATE TABLE IF NOT EXISTS todo_runs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS todo_idempotency (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS todo_schedules (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS todo_refinements (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS todo_proposals (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS arena_games (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS arena_events (game TEXT NOT NULL, seq INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (game, seq));
     CREATE TABLE IF NOT EXISTS arena_memories (game TEXT NOT NULL, seat INTEGER NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (game, seat));
@@ -583,6 +652,12 @@ function openLedger(file) {
     readSchedules: db.prepare('SELECT key, value FROM todo_schedules'),
     readSchedule: db.prepare('SELECT value FROM todo_schedules WHERE key = ?'),
     writeSchedule: db.prepare('INSERT INTO todo_schedules (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+    readRefinements: db.prepare('SELECT key, value FROM todo_refinements'),
+    readRefinement: db.prepare('SELECT value FROM todo_refinements WHERE key = ?'),
+    writeRefinement: db.prepare('INSERT INTO todo_refinements (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+    readProposals: db.prepare('SELECT key, value FROM todo_proposals'),
+    readProposal: db.prepare('SELECT value FROM todo_proposals WHERE key = ?'),
+    writeProposal: db.prepare('INSERT INTO todo_proposals (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
   }
   return { db, upsert, remove, readRows: rows, meta, global, setMeta, count, transaction, allRoots, rootsOf, setRoots, todo }
 }
@@ -596,7 +671,7 @@ const TODO_UPDATE_FIELDS = new Set([
   'dueAt', 'rerunnable', 'policy',
 ])
 const TODO_RUN_CREATE_FIELDS = new Set([
-  'todoId', 'trigger', 'launch', 'brief', 'policy', 'prompt', 'threadId', 'startTurnId', 'sessionId',
+  'todoId', 'trigger', 'launch', 'brief', 'policy', 'prompt', 'threadId', 'startTurnId', 'sessionId', 'refinementId',
 ])
 const TODO_RUN_UPDATE_FIELDS = new Set([
   'status', 'threadId', 'startTurnId', 'sessionId', 'report', 'failure', 'startedAt', 'endedAt',
@@ -660,9 +735,41 @@ function createTodoStore(opened, onBadRecord) {
     return parse(row, normalizeStoredTodoRun, 'todo run', id)
   }
   const activeRunOf = (todoId) => listRuns().find(run => run.todoId === todoId && TODO_ACTIVE_RUN_STATUSES.has(run.status))
+  const latestRunOf = (todoId) => listRuns().find(run => run.todoId === todoId)
+  /** Resolve an exact todo id or one unique prefix; never accept a run/thread id. */
+  const resolveTodoId = (wanted) => {
+    if (typeof wanted !== 'string' || wanted.trim().length === 0) {
+      throw new TodoRequestError('bad-field', 'id is required')
+    }
+    const needle = wanted.trim()
+    const exact = getTodo(needle)
+    if (exact !== undefined) return exact
+    const matches = listTodos().filter(todo => todo.id.startsWith(needle))
+    if (matches.length === 1) return matches[0]
+    if (matches.length > 1) {
+      throw new TodoRequestError('ambiguous-id', `todo id prefix matches ${matches.length} todos`, 409)
+    }
+    throw new TodoRequestError('not-found', `todo ${needle} does not exist`, 404)
+  }
   const listSchedules = () => readAll(stmt.readSchedules, normalizeStoredSchedule, 'todo schedule')
     .sort((left, right) => left.at - right.at)
   const getSchedule = (todoId) => parse(stmt.readSchedule.get(todoId), normalizeStoredSchedule, 'todo schedule', todoId)
+  const listRefinements = () => readAll(stmt.readRefinements, normalizeTodoRefinement, 'todo refinement')
+    .sort((left, right) => right.createdAt - left.createdAt)
+  const getRefinement = (id) => parse(stmt.readRefinement.get(id), normalizeTodoRefinement, 'todo refinement', id)
+  const listProposals = () => readAll(stmt.readProposals, normalizeTodoProposal, 'todo proposal')
+    .sort((left, right) => right.createdAt - left.createdAt)
+  const getProposal = (id) => parse(stmt.readProposal.get(id), normalizeTodoProposal, 'todo proposal', id)
+  const writeRefinement = (record) => {
+    stmt.writeRefinement.run(record.id, JSON.stringify(record))
+    return record
+  }
+  const writeProposal = (record) => {
+    stmt.writeProposal.run(record.id, JSON.stringify(record))
+    return record
+  }
+  const activeRefinementOf = (todoId) => listRefinements()
+    .find(record => record.todoId === todoId && record.status === 'active')
   const writeSchedule = (schedule) => {
     stmt.writeSchedule.run(schedule.todoId, JSON.stringify(schedule))
     return schedule
@@ -825,6 +932,7 @@ function createTodoStore(opened, onBadRecord) {
       rerunnable: input.rerunnable === true,
       stage: input.stage === undefined ? 'open' : input.stage,
       policy: newTodoPolicy(input.policy),
+      rev: 1,
     }
     stmt.writeTodo.run(todo.id, JSON.stringify(todo))
     return todo
@@ -870,6 +978,7 @@ function createTodoStore(opened, onBadRecord) {
       next.title = deriveTodoTitle(next.goal)
     }
     next.updatedAt = Date.now()
+    next.rev = (current.rev ?? 0) + 1
     stmt.writeTodo.run(next.id, JSON.stringify(next))
     // Editing the brief or strategy is a human takeover: a retry queued for
     // the old content no longer matches what the user asked for.
@@ -892,7 +1001,7 @@ function createTodoStore(opened, onBadRecord) {
       }
     }
     const now = Date.now()
-    const next = { ...current, stage, updatedAt: now }
+    const next = { ...current, stage, updatedAt: now, rev: (current.rev ?? 0) + 1 }
     stmt.writeTodo.run(next.id, JSON.stringify(next))
     if (stage !== 'open') {
       const schedule = getSchedule(id)
@@ -911,6 +1020,9 @@ function createTodoStore(opened, onBadRecord) {
     const todoId = todoText(input.todoId, 'todoId', { required: true })
     const todo = getTodo(todoId)
     if (todo === undefined) throw new TodoRequestError('not-found', `待办 ${todoId} 不存在`, 404)
+    if (todo.stage !== 'open') {
+      throw new TodoRequestError('not-open', `待办 ${todoId} 的阶段是 ${todo.stage}，只有 open 才能实施`, 409)
+    }
     const runs = listRuns()
     const active = runs.find(run => run.todoId === todoId && TODO_ACTIVE_RUN_STATUSES.has(run.status))
     if (active !== undefined) {
@@ -922,8 +1034,8 @@ function createTodoStore(opened, onBadRecord) {
     const trigger = input.trigger === undefined ? 'manual' : input.trigger
     if (trigger !== 'manual') throw new TodoRequestError('bad-field', 'trigger must be manual in this phase')
     const launch = input.launch
-    if (launch !== 'direct' && launch !== 'composer') {
-      throw new TodoRequestError('bad-field', 'launch must be direct or composer')
+    if (launch !== 'direct' && launch !== 'composer' && launch !== 'refine') {
+      throw new TodoRequestError('bad-field', 'launch must be direct, composer, or refine')
     }
     if (typeof input.prompt !== 'string') throw new TodoRequestError('bad-field', 'prompt must be a string')
     const bind = {}
@@ -937,6 +1049,29 @@ function createTodoStore(opened, onBadRecord) {
     if (bind.threadId !== undefined && runs.some(run => run.threadId === bind.threadId)) {
       throw new TodoRequestError('thread-taken', `线程 ${bind.threadId} 已绑定另一条待办的实施`, 409)
     }
+    let refinement
+    if (launch === 'refine') {
+      if (typeof input.refinementId !== 'string' || input.refinementId.length === 0) {
+        throw new TodoRequestError('bad-field', 'refine launches need a refinementId')
+      }
+      refinement = getRefinement(input.refinementId)
+      if (refinement === undefined) throw new TodoRequestError('not-found', `细化记录 ${input.refinementId} 不存在`, 404)
+      if (refinement.todoId !== todoId) throw new TodoRequestError('bad-field', 'refinementId belongs to another todo')
+      if (refinement.status !== 'active') {
+        throw new TodoRequestError('refinement-not-active', `细化记录 ${refinement.id} 不是细化中状态`, 409)
+      }
+      if (bind.threadId === undefined || bind.threadId !== refinement.threadId) {
+        throw new TodoRequestError('bad-field', 'refine launch must keep the refinement thread')
+      }
+      if (bind.sessionId === undefined || bind.sessionId !== refinement.sessionId) {
+        throw new TodoRequestError('bad-field', 'refine launch must keep the refinement session')
+      }
+      if (bind.startTurnId === undefined) {
+        throw new TodoRequestError('bad-field', 'refine launch needs the startTurnId of its implementation turn')
+      }
+    } else if (input.refinementId !== undefined) {
+      throw new TodoRequestError('bad-field', 'refinementId is only valid with launch: refine')
+    }
     const run = {
       v: 1,
       id: randomUUID(),
@@ -946,11 +1081,15 @@ function createTodoStore(opened, onBadRecord) {
       createdAt: Date.now(),
       status: 'queued',
       ...bind,
+      ...(refinement === undefined ? {} : { refinementId: refinement.id }),
       brief: briefForRun(input.brief, todo),
       policy: resolvedPolicyForRun(input.policy, todo.policy),
       prompt: input.prompt,
     }
     stmt.writeRun.run(run.id, JSON.stringify(run))
+    if (refinement !== undefined) {
+      writeRefinement({ ...refinement, status: 'converted', updatedAt: Date.now(), runId: run.id })
+    }
     // Starting a manual run cancels a pending automatic retry.
     clearPendingRetry(todoId)
     return run
@@ -987,7 +1126,7 @@ function createTodoStore(opened, onBadRecord) {
       // An automatic run cannot inherit the session default; pin the safe
       // workspace-write preset when the Todo has no explicit permission.
       if (!todo.policy.permission) {
-        todo = { ...todo, policy: { ...todo.policy, permission: 'workspace-write' }, updatedAt: now }
+        todo = { ...todo, policy: { ...todo.policy, permission: 'workspace-write' }, updatedAt: now, rev: (todo.rev ?? 0) + 1 }
         stmt.writeTodo.run(todo.id, JSON.stringify(todo))
       }
       const existing = getSchedule(todoId)
@@ -1169,14 +1308,200 @@ function createTodoStore(opened, onBadRecord) {
     return opened.transaction(transaction)
   }
 
+
+  /** Open one refinement conversation record; it never creates a TodoRun. */
+  const createRefinement = (input) => {
+    if (!isRecord(input)) throw new TodoRequestError('bad-body', 'todo refinement create must be an object')
+    rejectUnknownFields(input, new Set(['todoId', 'prompt']), 'todo refinement create')
+    const todoId = todoText(input.todoId, 'todoId', { required: true })
+    const todo = getTodo(todoId)
+    if (todo === undefined) throw new TodoRequestError('not-found', `待办 ${todoId} 不存在`, 404)
+    if (todo.stage !== 'open') throw new TodoRequestError('not-open', '只有未完成的待办才能细化', 409)
+    if (activeRunOf(todoId) !== undefined) throw new TodoRequestError('active-run', '这条待办有进行中的实施，暂时不能细化', 409)
+    if (activeRefinementOf(todoId) !== undefined) {
+      throw new TodoRequestError('active-refinement', '这条待办已有进行中的细化，继续那条细化会话', 409)
+    }
+    if (typeof input.prompt !== 'string' || input.prompt.trim().length === 0) {
+      throw new TodoRequestError('bad-field', 'prompt must be a non-empty string')
+    }
+    const now = Date.now()
+    const record = {
+      v: 1,
+      id: randomUUID(),
+      todoId,
+      createdAt: now,
+      updatedAt: now,
+      status: 'active',
+      brief: briefFromTodo(todo),
+      baseRev: todo.rev ?? 0,
+      prompt: input.prompt,
+    }
+    return writeRefinement(record)
+  }
+
+  /** Bind a refinement to its thread/session/turn or settle its state. */
+  const updateRefinement = (id, patch) => {
+    if (typeof id !== 'string' || id.length === 0) throw new TodoRequestError('bad-field', 'id is required')
+    if (!isRecord(patch)) throw new TodoRequestError('bad-body', 'todo refinement update patch must be an object')
+    rejectUnknownFields(patch, new Set(['threadId', 'sessionId', 'startTurnId', 'status', 'runId', 'error']), 'todo refinement update')
+    if (Object.keys(patch).length === 0) throw new TodoRequestError('bad-field', 'todo refinement update requires at least one field')
+    const current = getRefinement(id)
+    if (current === undefined) throw new TodoRequestError('not-found', `细化记录 ${id} 不存在`, 404)
+    const next = { ...current }
+    if (Object.hasOwn(patch, 'status')) {
+      if (!['active', 'converted', 'failed', 'closed'].includes(patch.status)) {
+        throw new TodoRequestError('bad-field', 'status must be active, converted, failed, or closed')
+      }
+      next.status = patch.status
+    }
+    for (const field of ['threadId', 'sessionId', 'startTurnId', 'runId', 'error']) {
+      if (!Object.hasOwn(patch, field)) continue
+      if (patch[field] === null) { delete next[field]; continue }
+      if (typeof patch[field] !== 'string' || patch[field].length === 0) {
+        throw new TodoRequestError('bad-field', `${field} must be a non-empty string or null`)
+      }
+      next[field] = patch[field]
+    }
+    next.updatedAt = Date.now()
+    return writeRefinement(next)
+  }
+
+  /** Record one model-proposed brief change; proposals never write the Todo themselves. */
+  const createProposal = (input) => {
+    if (!isRecord(input)) throw new TodoRequestError('bad-body', 'todo proposal create must be an object')
+    rejectUnknownFields(input, new Set(['todoId', 'refinementId', 'sessionId', 'baseRev', 'changes', 'summary']), 'todo proposal create')
+    const todoId = todoText(input.todoId, 'todoId', { required: true })
+    const refinementId = todoText(input.refinementId, 'refinementId', { required: true })
+    const todo = getTodo(todoId)
+    if (todo === undefined) throw new TodoRequestError('not-found', `待办 ${todoId} 不存在`, 404)
+    const refinement = getRefinement(refinementId)
+    if (refinement === undefined || refinement.todoId !== todoId) {
+      throw new TodoRequestError('bad-field', 'refinementId does not belong to this todo')
+    }
+    if (refinement.status !== 'active') {
+      throw new TodoRequestError('refinement-not-active', '只有细化中的会话才能提议修改 brief', 409)
+    }
+    if (input.sessionId !== undefined && input.sessionId !== refinement.sessionId) {
+      throw new TodoRequestError('bad-field', 'sessionId does not match the refinement session')
+    }
+    if (!Number.isInteger(input.baseRev) || input.baseRev < 0) {
+      throw new TodoRequestError('bad-field', 'baseRev must be a non-negative integer')
+    }
+    if (input.baseRev !== (todo.rev ?? 0)) {
+      throw new TodoRequestError('stale-proposal', `待办已更新（当前 rev ${todo.rev ?? 0}，提案基于 rev ${input.baseRev}）；请重新读取最新 brief 后再提议`, 409)
+    }
+    if (!Array.isArray(input.changes) || input.changes.length === 0) {
+      throw new TodoRequestError('bad-field', 'changes must contain at least one field')
+    }
+    const changes = []
+    for (const change of input.changes) {
+      if (!isRecord(change)) throw new TodoRequestError('bad-field', 'each change must be an object')
+      if (!['title', 'goal', 'context', 'prohibitions', 'acceptance', 'workspace'].includes(change.field)) {
+        throw new TodoRequestError('bad-field', `change field ${String(change.field)} is not writable`)
+      }
+      if (!(change.before === null || typeof change.before === 'string')) throw new TodoRequestError('bad-field', 'change.before must be a string or null')
+      if (!(change.after === null || typeof change.after === 'string')) throw new TodoRequestError('bad-field', 'change.after must be a string or null')
+      const out = { field: change.field, before: change.before, after: change.after }
+      if (change.field === 'workspace') {
+        if (typeof change.afterWorkspaceId !== 'string' || change.afterWorkspaceId.length === 0
+          || typeof change.afterWorkspacePath !== 'string' || change.afterWorkspacePath.length === 0) {
+          throw new TodoRequestError('bad-field', 'workspace change needs afterWorkspaceId and afterWorkspacePath')
+        }
+        out.afterWorkspaceId = change.afterWorkspaceId
+        out.afterWorkspacePath = change.afterWorkspacePath
+      }
+      changes.push(out)
+    }
+    const now = Date.now()
+    for (const pending of listProposals()) {
+      if (pending.todoId !== todoId || pending.status !== 'pending') continue
+      writeProposal({ ...pending, status: 'superseded', updatedAt: now, decidedAt: now })
+    }
+    const proposal = {
+      v: 1,
+      id: randomUUID(),
+      todoId,
+      refinementId,
+      ...(typeof refinement.sessionId === 'string' && refinement.sessionId.length > 0 ? { sessionId: refinement.sessionId } : {}),
+      baseRev: todo.rev ?? 0,
+      createdAt: now,
+      updatedAt: now,
+      status: 'pending',
+      changes,
+      ...(typeof input.summary === 'string' && input.summary.trim().length > 0 ? { summary: input.summary.trim() } : {}),
+    }
+    return writeProposal(proposal)
+  }
+
+  /** Apply or dismiss one pending proposal, with a confirm-time version check. */
+  const decideProposal = (id, accept, now = Date.now()) => {
+    if (typeof id !== 'string' || id.length === 0) throw new TodoRequestError('bad-field', 'id is required')
+    const proposal = getProposal(id)
+    if (proposal === undefined) throw new TodoRequestError('not-found', `待办提案 ${id} 不存在`, 404)
+    if (proposal.status !== 'pending') {
+      throw new TodoRequestError('proposal-settled', `这条提案已是 ${proposal.status}，不能重复处理`, 409)
+    }
+    const stale = (message) => {
+      const record = { ...proposal, status: 'stale', updatedAt: now, decidedAt: now, error: message }
+      writeProposal(record)
+      return { proposal: record, stale: true }
+    }
+    if (accept !== true) {
+      const record = { ...proposal, status: 'rejected', updatedAt: now, decidedAt: now }
+      writeProposal(record)
+      return { proposal: record }
+    }
+    const todo = getTodo(proposal.todoId)
+    if (todo === undefined) throw new TodoRequestError('not-found', `待办 ${proposal.todoId} 不存在`, 404)
+    if ((todo.rev ?? 0) !== proposal.baseRev) {
+      return stale(`待办已更新（rev ${todo.rev ?? 0}），提案基于 rev ${proposal.baseRev}，已过期`)
+    }
+    const patch = {}
+    for (const change of proposal.changes) {
+      if (change.field === 'workspace') {
+        if (todo.workspaceId !== undefined) return stale('待办已经绑定工作区，不能再补选')
+        if (typeof change.afterWorkspaceId !== 'string' || typeof change.afterWorkspacePath !== 'string') return stale('工作区提案不完整')
+        patch.workspaceId = change.afterWorkspaceId
+        patch.workspacePath = change.afterWorkspacePath
+        continue
+      }
+      if (change.field === 'goal') {
+        if (typeof change.after !== 'string' || change.after.trim().length === 0) return stale('目标提案不能为空')
+        patch.goal = change.after
+        continue
+      }
+      if (change.field === 'title') {
+        patch.title = change.after === null ? '' : change.after
+        continue
+      }
+      patch[change.field] = change.after === null ? null : change.after
+    }
+    if (Object.keys(patch).length === 0) return stale('提案没有可应用的字段')
+    const updated = updateTodo(proposal.todoId, patch)
+    const accepted = { ...proposal, status: 'accepted', updatedAt: now, decidedAt: now, appliedRev: updated.rev }
+    writeProposal(accepted)
+    return { todo: updated, proposal: accepted }
+  }
+
   return {
-    snapshot: () => ({ todos: listTodos(), runs: listRuns(), schedules: listSchedules() }),
+    snapshot: () => ({
+      todos: listTodos(), runs: listRuns(), schedules: listSchedules(),
+      refinements: listRefinements(), proposals: listProposals(),
+    }),
     listTodos,
     listRuns,
     listSchedules,
+    activeRunOf,
+    latestRunOf,
+    clearPendingRetry,
+    resolveTodoId,
+    listRefinements,
+    listProposals,
     getTodo,
     getRun,
     getSchedule,
+    getRefinement,
+    getProposal,
     addTodo,
     updateTodo,
     stageTodo,
@@ -1187,6 +1512,10 @@ function createTodoStore(opened, onBadRecord) {
     claimRetryRun,
     createRun,
     updateRun,
+    createRefinement,
+    updateRefinement,
+    createProposal,
+    decideProposal,
     findIdempotent,
     addTodoIdempotent,
   }
@@ -1198,7 +1527,7 @@ const TODO_TOOL_NAME = 'dispatch_todo'
 const TODO_SKILL_NAME = 'dispatch-todo'
 /** Rows `list` returns before it summarises the rest. */
 const TODO_LIST_LIMIT = 20
-const TODO_TOOL_ACTIONS = ['add', 'list', 'get', 'update', 'complete', 'drop', 'reopen']
+const TODO_TOOL_ACTIONS = ['add', 'list', 'get', 'update', 'propose', 'complete', 'drop', 'reopen']
 const TODO_TOOL_FIELDS = [
   'action', 'id', 'title', 'goal', 'context', 'prohibitions', 'acceptance', 'workspace',
   'dueAt', 'rerunnable', 'report', 'stage',
@@ -1208,6 +1537,7 @@ const TODO_TOOL_FIELDS_BY_ACTION = {
   list: ['stage'],
   get: ['id'],
   update: ['id', 'title', 'goal', 'context', 'prohibitions', 'acceptance', 'workspace', 'dueAt', 'rerunnable', 'report'],
+  propose: ['id', 'title', 'goal', 'context', 'prohibitions', 'acceptance', 'workspace'],
   complete: ['id'],
   drop: ['id'],
   reopen: ['id'],
@@ -1222,7 +1552,7 @@ const TODO_TOOL_PARAMETERS = {
     action: {
       type: 'string',
       enum: TODO_TOOL_ACTIONS,
-      description: 'The operation: add a brief, list/get todos, update content, or complete/drop/reopen.',
+      description: 'The operation: add a brief, list/get todos, update content, propose a brief change from a refinement session, or complete/drop/reopen.',
     },
     id: {
       type: 'string',
@@ -1284,6 +1614,7 @@ const TODO_TOOL_OUTPUT = {
     title: { type: 'string' },
     workspaceId: { type: 'string' },
     ready: { type: 'boolean' },
+    proposalId: { type: 'string' },
     stage: { type: 'string' },
     total: { type: 'number' },
     todos: { type: 'array' },
@@ -1472,6 +1803,20 @@ function validateTodoToolArgs(args) {
   const id = textArg('id', { required: true, nonEmpty: true })
   if (action === 'get') return { action, id }
   if (action === 'complete' || action === 'drop' || action === 'reopen') return { action, id }
+  if (action === 'propose') {
+    const propose = {
+      action,
+      id,
+      ...fieldIfOwn(args, 'title', { allowNull: true, text: true }),
+      ...fieldIfOwn(args, 'goal', { text: true }),
+      ...fieldIfOwn(args, 'context', { allowNull: true, text: true }),
+      ...fieldIfOwn(args, 'prohibitions', { allowNull: true, text: true }),
+      ...fieldIfOwn(args, 'acceptance', { allowNull: true, text: true }),
+      ...fieldIfOwn(args, 'workspace', { allowNull: true, text: true }),
+    }
+    if (Object.keys(propose).length <= 2) throw new Error('propose 至少需要一项要改的字段')
+    return propose
+  }
   const update = {
     action,
     id,
@@ -1604,6 +1949,75 @@ function createTodoTool(storeOf, ctx) {
         text: `${reused ? '已存在同一次调用的待办，未重复创建：' : '已记到调度台待办：'}「${todo.title}」，id=${todo.id}，${workspaceNote}。`,
       }
     }
+    if (input.action === 'propose') {
+      const sessionId = typeof exec?.agent?.session?.id === 'string' && exec.agent.session.id.length > 0
+        ? exec.agent.session.id
+        : undefined
+      if (sessionId === undefined) throw new Error('propose 只能在待办细化会话里调用')
+      const { refinements, todos } = store.snapshot()
+      const refinement = refinements.find(record => record.sessionId === sessionId && record.status === 'active')
+      if (refinement === undefined) throw new Error('当前会话不是未结束的待办细化会话，不能提议修改待办')
+      if (refinement.todoId !== input.id) throw new Error(`当前细化的是待办 ${refinement.todoId}，不能修改待办 ${input.id}`)
+      const todo = todos.find(item => item.id === refinement.todoId)
+      if (todo === undefined) throw new Error('待办不存在')
+      if (input.goal !== undefined && (typeof input.goal !== 'string' || input.goal.trim().length === 0)) {
+        throw new Error('goal 不能为空')
+      }
+      const rows = await readWorkspaceRows(ctx)
+      const changes = []
+      const finalGoal = input.goal === undefined ? todo.goal : input.goal.trim()
+      for (const field of ['title', 'goal', 'context', 'prohibitions', 'acceptance']) {
+        if (field === 'goal' && input.goal === undefined) continue
+        if (field === 'title' && input.title === undefined && input.goal === undefined) continue
+        let after
+        if (field === 'goal') {
+          after = finalGoal
+        } else if (field === 'title') {
+          if (input.title === undefined) {
+            // A derived title follows a changed goal, just like updateTodo does.
+            if (todo.title !== deriveTodoTitle(todo.goal)) continue
+            after = deriveTodoTitle(finalGoal)
+          } else {
+            const titled = typeof input.title === 'string' ? input.title.trim() : ''
+            after = titled.length > 0 ? titled : deriveTodoTitle(finalGoal)
+          }
+        } else {
+          const value = input[field]
+          after = value === null ? null : (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null)
+        }
+        const before = typeof todo[field] === 'string' && todo[field].length > 0 ? todo[field] : null
+        if (before !== after) changes.push({ field, before, after })
+      }
+      if (Object.hasOwn(input, 'workspace')) {
+        if (todo.workspaceId !== undefined) throw new Error('这条待办已经绑定工作区；细化提案只能补选缺失的工作区')
+        if (input.workspace === null) throw new Error('细化提案不能清空工作区')
+        const row = resolveWorkspaceRow(rows, input.workspace)
+        changes.push({
+          field: 'workspace',
+          before: null,
+          after: row.title.length > 0 ? row.title : row.workspaceId,
+          afterWorkspaceId: row.workspaceId,
+          afterWorkspacePath: row.path,
+        })
+      }
+      if (changes.length === 0) throw new Error('没有字段发生变化；只在确实要改 brief 时调用 propose')
+      const proposal = store.createProposal({
+        todoId: todo.id,
+        refinementId: refinement.id,
+        sessionId,
+        baseRev: todo.rev ?? 0,
+        changes,
+      })
+      const fields = changes.map(change => change.field).join('、')
+      return {
+        ok: true,
+        action: 'propose',
+        id: todo.id,
+        title: todo.title,
+        proposalId: proposal.id,
+        text: `已提交待办 brief 的修改提案（字段：${fields}）。用户会在细化会话的确认卡上确认或忽略；确认之前待办没有改变，不要声称已经改好。`,
+      }
+    }
     if (input.action === 'update') {
       const rows = await readWorkspaceRows(ctx)
       const patch = {}
@@ -1652,7 +2066,7 @@ function createTodoTool(storeOf, ctx) {
   }
   return {
     name: TODO_TOOL_NAME,
-    description: '管理调度台（dsh-dispatch-board）的持久待办清单：添加跨会话保存、之后可在调度台面板「实施」的任务简报，或查看、更新、完成、放弃、恢复已有待办。只在用户明确要求管理调度台待办（如「记到待办 / 收件箱 / 以后做」）时调用。收到「记到待办」时先结合上下文和引用文本归纳一份草案，用一条消息向用户确认，确认后再调用 add；用户明确说「直接记 / 不用确认」时除外。不要用它记录当前会话的任务计划——那是原生 todo_write。本工具只管理待办本身，不执行任务，不接收模型、权限、预设或报告模板。',
+    description: '管理调度台（dsh-dispatch-board）的持久待办清单：添加跨会话保存、之后可在调度台面板「实施」的任务简报，或查看、更新、完成、放弃、恢复已有待办。在待办细化会话里用 propose 提交 brief 修改提案：不会直接写入，等用户在确认卡确认。只在用户明确要求管理调度台待办（如「记到待办 / 收件箱 / 以后做」）或正处于细化会话时调用。收到「记到待办」时先结合上下文和引用文本归纳一份草案，用一条消息向用户确认，确认后再调用 add；用户明确说「直接记 / 不用确认」时除外。不要用它记录当前会话的任务计划——那是原生 todo_write。本工具只管理待办本身，不执行任务，不接收模型、权限、预设或报告模板。',
     parameters: TODO_TOOL_PARAMETERS,
     host: 'independent',
     output: {
@@ -1709,6 +2123,13 @@ const TODO_SKILL_CONTENT = `调度台待办（dispatch-todo）是跨会话持久
 - 修改：\`update\`（至少给一项；可空字段传空字符串或 \`null\` 清除，\`workspace: null\` 清空工作区）。更改已有待办内容前，同样先把改动后的草案让用户确认。
 - 阶段：\`complete\` / \`drop\` / \`reopen\`。只有用户明确要求时才改阶段；实施成功也不会自动把待办标成 done。
 - 同一次工具调用重试（同一个 callId）不会新增第二条待办。
+
+## 细化会话里的 propose
+
+- 当调度台待办开启了「细化」会话时，模型可以调用 \`dispatch_todo\` 的 \`propose\` 动作提交 brief 修改提案：传 \`id\` 和要改的 \`title\` / \`goal\` / \`context\` / \`prohibitions\` / \`acceptance\` / \`workspace\`。
+- propose 只创建 pending 提案，不改待办；用户在细化会话里的确认卡点确认后，Host 才写入并记录。确认前不要声称已经改好。
+- \`workspace\` 只能在待办还没有工作区时补选，必须传注册表里的 id、标题或路径；不能清空。
+- 不要用 \`update\` 绕过确认；\`update\` 仍只在用户明确要求改待办时用。
 `
 
 
@@ -1986,6 +2407,9 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
   const recordSuccess = async (run, analysis) => {
     const store = getStore()
     if (!store) return
+    const current = store.getRun(run.id)
+    if (!current || !TODO_ACTIVE_RUN_STATUSES.has(current.status)) return
+    run = current
     const endedAt = analysis.endedAt ?? Date.now()
     try {
       store.updateRun(run.id, {
@@ -2033,6 +2457,9 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
   const recordFailure = async (run, failure, extra = {}) => {
     const store = getStore()
     if (!store) return
+    const current = store.getRun(run.id)
+    if (!current || !TODO_ACTIVE_RUN_STATUSES.has(current.status)) return
+    run = current
     const endedAt = extra.endedAt ?? Date.now()
     try {
       store.updateRun(run.id, {
@@ -2060,6 +2487,9 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
   const recordCancelled = async (run, analysis) => {
     const store = getStore()
     if (!store) return
+    const current = store.getRun(run.id)
+    if (!current || !TODO_ACTIVE_RUN_STATUSES.has(current.status)) return
+    run = current
     const endedAt = analysis?.endedAt ?? Date.now()
     try {
       store.updateRun(run.id, {
@@ -2157,6 +2587,12 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
   const startDispatch = async (runId, signal) => {
     let run = getStore().getRun(runId)
     if (!run || run.status !== 'queued' || !['schedule', 'retry'].includes(run.trigger)) return
+    // A controlled cancellation aborts this start and flips the run out of
+    // `queued`; never dispatch or mark running after that happened.
+    const stillQueued = () => {
+      const current = getStore()?.getRun(runId)
+      return !signal.aborted && current !== undefined && current.status === 'queued'
+    }
     let ensured
     try {
       ensured = await ensureSession(run, signal)
@@ -2165,7 +2601,7 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
       await failFromError(run, error)
       return
     }
-    if (signal.aborted) return
+    if (!stillQueued()) return
     run = ensured.run
     const agent = ensured.agent
     try {
@@ -2175,7 +2611,9 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
       await failFromError(run, error, { kind: 'dispatch' })
       return
     }
+    if (!stillQueued()) return
     run = ensureAutoCard(run, agent.id, agent)
+    if (!stillQueued()) return
     try {
       await scope.sessionController.prompt({
         sessionId: agent.id,
@@ -2188,7 +2626,12 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
       await failFromError(run, error, { kind: 'dispatch' })
       return
     }
-    if (signal.aborted) return
+    if (!stillQueued()) {
+      // The prompt may already have reached the Session before cancellation
+      // won the race. Stop that turn without ever marking the run running.
+      await cancelQuietly(run.sessionId)
+      return
+    }
     try {
       getStore().updateRun(run.id, { status: 'running', startedAt: Date.now() })
     } catch (error) {
@@ -2365,6 +2808,121 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
     void task
   }
 
+  /**
+   * Controlled cancellation used by the local mac-read bearer route.  The
+   * caller supplies only a todo id; this function resolves the one active run,
+   * asks the real Session controller to stop it, then closes the run through
+   * the same card/guard cleanup as the normal runner.  It never touches the
+   * todo, its schedule, or any thread/turn/history rows directly.
+   */
+  const cancelTodoNow = async (wanted) => {
+    const store = getStore()
+    if (!store) throw new TodoRequestError('storage-unavailable', 'ledger is unavailable', 503)
+    const todo = store.resolveTodoId(wanted)
+    const runs = store.listRuns().filter(run => run.todoId === todo.id)
+    const actives = runs.filter(run => TODO_ACTIVE_RUN_STATUSES.has(run.status))
+    if (actives.length > 1) {
+      throw new TodoRequestError('multiple-active-runs', `待办 ${todo.id} 同时存在 ${actives.length} 条活动实施，拒绝取消`, 409)
+    }
+    const active = actives[0]
+    const pendingRetry = runs.find(run => typeof run.nextRetryAt === 'number')
+    const terminalResult = (runId) => {
+      const settled = runId === undefined ? undefined : store.getRun(runId)
+      if (settled !== undefined) {
+        return {
+          status: 'already-terminal',
+          todoId: todo.id,
+          runId: settled.id,
+          previousStatus: settled.status,
+        }
+      }
+      const latest = store.latestRunOf(todo.id)
+      return {
+        status: latest === undefined ? 'no-active-run' : 'already-terminal',
+        todoId: todo.id,
+        ...(latest === undefined ? {} : { runId: latest.id, previousStatus: latest.status }),
+      }
+    }
+    if (active === undefined) {
+      if (pendingRetry !== undefined) {
+        store.clearPendingRetry(todo.id)
+        return {
+          status: 'retry-cleared',
+          todoId: todo.id,
+          runId: pendingRetry.id,
+          previousStatus: pendingRetry.status,
+        }
+      }
+      return terminalResult()
+    }
+
+    const requestRunId = active.id
+    if (active.status === 'queued') {
+      // A queued run has not been dispatched yet. Stop its starter first and
+      // close the run; no Session turn exists to cancel.
+      try { aborts.get(requestRunId)?.abort() } catch { /* best effort */ }
+      const current = store.getRun(requestRunId)
+      if (current === undefined || !TODO_ACTIVE_RUN_STATUSES.has(current.status)) {
+        return terminalResult(requestRunId)
+      }
+      await recordCancelled(current, { endedAt: Date.now() })
+      store.clearPendingRetry(todo.id)
+      const settled = store.getRun(requestRunId)
+      if (settled?.status === 'cancelled') {
+        return { status: 'cancelled', todoId: todo.id, runId: requestRunId, previousStatus: active.status }
+      }
+      return terminalResult(requestRunId)
+    }
+    if (typeof active.sessionId === 'string' && active.sessionId.length > 0) {
+      let accepted = false
+      try {
+        const answer = await scope.sessionController.cancel({ sessionId: active.sessionId })
+        accepted = answer?.accepted === true
+        if (!accepted) safeLog(`control cancel was not accepted for ${requestRunId}`)
+      } catch (error) {
+        safeLog(`control cancel failed for ${requestRunId}: ${error?.message ?? error}`)
+        accepted = false
+      }
+      if (!accepted) {
+        const now = store.getRun(requestRunId)
+        // The run may have finished on its own while cancel was in flight;
+        // report that terminal outcome instead of inventing a cancelled one.
+        if (now === undefined || !TODO_ACTIVE_RUN_STATUSES.has(now.status)) {
+          return terminalResult(requestRunId)
+        }
+        return {
+          status: 'cancel-failed',
+          todoId: todo.id,
+          runId: requestRunId,
+          previousStatus: now.status,
+          error: 'session.cancel failed',
+        }
+      }
+    }
+    // Stop the local watcher too. It may otherwise race the final write after
+    // the Session controller has acknowledged cancellation.
+    try { aborts.get(requestRunId)?.abort() } catch { /* best effort */ }
+    const current = store.getRun(requestRunId)
+    if (current !== undefined && TODO_ACTIVE_RUN_STATUSES.has(current.status)) {
+      await recordCancelled(current, { endedAt: Date.now() })
+    }
+    store.clearPendingRetry(todo.id)
+    const settled = store.getRun(requestRunId)
+    if (settled?.status === 'cancelled') {
+      return { status: 'cancelled', todoId: todo.id, runId: requestRunId, previousStatus: active.status }
+    }
+    return terminalResult(requestRunId)
+  }
+
+  // Concurrent control requests share one serialized cancellation pipeline,
+  // so a run can only be cancelled (and session.cancel called) once.
+  let cancelQueue = Promise.resolve()
+  const cancelTodo = (wanted) => {
+    const task = cancelQueue.then(() => cancelTodoNow(wanted))
+    cancelQueue = task.then(() => undefined, () => undefined)
+    return task
+  }
+
   const recoverActiveRuns = async () => {
     if (stopped) return
     const store = getStore()
@@ -2453,6 +3011,7 @@ function createTodoAutoRunner({ scope, ledger, getStore, log }) {
     stop,
     tick,
     recoverActiveRuns,
+    cancelTodo,
     available: () => !stopped,
   }
 }
@@ -2804,7 +3363,7 @@ function activeArenaGameId(games) {
     ?? games[0]?.id ?? null
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   hostLog(ctx, `apply: connection=${typeof ctx.connection?.fetch?.register}`)
   let ledger
   let todoStore
@@ -2887,6 +3446,60 @@ export function apply(ctx) {
       }
     },
     }), `dispatch-board: route ${path}`)
+  }
+
+  /**
+   * The mac-read worker is not a browser and cannot present DSH's signed
+   * Cookie.  Register one narrowly scoped bearer verifier for the control
+   * route.  The token is deliberately supplied out-of-band (environment or
+   * service manager), never generated or persisted by the plugin.  A missing
+   * token means the route remains unreachable with a 401.
+   */
+  const controlConfig = isRecord(config?.todoControl) ? config.todoControl : {}
+  const controlBearerFile = typeof controlConfig.bearerFile === 'string'
+    ? controlConfig.bearerFile.trim()
+    : ''
+  let controlBearer = ''
+  if (controlConfig.enabled === true && controlBearerFile.length > 0) {
+    try {
+      controlBearer = readFileSync(controlBearerFile, 'utf8').trim()
+    } catch (error) {
+      hostLog(ctx, `todo control bearer file unavailable: ${error?.message ?? error}`)
+    }
+  }
+  if (controlBearer.length > 0) {
+    // `connection.authentication` is a nested service with its own inject
+    // requirement. Reading it from this fiber throws "cannot get property
+    // connection.authentication without inject" and aborts `apply`. Wait for
+    // it in a child fiber instead, so a Host without that optional service
+    // still gets the ledger routes.
+    ctx.inject(['connection', 'connection.authentication'], (controlCtx) => {
+      const connection = controlCtx.connection
+      if (typeof connection?.createPeer !== 'function'
+        || typeof connection.authentication?.register !== 'function') {
+        hostLog(controlCtx, 'todo control bearer: authentication service unavailable')
+        return
+      }
+      const controlPeer = connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })
+      const expectedAuthorization = `Bearer ${controlBearer}`
+      const unregister = connection.authentication.register({
+        authenticate: (request) => {
+          // Only the exact POST control route may use this credential. Other
+          // methods, paths, and query-bearing URLs fall through to the normal
+          // browser/cookie providers and are rejected when they lack one.
+          if (!isTodoControlRequest(request)) return undefined
+          if (!secretEquals(requestHeader(request, 'authorization'), expectedAuthorization)) return undefined
+          return controlPeer
+        },
+      })
+      controlCtx.effect(() => async () => {
+        try { await unregister?.() } catch { /* already disposed */ }
+        try { await controlPeer?.dispose?.() } catch { /* already disposed */ }
+      }, 'dispatch-board: control bearer')
+      hostLog(controlCtx, 'todo control bearer: registered')
+    })
+  } else {
+    hostLog(ctx, 'todo control bearer: not configured')
   }
 
   route('/health', ['GET'], async () => json({ ok: true, api: API_VERSION }))
@@ -2984,6 +3597,98 @@ export function apply(ctx) {
     throw new TodoRequestError('bad-op', 'op must be create or update')
   }))
 
+  // Local-only control surface.  It intentionally exposes exactly one
+  // operation: cancel the current active run selected by todo id/prefix.
+  // Authentication happens in ConnectionAuthentication before this handler;
+  // this route never accepts run/thread/turn ids or an armed schedule action.
+  route('/todo-control', ['POST'], async (request) => {
+    const requestId = (() => {
+      const supplied = requestHeader(request, 'x-request-id').trim()
+      return supplied.length > 0 && supplied.length <= 128 ? supplied : randomUUID()
+    })()
+    if (controlBearer.length === 0
+      || !secretEquals(requestHeader(request, 'authorization'), `Bearer ${controlBearer}`)) {
+      hostLog(ctx, `todo control ${requestId} unauthorized`)
+      return json({ ok: false, error: 'unauthorized', requestId, api: API_VERSION }, 401)
+    }
+    try {
+      const body = await readTodoBody(request)
+      if (body.op !== 'cancel') throw new TodoRequestError('bad-op', 'op must be cancel')
+      const extra = Object.keys(body).filter(key => !['op', 'id'].includes(key))
+      if (extra.length > 0) throw new TodoRequestError('bad-field', `todo control: unknown field "${extra[0]}"`)
+      if (typeof body.id !== 'string' || body.id.trim().length === 0) {
+        throw new TodoRequestError('bad-field', 'id is required')
+      }
+      if (autoRunner === null || typeof autoRunner.cancelTodo !== 'function') {
+        throw new TodoRequestError('runner-unavailable', 'todo automation is unavailable', 503)
+      }
+      const result = await autoRunner.cancelTodo(body.id)
+      if (result?.status === 'cancel-failed') {
+        hostLog(ctx, `todo control ${requestId} failed: session-cancel-failed`)
+        return json({
+          ok: false,
+          error: 'session-cancel-failed',
+          detail: 'session.cancel failed',
+          requestId,
+          result: { ...result, requestId },
+          api: API_VERSION,
+        }, 502)
+      }
+      return json({ ok: true, api: API_VERSION, requestId, result: { ...result, requestId } })
+    } catch (error) {
+      if (error instanceof TodoRequestError) {
+        hostLog(ctx, `todo control ${requestId} rejected: ${error.code}`)
+        return json({
+          ok: false,
+          error: error.code,
+          detail: error.message,
+          requestId,
+          api: API_VERSION,
+        }, error.status)
+      }
+      hostLog(ctx, `todo control ${requestId} failed: ${error?.message ?? error}`)
+      return json({ ok: false, error: 'control-failed', detail: 'todo cancellation failed', requestId, api: API_VERSION }, 500)
+    }
+  })
+
+  // Refinement conversations: they never create an implementation run.
+  route('/todo-refinements', ['POST'], async (request) => todoReply(async () => {
+    const current = store()
+    if (current === null) throw new TodoRequestError('storage-unavailable', 'ledger is unavailable', 503)
+    const body = await readTodoBody(request)
+    if (body.op === 'create') {
+      const { op: _op, ...input } = body
+      return { refinement: current.createRefinement(input) }
+    }
+    if (body.op === 'update') {
+      const { op: _op, id, patch, ...direct } = body
+      let fields = patch
+      if (fields === undefined) fields = direct
+      else if (Object.keys(direct).length > 0) {
+        throw new TodoRequestError('bad-field', 'refinement update takes patch or direct fields, not both')
+      }
+      return { refinement: current.updateRefinement(id, fields) }
+    }
+    throw new TodoRequestError('bad-op', 'op must be create or update')
+  }))
+
+  // Brief-change proposals proposed by a refinement model; only this decide
+  // route (user action) can write the Todo.
+  route('/todo-proposals', ['POST'], async (request) => todoReply(async () => {
+    const current = store()
+    if (current === null) throw new TodoRequestError('storage-unavailable', 'ledger is unavailable', 503)
+    const body = await readTodoBody(request)
+    if (body.op === 'decide') {
+      const { op: _op, id, accept, ...extra } = body
+      if (Object.keys(extra).length > 0) {
+        throw new TodoRequestError('bad-field', `todo proposal decide: unknown field "${Object.keys(extra)[0]}"`)
+      }
+      if (typeof accept !== 'boolean') throw new TodoRequestError('bad-field', 'accept must be a boolean')
+      return current.decideProposal(id, accept)
+    }
+    throw new TodoRequestError('bad-op', 'op must be decide')
+  }))
+
   // Whole ledger snapshot. `rev` lets the panel detect a competing writer.
   route('/state', ['GET'], async (_request, opened) => json({
     ok: true,
@@ -3013,6 +3718,21 @@ export function apply(ctx) {
     opened.setRoots(checked.path, checked.roots)
     rootsChanged(checked.path)
     return json({ ok: true, api: API_VERSION, supported: grantsSupported(), roots: opened.allRoots() })
+  })
+
+  // Read-only git summaries for the workspace cards. Only registered
+  // workspaces' main directories are read; a directory that is not a
+  // repository or is gone comes back as a quiet state, not an error. `fresh=1`
+  // bypasses the short Host-side cache after an explicit user refresh.
+  const workspaceGit = createWorkspaceGitReader()
+  route('/workspace-git', ['GET'], async (request) => {
+    const rows = await readWorkspaceRows(ctx)
+    const fresh = new URL(request.url).searchParams.get('fresh') === '1'
+    return json({
+      ok: true,
+      api: API_VERSION,
+      workspaces: await workspaceGit.read(rows, { fresh }),
+    })
   })
 
   // Incremental write: row puts/deletes plus an optional settings/UI document.
@@ -3174,6 +3894,88 @@ export function apply(ctx) {
           )
         }
       }
+    }
+  }
+
+  const ARENA_PREFLIGHT_TIMEOUT_MS = 15_000
+  const ARENA_PREFLIGHT_CONCURRENCY = 3
+  const ARENA_PREFLIGHT_SYSTEM = '你正在执行 AI 狼人杀开局前的模型连通性预检。不要调用工具，只需回复 OK。'
+  const ARENA_PREFLIGHT_USER = '这是一次极短的连通性测试。请只回复：OK'
+
+  /** Make one deliberately tiny real request without touching arena usage or storage. */
+  const probeArenaModel = async (llm, model) => {
+    const startedAt = Date.now()
+    const controller = new AbortController()
+    let timedOut = false
+    let timer
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+        reject(new Error('preflight timeout'))
+      }, ARENA_PREFLIGHT_TIMEOUT_MS)
+    })
+    try {
+      await Promise.race([
+        arenaStreamRound(
+          llm,
+          model,
+          { system: ARENA_PREFLIGHT_SYSTEM, user: ARENA_PREFLIGHT_USER },
+          [{ role: 'user', content: [{ type: 'text', text: ARENA_PREFLIGHT_USER }] }],
+          [],
+          controller.signal,
+        ),
+        timeout,
+      ])
+      return { ok: true, elapsedMs: Date.now() - startedAt }
+    } catch (error) {
+      return {
+        ok: false,
+        elapsedMs: Date.now() - startedAt,
+        error: timedOut ? `连接超时（${ARENA_PREFLIGHT_TIMEOUT_MS / 1000} 秒）` : String(error?.message ?? error),
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** Validate and probe each distinct route once; seat labels are kept for useful UI errors. */
+  const runArenaPreflight = async (llm, seats) => {
+    await verifyArenaModels(llm, seats)
+    const routes = new Map()
+    for (const seat of seats) {
+      const model = seat.model
+      const key = `${model.provider}/${model.model}/${model.reasoningEffort ?? ''}`
+      const label = seat.seat === 0 ? '上帝 AI' : `${seat.seat} 号席位`
+      const route = routes.get(key) ?? {
+        key,
+        provider: model.provider,
+        model: model.model,
+        ...(typeof model.reasoningEffort === 'string' && model.reasoningEffort.length > 0
+          ? { reasoningEffort: model.reasoningEffort }
+          : {}),
+        labels: [],
+      }
+      route.labels.push(label)
+      routes.set(key, route)
+    }
+    const items = [...routes.values()]
+    let next = 0
+    const worker = async () => {
+      for (;;) {
+        const index = next
+        next += 1
+        if (index >= items.length) return
+        const item = items[index]
+        const result = await probeArenaModel(llm, item)
+        Object.assign(item, result)
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(ARENA_PREFLIGHT_CONCURRENCY, items.length) }, () => worker()))
+    return {
+      ok: items.every(item => item.ok === true),
+      timeoutMs: ARENA_PREFLIGHT_TIMEOUT_MS,
+      results: items.map(({ key, ...item }) => item),
     }
   }
 
@@ -4059,7 +4861,12 @@ export function apply(ctx) {
       const godModel = body.god === undefined || body.god === null
         ? { ...seats[0].model }
         : normalizeArenaModelRef(body.god, '上帝 AI ')
-      await verifyArenaModels(arenaRuntime.llm, [...seats, { seat: 0, label: '上帝 AI ', model: godModel }])
+      const selectedModels = [...seats, { seat: 0, label: '上帝 AI ', model: godModel }]
+      const preflight = body.preflight === true
+        ? await runArenaPreflight(arenaRuntime.llm, selectedModels)
+        : null
+      if (preflight !== null && preflight.ok !== true) return { preflight }
+      if (preflight === null) await verifyArenaModels(arenaRuntime.llm, selectedModels)
       const now = Date.now()
       const rule = store.latestRuleVersion()
       const { state, events } = createArena({
@@ -4087,7 +4894,7 @@ export function apply(ctx) {
       })
       const initial = store.listEvents(game.id, 0)
       startArenaRunner(game.id)
-      return { game: store.getGame(game.id) ?? game, events: initial }
+      return { game: store.getGame(game.id) ?? game, events: initial, ...(preflight === null ? {} : { preflight }) }
     }
 
     if (typeof body.id !== 'string' || body.id.length === 0) {

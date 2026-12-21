@@ -138,6 +138,7 @@ export function normalizeTodo(raw) {
     out.rerunnable = raw.rerunnable === true;
     out.stage = TODO_STAGES.includes(raw.stage) ? raw.stage : 'open';
     out.policy = normalizeTodoPolicy(raw.policy);
+    out.rev = Number.isInteger(raw.rev) && raw.rev >= 0 ? raw.rev : 0;
     for (const field of [
         'context',
         'prohibitions',
@@ -189,13 +190,14 @@ export function normalizeTodoRun(raw) {
     out.id = raw.id;
     out.todoId = raw.todoId;
     out.trigger = raw.trigger === 'schedule' || raw.trigger === 'retry' ? raw.trigger : 'manual';
-    out.launch = raw.launch === 'composer' ? 'composer' : 'direct';
+    out.launch = raw.launch === 'composer' ? 'composer' : raw.launch === 'refine' ? 'refine' : 'direct';
     out.createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now();
     out.status = TODO_RUN_STATUSES.includes(raw.status) ? raw.status : 'queued';
     for (const field of [
         'threadId',
         'startTurnId',
-        'sessionId'
+        'sessionId',
+        'refinementId'
     ]){
         if (typeof raw[field] !== 'string' || raw[field].length === 0) delete out[field];
     }
@@ -326,6 +328,155 @@ export function briefFromTodo(todo) {
         }
     };
 }
+export function normalizeTodoRefinement(raw) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    if (typeof raw.id !== 'string' || raw.id.length === 0) return undefined;
+    if (typeof raw.todoId !== 'string' || raw.todoId.length === 0) return undefined;
+    const out = {
+        ...raw,
+        v: 1,
+        id: raw.id,
+        todoId: raw.todoId
+    };
+    out.createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now();
+    out.updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : out.createdAt;
+    out.status = [
+        'active',
+        'converted',
+        'failed',
+        'closed'
+    ].includes(raw.status) ? raw.status : 'active';
+    const brief = raw.brief !== null && typeof raw.brief === 'object' && !Array.isArray(raw.brief) ? raw.brief : {};
+    out.brief = {
+        title: typeof brief.title === 'string' ? brief.title : '',
+        goal: typeof brief.goal === 'string' ? brief.goal : ''
+    };
+    for (const field of [
+        'context',
+        'prohibitions',
+        'acceptance',
+        'workspaceId',
+        'workspacePath'
+    ]){
+        if (typeof brief[field] === 'string' && brief[field].length > 0) out.brief[field] = brief[field];
+    }
+    out.baseRev = Number.isInteger(raw.baseRev) && raw.baseRev >= 0 ? raw.baseRev : 0;
+    out.prompt = typeof raw.prompt === 'string' ? raw.prompt : '';
+    for (const field of [
+        'threadId',
+        'sessionId',
+        'startTurnId',
+        'runId',
+        'error'
+    ]){
+        if (typeof raw[field] !== 'string' || raw[field].length === 0) delete out[field];
+    }
+    return out;
+}
+export function normalizeTodoProposal(raw) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    if (typeof raw.id !== 'string' || raw.id.length === 0) return undefined;
+    if (typeof raw.todoId !== 'string' || raw.todoId.length === 0) return undefined;
+    if (typeof raw.refinementId !== 'string' || raw.refinementId.length === 0) return undefined;
+    const fields = [
+        'title',
+        'goal',
+        'context',
+        'prohibitions',
+        'acceptance',
+        'workspace'
+    ];
+    if (!Array.isArray(raw.changes) || raw.changes.length === 0) return undefined;
+    const changes = [];
+    for (const item of raw.changes){
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+        if (!fields.includes(item.field)) continue;
+        if (!(item.before === null || typeof item.before === 'string')) continue;
+        if (!(item.after === null || typeof item.after === 'string')) continue;
+        const change = {
+            field: item.field,
+            before: item.before,
+            after: item.after
+        };
+        if (item.field === 'workspace') {
+            if (typeof item.afterWorkspaceId !== 'string' || item.afterWorkspaceId.length === 0) continue;
+            if (typeof item.afterWorkspacePath !== 'string' || item.afterWorkspacePath.length === 0) continue;
+            change.afterWorkspaceId = item.afterWorkspaceId;
+            change.afterWorkspacePath = item.afterWorkspacePath;
+        }
+        changes.push(change);
+    }
+    if (changes.length === 0) return undefined;
+    const statuses = [
+        'pending',
+        'accepted',
+        'rejected',
+        'superseded',
+        'stale'
+    ];
+    const out = {
+        ...raw,
+        v: 1,
+        id: raw.id,
+        todoId: raw.todoId,
+        refinementId: raw.refinementId
+    };
+    out.baseRev = Number.isInteger(raw.baseRev) && raw.baseRev >= 0 ? raw.baseRev : 0;
+    out.createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now();
+    out.updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : out.createdAt;
+    out.status = statuses.includes(raw.status) ? raw.status : 'pending';
+    out.changes = changes;
+    for (const field of [
+        'sessionId',
+        'summary',
+        'error'
+    ]){
+        if (typeof raw[field] !== 'string' || raw[field].length === 0) delete out[field];
+    }
+    for (const field of [
+        'decidedAt',
+        'appliedRev'
+    ]){
+        if (typeof raw[field] !== 'number' || !Number.isFinite(raw[field])) delete out[field];
+    }
+    return out;
+}
+export function composeTodoRefinePrompt(todo) {
+    const brief = briefFromTodo(todo);
+    const sections = [
+        '# 调度台待办：细化',
+        '这一次是「细化」，不是实施：只讨论并把待办说清楚。不要修改工作区文件，不要运行会写文件的命令，不要创建实施记录，也不要声称已经完成待办。',
+        `## 待办 brief（rev ${todo.rev}）`,
+        `标题：${brief.title}`,
+        `目标：${brief.goal}`
+    ];
+    const optional = [
+        [
+            '关键上下文',
+            brief.context
+        ],
+        [
+            '禁止项',
+            brief.prohibitions
+        ],
+        [
+            '验收标准',
+            brief.acceptance
+        ]
+    ];
+    for (const [label, value] of optional){
+        sections.push(`${label}：${typeof value === 'string' && value.length > 0 ? value : '（未填写）'}`);
+    }
+    sections.push(typeof brief.workspacePath === 'string' && brief.workspacePath.length > 0 ? `## 工作区
+已绑定工作区：${brief.workspacePath}。可以只读查看代码，让建议有依据。` : '## 工作区\n这条待办没有绑定工作区：不要假装读过代码或项目文件，只依据上面的 brief 讨论。');
+    sections.push(`## 你要做的事
+1. 指出还需要细化的地方：目标、范围、上下文、禁止项、验收标准里哪里含糊、缺失或互相矛盾。
+2. 列出需要用户拍板的问题：每个问题给 2–4 个选项和一个推荐，并说明取舍。
+3. 给出其它建议：风险、拆解、验证办法等。`);
+    sections.push(`## 如果要改 brief
+如果 brief 本身该补或该改，调用 dispatch_todo 工具的 propose 动作，只提交要改的字段（title / goal / context / prohibitions / acceptance / workspace）。它会生成一张用户确认卡，用户确认后才会写入；不要用 update 直接改待办，也不要在没确认时说已经改好。`);
+    return sections.join('\n\n');
+}
 export function composeTodoPrompt(brief, policy) {
     const sections = [
         `# 调度台待办：${brief.title}`,
@@ -452,6 +603,9 @@ export function deriveTodoState(todo, runs) {
         state: 'idle',
         latestRun
     };
+}
+export function isTodoImplementCommand(text) {
+    return /^(?:开始)?实施[。.!！]?$/u.test(text.trim());
 }
 export function todoReady(todo) {
     return typeof todo.workspaceId === 'string' && todo.workspaceId.length > 0;

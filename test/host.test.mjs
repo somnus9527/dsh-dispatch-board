@@ -8,6 +8,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,6 +22,7 @@ function harness(options = {}) {
   const events = new Map()
   const grants = []
   const home = mkdtempSync(join(tmpdir(), 'dispatch-board-host-'))
+  let authProvider
 
   const registry = {
     list: () => options.workspaces ?? [],
@@ -33,7 +35,7 @@ function harness(options = {}) {
     },
   }
 
-  const ctx = {
+  const baseCtx = {
     // Cordis exposes injected services as properties; `get` is the optional read.
     sandboxPolicy,
     workspaceRegistry: registry,
@@ -41,6 +43,8 @@ function harness(options = {}) {
       if (name === 'dshHomePath') return (...parts) => join(home, ...parts)
       if (name === 'sandboxPolicy') return sandboxPolicy
       if (name === 'workspaceRegistry') return registry
+      if (name === 'connection') return baseCtx.connection
+      if (name === 'connection.authentication') return baseCtx.connection?.authentication
       return undefined
     },
     logger: { warn() {}, debug() {} },
@@ -49,7 +53,7 @@ function harness(options = {}) {
       return () => { if (typeof disposer === 'function') disposer() }
     },
     inject(deps, callback) {
-      if (deps.every(name => ctx.get(name) !== undefined)) callback(ctx)
+      if (deps.every(name => baseCtx.get(name) !== undefined)) callback(viewFor(deps))
       return () => {}
     },
     on(name, listener) {
@@ -59,6 +63,12 @@ function harness(options = {}) {
       return () => {}
     },
     connection: {
+      ...(options.auth ? {
+        createPeer() { return { principal: { kind: 'owner' }, dispose() {} } },
+        authentication: {
+          register(provider) { authProvider = provider; return async () => {} },
+        },
+      } : {}),
       fetch: {
         // Mirrors the real registry: one registration per path, and a repeat
         // throws. A second `/roots` registration used to abort `apply` and take
@@ -72,7 +82,29 @@ function harness(options = {}) {
     },
   }
 
-  apply(ctx)
+  /**
+   * Mirrors Cordis' inject gate for the nested authentication service: reading
+   * `connection.authentication` throws unless the reading fiber declared it.
+   * Without this, a direct read from the main fiber would pass the tests while
+   * failing the real Host with "without inject".
+   */
+  const viewFor = (deps) => new Proxy(baseCtx, {
+    get(target, prop, receiver) {
+      if (prop === 'connection' && target.connection !== undefined) {
+        return new Proxy(target.connection, {
+          get(connection, key) {
+            if (key === 'authentication' && !deps.includes('connection.authentication')) {
+              throw new Error('cannot get property "connection.authentication" without inject')
+            }
+            return Reflect.get(connection, key, connection)
+          },
+        })
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+
+  apply(viewFor(['connection', 'sandboxPolicy', 'workspaceRegistry']), options.config)
 
   /** Call one registered route the way the gateway does. */
   const call = async (path, { method = 'GET', body } = {}) => {
@@ -92,7 +124,7 @@ function harness(options = {}) {
     for (const listener of events.get(name) ?? []) listener(payload)
   }
 
-  return { home, routes, call, emit, grants }
+  return { home, routes, call, emit, grants, authProvider: () => authProvider }
 }
 
 /** Create one absolute directory under a fresh temp root. */
@@ -112,11 +144,166 @@ test('apply registers every ledger route exactly once', async () => {
     '/api/dispatch-board/import',
     '/api/dispatch-board/roots',
     '/api/dispatch-board/state',
+    '/api/dispatch-board/todo-control',
+    '/api/dispatch-board/todo-proposals',
+    '/api/dispatch-board/todo-refinements',
     '/api/dispatch-board/todo-runs',
     '/api/dispatch-board/todos',
+    '/api/dispatch-board/workspace-git',
     '/api/dispatch-board/write',
   ])
   assert.deepEqual(h.routes.get('/api/dispatch-board/roots')[0].methods.sort(), ['GET', 'POST'])
+})
+
+test('control bearer provider accepts the configured bearer only for POST the exact control route', async () => {
+  const tokenDir = mkdtempSync(join(tmpdir(), 'dispatch-board-control-token-'))
+  const tokenFile = join(tokenDir, 'control.token')
+  writeFileSync(tokenFile, 'control-test-secret\n', { mode: 0o600 })
+  const configured = harness({
+    auth: true,
+    config: { todoControl: { enabled: true, bearerFile: tokenFile } },
+  })
+  const provider = configured.authProvider()
+  assert.ok(provider)
+  const facts = (method, path, authorization) => ({
+    method,
+    url: `http://x${path}`,
+    headers: authorization === undefined ? {} : { authorization },
+  })
+  // The scoped credential yields an owner peer for its one exact route.
+  const accepted = provider.authenticate(facts('POST', '/api/dispatch-board/todo-control', 'Bearer control-test-secret'))
+  assert.equal(accepted?.principal.kind, 'owner')
+  assert.equal(provider.authenticate({
+    method: 'POST',
+    url: '/api/dispatch-board/todo-control',
+    headers: new Headers({ authorization: 'Bearer control-test-secret' }),
+  })?.principal.kind, 'owner')
+  // Same bearer is rejected on every other method, path, and query form so it
+  // can never become a general owner credential.
+  for (const request of [
+    facts('GET', '/api/dispatch-board/todo-control', 'Bearer control-test-secret'),
+    facts('PUT', '/api/dispatch-board/todo-control', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todo-control/', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todo-control?x=1', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todo-control#frag', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/health', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todos', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todo-runs', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todo-refinements', 'Bearer control-test-secret'),
+    facts('GET', '/api/dispatch-board/state', 'Bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todo-control', 'Bearer wrong'),
+    facts('POST', '/api/dispatch-board/todo-control', 'Bearer control-test-secret-extra'),
+    facts('POST', '/api/dispatch-board/todo-control', 'bearer control-test-secret'),
+    facts('POST', '/api/dispatch-board/todo-control', 'Bearer '),
+    facts('POST', '/api/dispatch-board/todo-control', undefined),
+    { method: 'POST', url: 'http://x/api/dispatch-board/todo-control', headers: { authorization: ['Bearer control-test-secret'] } },
+    { method: 'POST', url: 'http://x/api/dispatch-board/todo-control', headers: { authorization: [] } },
+    { url: 'http://x/api/dispatch-board/todo-control', headers: { authorization: 'Bearer control-test-secret' } },
+    { method: 'POST', headers: { authorization: 'Bearer control-test-secret' } },
+  ]) {
+    assert.equal(provider.authenticate(request), undefined, JSON.stringify(request))
+  }
+})
+
+test('a configured control bearer still loads the ledger when the nested auth service is missing', async () => {
+  const tokenDir = mkdtempSync(join(tmpdir(), 'dispatch-board-control-token-'))
+  const tokenFile = join(tokenDir, 'control.token')
+  writeFileSync(tokenFile, 'control-test-secret\n', { mode: 0o600 })
+  const h = harness({
+    auth: false,
+    config: { todoControl: { enabled: true, bearerFile: tokenFile } },
+  })
+  assert.ok(h.routes.has('/api/dispatch-board/health'))
+  assert.equal(h.authProvider(), undefined)
+  const reply = await h.call('/health')
+  assert.equal(reply.status, 200)
+  assert.equal(reply.body.ok, true)
+})
+
+test('todo-control rejects requests without the dedicated bearer', async () => {
+  const previous = process.env.DSH_DISPATCH_BOARD_CONTROL_BEARER
+  delete process.env.DSH_DISPATCH_BOARD_CONTROL_BEARER
+  try {
+    const h = harness()
+    const reply = await h.call('/todo-control', { method: 'POST', body: { op: 'cancel', id: 'todo-1' } })
+    assert.equal(reply.status, 401)
+    assert.equal(reply.body.error, 'unauthorized')
+    assert.equal(typeof reply.body.requestId, 'string')
+    assert.equal(JSON.stringify(reply.body).includes('control-test-secret'), false)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_DISPATCH_BOARD_CONTROL_BEARER
+    else process.env.DSH_DISPATCH_BOARD_CONTROL_BEARER = previous
+  }
+})
+
+test('todo-control validates bearer before parsing and rejects unknown op or extra ids', async () => {
+  const tokenDir = mkdtempSync(join(tmpdir(), 'dispatch-board-control-token-'))
+  const tokenFile = join(tokenDir, 'control.token')
+  writeFileSync(tokenFile, 'control-test-secret\n', { mode: 0o600 })
+  const h = harness({ config: { todoControl: { enabled: true, bearerFile: tokenFile } } })
+  const call = async (authorization, body, headers = {}) => {
+    const route = h.routes.get('/api/dispatch-board/todo-control')[0]
+    const request = new Request('http://localhost/api/dispatch-board/todo-control', {
+      method: 'POST',
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+      headers: {
+        'content-type': 'application/json',
+        ...(authorization === undefined ? {} : { authorization }),
+        ...headers,
+      },
+    })
+    const response = await route.fetch(request)
+    return { status: response.status, body: await response.json() }
+  }
+  // Missing/wrong bearer always wins over malformed or probing bodies.
+  for (const authorization of [undefined, '', 'Bearer wrong', 'control-test-secret']) {
+    const reply = await call(authorization, { op: 'cancel', id: 'missing-id', extra: true })
+    assert.equal(reply.status, 401)
+    assert.equal(reply.body.ok, false)
+    assert.equal(reply.body.error, 'unauthorized')
+    assert.equal(JSON.stringify(reply.body).includes('control-test-secret'), false)
+  }
+  // Sibling routes are covered above: the provider returns undefined for
+  // them, so without a browser cookie ConnectionAuthentication rejects them.
+  const auth = 'Bearer control-test-secret'
+  const valid = async (body, headers = {}) => {
+    const route = h.routes.get('/api/dispatch-board/todo-control')[0]
+    const request = new Request('http://localhost/api/dispatch-board/todo-control', {
+      method: 'POST',
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+      headers: { 'content-type': 'application/json', authorization: auth, ...headers },
+    })
+    const response = await route.fetch(request)
+    return { status: response.status, body: await response.json() }
+  }
+  for (const body of [
+    { op: 'update', id: 'todo-1' },
+    { op: 'add', id: 'todo-1' },
+    { op: 'cancel', id: 'todo-1', run_id: 'run-1' },
+    { op: 'cancel', id: 'todo-1', runId: 'run-1' },
+    { op: 'cancel', id: 'todo-1', thread_id: 'thread-1' },
+    { op: 'cancel', id: 'todo-1', turn_id: 'turn-1' },
+    { op: 'cancel', id: 'todo-1', sessionId: 'session-1' },
+    { op: 'cancel', id: 'todo-1', schedule: 'cancel' },
+    { op: 'cancel', id: '' },
+    { op: 'cancel', id: '   ' },
+    { op: 'cancel' },
+    { op: 'cancel', id: 7 },
+    { id: 'todo-1' },
+    [],
+    'not json',
+  ]) {
+    const reply = await valid(body)
+    assert.equal(reply.status, 400, JSON.stringify(reply.body))
+    assert.equal(reply.body.ok, false)
+    assert.equal(typeof reply.body.requestId, 'string')
+    assert.equal(JSON.stringify(reply.body).includes('control-test-secret'), false)
+  }
+  const echo = await valid({ op: 'cancel', id: 'missing-todo' }, { 'x-request-id': 'qqtrace-123' })
+  assert.equal(echo.status, 503)
+  assert.equal(echo.body.error, 'runner-unavailable')
+  assert.equal(echo.body.requestId, 'qqtrace-123')
+  assert.equal(JSON.stringify(echo.body).includes('control-test-secret'), false)
 })
 
 test('GET /roots reports capability and stored lists', async () => {
@@ -126,6 +313,42 @@ test('GET /roots reports capability and stored lists', async () => {
   assert.equal(reply.body.ok, true)
   assert.equal(reply.body.supported, true)
   assert.deepEqual(reply.body.roots, {})
+})
+
+test('GET /workspace-git reads registered main directories and degrades quietly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dispatch-board-git-'))
+  const repo = directory(root, 'repo')
+  execFileSync('git', ['init', '-b', 'main', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Dispatch Board Test'])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  execFileSync('git', ['-C', repo, 'add', 'a.txt'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'first commit'], { stdio: 'ignore' })
+  writeFileSync(join(repo, 'a.txt'), 'two\n')
+  writeFileSync(join(repo, 'new.txt'), 'new\n')
+  const plain = directory(root, 'plain')
+  const missing = join(root, 'gone')
+  const h = harness({
+    workspaces: [
+      { id: 'w-repo', title: 'repo', path: repo, sessionIds: [] },
+      { id: 'w-plain', title: 'plain', path: plain, sessionIds: [] },
+      { id: 'w-gone', title: 'gone', path: missing, sessionIds: [] },
+    ],
+  })
+
+  const reply = await h.call('/workspace-git')
+  assert.equal(reply.status, 200)
+  assert.equal(reply.body.ok, true)
+  const git = reply.body.workspaces['w-repo']
+  assert.equal(git.state, 'git')
+  assert.equal(git.branch, 'main')
+  assert.equal(git.detached, false)
+  assert.equal(git.changes, 2)
+  assert.match(git.commit.hash, /^[0-9a-f]{4,}$/)
+  assert.equal(git.commit.subject, 'first commit')
+  assert.ok(git.commit.committedAt > 0)
+  assert.deepEqual(reply.body.workspaces['w-plain'], { state: 'non-git' })
+  assert.deepEqual(reply.body.workspaces['w-gone'], { state: 'missing' })
 })
 
 test('POST /roots stores canonical directories and returns the whole map', async () => {

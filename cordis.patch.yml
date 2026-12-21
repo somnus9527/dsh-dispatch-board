@@ -8,6 +8,12 @@
 - insert:
     - id: dispatch-board
       name: dsh-dispatch-board
+      config:
+        todoControl:
+          enabled: false
+          # Point this at a 0600 local file containing the dedicated bearer
+          # shared with the existing Mac mac-read bridge worker.
+          bearerFile: ''
     - id: preset-designer
       name: '@deepseek-ai/dsh-agent-preset'
       config:

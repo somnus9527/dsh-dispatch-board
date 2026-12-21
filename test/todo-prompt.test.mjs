@@ -10,11 +10,15 @@ import {
   STANDARD_REPORT_TEMPLATE,
   briefFromTodo,
   composeTodoPrompt,
+  composeTodoRefinePrompt,
   deriveTodoRunPatch,
   deriveTodoState,
   findTodoReportTemplate,
+  isTodoImplementCommand,
   mapTodoRunStatus,
   normalizeTodo,
+  normalizeTodoProposal,
+  normalizeTodoRefinement,
   normalizeTodoRun,
   normalizeTodoSchedule,
   registerTodoReportTemplate,
@@ -299,4 +303,64 @@ test('phase-two policy, schedule and run fields normalize with safe defaults', (
   assert.equal(schedule.createdAt, 1)
   assert.equal(normalizeTodoSchedule({ todoId: 't', at: 123, state: 'nope' }), undefined)
   assert.equal(normalizeTodoSchedule({ todoId: 't', at: 'soon', state: 'armed' }), undefined)
+})
+
+test('a refinement prompt is emitted only for the first turn and names the brief and the boundary', () => {
+  const withWorkspace = todo({ rev: 7, context: '错误在 src/auth.ts', prohibitions: '不要改 DSH 源码', acceptance: 'npm test 全绿', workspacePath: '/repo/web' })
+  const prompt = composeTodoRefinePrompt(withWorkspace)
+  for (const piece of ['# 调度台待办：细化', 'rev 7', '修复登录', '让登录恢复', '错误在 src/auth.ts', '不要改 DSH 源码', 'npm test 全绿', '/repo/web']) {
+    assert.ok(prompt.includes(piece), `prompt includes ${piece}`)
+  }
+  assert.match(prompt, /不要修改工作区文件/)
+  assert.match(prompt, /不要创建实施记录/)
+  assert.match(prompt, /dispatch_todo 工具的 propose/)
+  assert.match(prompt, /可以只读查看代码/)
+  assert.doesNotMatch(prompt, /完成后请在最后一条消息按以下格式汇报/, 'refinement must not ask for an implementation report')
+
+  const without = composeTodoRefinePrompt(todo({ rev: 0 }))
+  assert.match(without, /没有绑定工作区/)
+  assert.match(without, /不要假装读过代码/)
+  assert.match(without, /（未填写）/)
+})
+
+test('only the exact implement command is recognized in a refinement card', () => {
+  for (const text of ['实施', ' 实施 ', '开始实施', '实施。', '开始实施！']) {
+    assert.equal(isTodoImplementCommand(text), true, text)
+  }
+  for (const text of ['实施吧', '我要实施', '先别实施', '实施一下', '实施\n更多']) {
+    assert.equal(isTodoImplementCommand(text), false, text)
+  }
+})
+
+test('refinement and proposal normalizers keep valid records and drop bad ones', () => {
+  const record = normalizeTodoRefinement({
+    id: 'r1', todoId: 't1', status: 'active', createdAt: 1, updatedAt: 2, baseRev: 3,
+    brief: { title: '标题', goal: '目标', context: '上下文' }, prompt: 'hello',
+    threadId: 'th', sessionId: 's', startTurnId: 'turn', unknown: 'kept',
+  })
+  assert.equal(record.id, 'r1')
+  assert.equal(record.status, 'active')
+  assert.equal(record.baseRev, 3)
+  assert.equal(record.brief.context, '上下文')
+  assert.equal(record.unknown, 'kept')
+  assert.equal(normalizeTodoRefinement({ id: 'x' }), undefined)
+
+  const proposal = normalizeTodoProposal({
+    id: 'p1', todoId: 't1', refinementId: 'r1', baseRev: 3, status: 'pending', createdAt: 1, updatedAt: 2,
+    changes: [
+      { field: 'goal', before: '旧目标', after: '新目标' },
+      { field: 'context', before: null, after: '补上上下文' },
+      { field: 'workspace', before: null, after: '一号工作区', afterWorkspaceId: 'w1', afterWorkspacePath: '/ws' },
+      { field: 'bogus', before: 'a', after: 'b' },
+    ],
+  })
+  assert.equal(proposal.changes.length, 3)
+  assert.deepEqual(proposal.changes[0], { field: 'goal', before: '旧目标', after: '新目标' })
+  assert.equal(proposal.changes[2].afterWorkspaceId, 'w1')
+  assert.equal(normalizeTodoProposal({ id: 'p1', todoId: 't1', refinementId: 'r1', changes: [] }), undefined)
+
+  assert.equal(normalizeTodo({ id: 't', goal: 'g' }).rev, 0, 'older todos read as rev 0')
+  assert.equal(normalizeTodo({ id: 't', goal: 'g', rev: 4 }).rev, 4)
+  assert.equal(normalizeTodoRun({ id: 'r', todoId: 't', launch: 'refine', refinementId: 'ref-1' }).launch, 'refine')
+  assert.equal(normalizeTodoRun({ id: 'r', todoId: 't', launch: 'refine', refinementId: 'ref-1' }).refinementId, 'ref-1')
 })
