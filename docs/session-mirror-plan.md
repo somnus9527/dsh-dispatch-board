@@ -2,7 +2,7 @@
 
 - 日期：2026-12-21
 - 基线：`a29567b`（设计起点；实施提交基线为 `e019578`，`main` 已包含停止本轮/设置弹层修复与方案文档）
-- 状态：已实施（A–D 代码/单测/smoke/只读真机核验完成；交互式真机动态验收见 §15 残留项）
+- 状态：已实施（A–D 代码/单测/smoke/只读真机核验完成；Host 侧原子轮次写补强见 §15.6；交互式真机动态验收见 §15 残留项）
 - 关联待办：[session-mirror-todo.md](./session-mirror-todo.md)
 
 ## 1. 背景与根因
@@ -391,11 +391,11 @@ async reconcileSession(sessionId):
 - `remote.session.follow` 帧为 snapshot `{type:'snapshot',records:[{event}],cursor,...}` 与 live `{type:'event',event}`；`assistant/message` 用 `data.turn`，“user/message” 以 `source.kind,rpcId,goalId/revision/round` 分类。`turn/end` 主要是 `{turn,reason:{kind,...}}`。
 - 纯注入 kind：`time-context/runtime-context/skill-catalog/agent-instructions/model-selection/tmux-context/session-reference/skill-invocation/plan-mode/user-approval/tool-registry/plugin*` 等不建轮；`subagent-settled`/`agent-message`/schedule/webhook/goal 等在新 agentTurn 时建对应来源轮；同一 agentTurn 内后到上下文折叠。
 - `session.state.running===false` 而本地仍有未收尾 active turn 时覆盖层显示 settling（不显示旧 done/旧 running），由对账补日志；idle 双确认兜底扩展到挂载后运行轮：先强制 `mirror.ensure` 再确认权威 idle/日志，仍无 ending 才 stopped+明确原因（历史 incomplete 时提示历史不完整）。队列轮询只在确认队列无行且权威空闲/日志无身份时才标 queueLost。
-- 多客户端冲突未新增 Host 原子 append 路由（遵循 §14 第一版范围）；客户端合并未确认/未持久化轮次并重试写。仍保留 Host 账本 SQLite 原 CAS/revision 语义，不以 localStorage 覆盖。
+- 第一版客户端实现曾以客户端合并未确认/未持久化轮次并重试写；2026-12-21 追加 Host `/turns/append` 原子归并路由与 prompt 前有界首轮持久化（§15.6）。`/write` 仍保留全局 revision CAS；不以 localStorage 覆盖。
 
 ### 15.3 自动化验证
 
-- `pnpm test`：**238 项通过、0 失败**（原 202 + session-projection 26 + session-mirror 10）。
+- `pnpm test`：**239 项通过、0 失败**（原 202 + session-projection 26 + session-mirror 10 + Host 原子轮次写 1；Host 测试 15 项全过）。
 - `pnpm smoke`：**exit 0**。原有 202 项覆盖的停止失败/停止被 completed 覆盖、goal 暂停、队列取消/插话、审批提问、重载恢复等保持全绿；新增 M1–M12：
   - M1 完成卡被 Session 外部 prompt 拉起→running→新增 user 轮并落 reply/report；
   - M2 运行中 unknown rpcId 插话进 steers，不重复建轮；
@@ -422,5 +422,23 @@ async reconcileSession(sessionId):
 ### 15.5 残留风险/未完成项
 
 - **D6 交互式真机动态验收未在用户真实运行环境执行**：为避免向用户真实 Session 注入测试 prompt/创建真实会话，未走“真机新卡外部 prompt/双窗口操作”；对应链路以 M1–M12 smoke 与单测覆盖，真机仅做上节只读核验。需要人工验收时可按 §13.3 在测试工作区执行。
-- 仍无 Host 侧原子 append/update 路由或多客户端单写者：若客户端在完成写回前崩溃、或从未加载新代码的旧客户端并发覆盖，账本行仍可能丢；已加载面板可通过日志/镜像重建，但不保证离线期间其他客户端永久保留。
+- Host 侧原子轮次追加/合并路由已在 2026-12-21 补强（§15.6）：新客户端在 prompt 前原子写首轮、冲突时原子重发 pending/dirty 轮；仍不迁移为 Host 常驻 SessionMirror/单写者，旧客户端（未调用新路由）的整行写仍可能被 last-write-wins 覆盖；但新路由链路的已发首轮/card 在客户端崩溃或并发整行冲突下不会消失。未执行交互式真机 D6（见上）。
 - 历史窗口被压缩/预算外且日志不可读时只能显式显示不完整/已停止原因，不能恢复不存在的正文；符合“不伪造”边界。
+
+
+### 15.6 Host 侧原子轮次写补强（2026-12-21 追加）
+
+针对 §15.5 的 Host 残留项直接实施（不改变 Host 仍为账本持久化单写者、Session 镜像仍为客户端投影的边界）：
+
+- `index.js` 新增 `POST api/dispatch-board/turns/append`（在现有认证 route 注册内，与 `/write` 同级）：
+  - body `{thread?, turns:[…]}`（也兼容单个 `turn`）；校验 JSON、对象、单线程内最多 64 个 turn、`id/threadId` 必填、禁止混合 thread；有 `thread` 时校验 `thread.id===threadId`；无 thread 且库内无卡时返回 `thread-missing`。
+  - 在一个 SQLite `BEGIN IMMEDIATE` 事务里按现有 turns 的 `id` → `requestId` → `agentTurn` 寻找规范行：命中则原地合并（不同本地 id 会归并到已有规范 `id`），未命中才插入；`order` 缺失时分配到末尾。
+  - `mergeLedgerTurn`：终态（done/failed/stopped）为主，active replay 只补身份/steers/changes/attachments 等可加字段，不能复活/抹掉 report/error/endedAt；同状态 done 缺 report 时可补，failed 缺 error 可补；权威 `done` 且有 report 可修复旧的 failed/stopped 占位；active 状态不允许 running/needs-input→queued 回退；steers 按 seq 或 text+at 去重合并。`mergeLedgerThread`：非破坏性合并卡元数据、`updatedAt` 取最大、新增轮且 incoming 非 filed 时清掉旧 `filed/filedAt`；线程行不接收 `turns` 数组。
+  - 只有实际变化才 bump `meta.rev`；返回最新 `rev/changed/turns/thread`。不要求全局 `baseRev` 相同（请求里的 `rev` 仅诊断），因此两个客户端并发各写不同轮不会 rev-conflict/last-write-wins；同一身份重复写幂等。
+- `src/client.tsx`：
+  - `startTurn` 在 prompt RPC 之前调用 `persistTurnAtomically(thread,turn)`：把当前卡行与 queued 首轮写入 `/turns/append`（1.5s 有界；失败/404/离线忽略并继续已有 debounced `/write` 路径，兼容旧 Host）。成功后更新本地 `ledgerRev`，随后正常保存与发送；写回前崩溃不会丢卡/丢首轮。
+  - `flushLedger` 遇 `rev-conflict` 时，先对 `captureLocalPending()` 的每张卡调用 `persistPendingAtomically` 再读 Host 快照合并/对账，然后重试。原 `/write` API 与旧版 Host/旧账本完全兼容。
+  - `ledgerRequest` 支持可选 timeout（原有调用默认 15s 不变）。
+- `smoke.mjs`：fake Host 实现 `/turns/append` 同样的事务/去重/终态保护语义；新增 `afterAtomic` 钩子，让 M10 在原子首轮写成功之后模拟别端立即 bump rev 并写自己的卡，确保后续整行 `/write` 确实命中 `rev-conflict`（断言 `boardHost.conflicts >= 1`），最终两端行均保留且本卡轮次 done/回复一致。
+- `test/host.test.mjs`：路由清单加入 `/turns/append`；新增一条覆盖并发双客户端不同 rev 追加保留、同 requestId 不同本地 id 归并、done report 不被 active/failed 重放覆盖、agentTurn 归并、thread 元数据 max updatedAt/新轮解除 filed、6 种坏请求 400 的 Host 测试。Host 测试 15 项全过；`pnpm test` 239 项全过。
+- 仍未做：不把 SessionMirror 移进 Host；不发生面板/旧客户端调用新路由时仍按旧 last-write-wins；未做交互式真机 D6。

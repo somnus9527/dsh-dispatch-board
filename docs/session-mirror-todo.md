@@ -82,7 +82,15 @@
 ## 6. 收口记录（2026-12-21）
 
 - 基线：实施开始于 `e019578`（方案文档提交；设计起点 `a29567b`）。最终改动见 `git status`/本地提交（未 push、未打 tag、未发布版本）。
-- 单元测试：`pnpm test` 238 pass / 0 fail（旧 202 + 新 projection 26 + mirror 10）；两个新测试文件单独 36 pass。
+- 单元测试：`pnpm test` 239 pass / 0 fail（旧 202 + 新 projection 26 + mirror 10 + Host 原子写测试 1）；两个新会话镜像测试文件单独 36 pass，Host 测试 15 pass。
 - 构建/集成：`pnpm build` 成功；`pnpm smoke` exit 0（原回归全绿 + M1–M12 外部轮/steer/goal/system/backfill/owner/unknown/确认超时/取消失败/rev-conflict/断流/重载）；`git diff --check` 干净。
 - 真机只读：LanoxWeb thread `4a420851-43df-4e30-a2d1-6e9ea4567ed0` 最终 11 轮（原 1/2/4/6/7 保留，补 3/5，后续真实 8–11 也完整），sync.cursor=1166，running=false/pending=false；详见方案 §15.4。
-- 偏差/残留：真实 API `session.state`/`events`/`follow` 形状按方案 §15.2 记录；D6 交互式真机动态验收保留人工，Host 侧原子写未做（方案 §14 允许第一版客户端镜像，残留风险见 §15.5）。
+- 偏差/残留：真实 API `session.state`/`events`/`follow` 形状按方案 §15.2 记录；D6 交互式真机动态验收保留人工。Host 侧原子轮次写已在追加批次直接实施（见 §7 / 方案 §15.6）；仍不迁移为 Host 常驻镜像/单写者，旧客户端整行写与未调用新路由的场景仍有 last-write-wins 边界（残留见方案 §15.5）。
+
+
+## 7. Host 侧原子轮次写补强（2026-12-21 追加完成）
+
+- [x] **H1** Host 新增 `POST api/dispatch-board/turns/append`：SQLite 事务内按 id/requestId/agentTurn 归并，终态报告保护，active 不回退，steers 合并，thread updatedAt 取最大 / 新轮解除 filed，变化才 bump rev，不依赖 baseRev。实现与边界记录在方案 §15.6。
+- [x] **H2** 客户端 `startTurn` prompt 前有界原子写首轮（旧 Host 404/超时回退）；`flushLedger` rev-conflict 先原子 upsert pending/dirty 轮再 fetch/合并/镜像对账/重试。
+- [x] **H3** `smoke.mjs` fake Host 支持 `/turns/append` 与 afterAtomic 钩子；M10 断言实际命中 rev-conflict 后双方行保留、最后 done。`test/host.test.mjs` 增加原子合并/去重/终态保护/坏请求测试；门禁全绿（详见方案 §15.6）。
+- [ ] **仍保留的人工/边界项**：D6 交互式真机动态验收；Host 常驻镜像/单写者迁移（不在第一版范围）。

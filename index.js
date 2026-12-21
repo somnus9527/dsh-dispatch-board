@@ -662,6 +662,113 @@ function openLedger(file) {
   return { db, upsert, remove, readRows: rows, meta, global, setMeta, count, transaction, allRoots, rootsOf, setRoots, todo }
 }
 
+/** Terminal turn states that a stale active replay must never overwrite. */
+const LEDGER_TERMINAL_TURN = new Set(['done', 'failed', 'stopped'])
+
+/** Merge steer lines from two projections without duplicating a replayed line. */
+function mergeLedgerSteers(existing, incoming) {
+  const left = Array.isArray(existing) ? existing : []
+  const right = Array.isArray(incoming) ? incoming : []
+  if (left.length === 0) return right.length === 0 ? undefined : right.map(line => ({ ...line }))
+  const merged = left.map(line => ({ ...line }))
+  for (const line of right) {
+    if (!line || typeof line !== 'object') continue
+    const duplicate = merged.some(prior => (typeof line.seq === 'number' && prior.seq === line.seq)
+      || (prior.text === line.text && prior.at === line.at))
+    if (!duplicate) merged.push({ ...line })
+  }
+  return merged
+}
+
+/**
+ * Merge one projected Turn into the canonical row in place of the Host.
+ *
+ * A terminal row is authoritative: replayed or slower active snapshots only
+ * contribute additive metadata (identity, steers, changes) and never erase its
+ * report, error or end state. A real authoritative `done` with a report heals
+ * an older client's placeholder failure; active rows merge forward normally.
+ */
+function mergeLedgerTurn(existing, incoming) {
+  if (existing === undefined || existing === null) return { ...incoming }
+  const incomingStatus = incoming.status
+  const existingStatus = existing.status
+  const healDone = incomingStatus === 'done' && existingStatus !== 'done'
+    && typeof incoming.report === 'string' && incoming.report.length > 0
+  if (LEDGER_TERMINAL_TURN.has(existingStatus) && !healDone) {
+    const merged = { ...existing }
+    for (const [key, value] of Object.entries(incoming)) {
+      if (value === undefined) continue
+      if (key === 'status' || key === 'report' || key === 'error' || key === 'endedAt'
+        || key === 'endReason' || key === 'sessionContinues' || key === 'stopRequestedAt') continue
+      if (key === 'steers') {
+        merged.steers = mergeLedgerSteers(existing.steers, value)
+      } else if (key === 'changes') {
+        if (existing.changes === undefined && value !== null) merged.changes = value
+      } else if (key === 'attachments') {
+        if ((!Array.isArray(existing.attachments) || existing.attachments.length === 0) && Array.isArray(value)) {
+          merged.attachments = value
+        }
+      } else if (key === 'order') {
+        if (typeof value === 'number') merged.order = value
+      } else if (merged[key] === undefined) {
+        merged[key] = value
+      }
+    }
+    if (existingStatus === incomingStatus) {
+      if (incomingStatus === 'done' && (typeof existing.report !== 'string' || existing.report.length === 0)
+        && typeof incoming.report === 'string' && incoming.report.length > 0) {
+        merged.report = incoming.report
+      }
+      if (incomingStatus === 'failed' && !existing.error && incoming.error) merged.error = incoming.error
+      if (incomingStatus === 'stopped' && !existing.error && incoming.error) merged.error = incoming.error
+    }
+    return merged
+  }
+  const merged = { ...existing, ...incoming }
+  if (incoming.steers !== undefined || existing.steers !== undefined) {
+    merged.steers = mergeLedgerSteers(existing.steers, incoming.steers)
+  }
+  if (incoming.changes === undefined && existing.changes !== undefined) merged.changes = existing.changes
+  if (incoming.attachments === undefined && existing.attachments !== undefined) merged.attachments = existing.attachments
+  for (const key of ['requestId', 'agentTurn', 'promptSeq', 'goalId', 'goalRevision', 'goalRound', 'origin', 'sourceKind']) {
+    if ((merged[key] === undefined || merged[key] === null) && existing[key] !== undefined) merged[key] = existing[key]
+  }
+  if (incoming.origin === 'legacy' && existing.origin && existing.origin !== 'legacy') merged.origin = existing.origin
+  if (existingStatus === 'needs-input' && incomingStatus === 'running') merged.status = 'needs-input'
+  if ((existingStatus === 'running' || existingStatus === 'needs-input') && incomingStatus === 'queued') {
+    merged.status = existingStatus
+  }
+  if (typeof incoming.order === 'number') merged.order = incoming.order
+  return merged
+}
+
+/** Merge card metadata without letting an older snapshot roll back timestamps. */
+function mergeLedgerThread(existing, incoming, addedTurn) {
+  if (existing === undefined || existing === null) {
+    const { turns: _turns, ...rest } = incoming
+    return { ...rest }
+  }
+  const merged = { ...existing }
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value === undefined) continue
+    if (key === 'id' || key === 'updatedAt' || key === 'filed' || key === 'filedAt' || key === 'turns') continue
+    merged[key] = value
+  }
+  merged.id = existing.id
+  if (typeof incoming.updatedAt === 'number') merged.updatedAt = Math.max(existing.updatedAt ?? 0, incoming.updatedAt)
+  if (addedTurn && incoming.filed !== true) {
+    delete merged.filed
+    delete merged.filedAt
+  } else if (incoming.filed === true) {
+    merged.filed = true
+    if (incoming.filedAt !== undefined) merged.filedAt = incoming.filedAt
+  } else if (incoming.filed === false) {
+    delete merged.filed
+    delete merged.filedAt
+  }
+  return merged
+}
+
 const TODO_ADD_FIELDS = new Set([
   'goal', 'title', 'context', 'prohibitions', 'acceptance', 'workspaceId', 'workspacePath',
   'dueAt', 'rerunnable', 'policy', 'stage',
@@ -3762,6 +3869,102 @@ export function apply(ctx, config = {}) {
       opened.setMeta(entries)
     })
     return json({ ok: true, api: API_VERSION, rev: next })
+  })
+
+  // Atomic per-turn append/update, independent of the global row revision.
+  // Two panels may project the same Session or dispatch different cards at
+  // once; merging inside one SQLite transaction keeps both rows and dedupes
+  // replays by id / requestId / agentTurn without a last-writer-wins rev race.
+  route('/turns/append', ['POST'], async (request, opened) => {
+    let body
+    try {
+      body = await readJson(request)
+    } catch {
+      return json({ ok: false, error: 'bad-json', api: API_VERSION }, 400)
+    }
+    if (!isRecord(body)) return json({ ok: false, error: 'bad-body', api: API_VERSION }, 400)
+    const turns = Array.isArray(body.turns) ? body.turns : (isRecord(body.turn) ? [body.turn] : null)
+    if (turns === null || turns.length === 0 || turns.length > 64) {
+      return json({ ok: false, error: 'bad-turns', api: API_VERSION }, 400)
+    }
+    for (const turn of turns) {
+      if (!isRecord(turn) || typeof turn.id !== 'string' || turn.id.length === 0
+        || typeof turn.threadId !== 'string' || turn.threadId.length === 0) {
+        return json({ ok: false, error: 'bad-turn', api: API_VERSION }, 400)
+      }
+    }
+    const threadId = turns[0].threadId
+    if (turns.some(turn => turn.threadId !== threadId)) {
+      return json({ ok: false, error: 'mixed-threads', api: API_VERSION }, 400)
+    }
+    if (body.thread !== undefined) {
+      if (!isRecord(body.thread) || (body.thread.id !== undefined && body.thread.id !== threadId)) {
+        return json({ ok: false, error: 'bad-thread', api: API_VERSION }, 400)
+      }
+    } else if (opened.readRows('threads').every(row => row.id !== threadId)) {
+      return json({ ok: false, error: 'thread-missing', api: API_VERSION }, 400)
+    }
+    const result = opened.transaction(() => {
+      const current = opened.global()
+      const existingRows = opened.readRows('turns').filter(row => row.threadId === threadId)
+      const byId = new Map(existingRows.map(row => [row.id, row]))
+      const savedTurns = []
+      let changed = false
+      let addedTurn = false
+      for (const raw of turns) {
+        const incoming = { ...raw, threadId }
+        let match = byId.get(incoming.id)
+        if (match === undefined && typeof incoming.requestId === 'string' && incoming.requestId.length > 0) {
+          match = existingRows.find(row => row.requestId === incoming.requestId)
+        }
+        if (match === undefined && typeof incoming.agentTurn === 'number') {
+          match = existingRows.find(row => row.agentTurn === incoming.agentTurn)
+        }
+        if (match !== undefined) {
+          const merged = mergeLedgerTurn(match, incoming)
+          merged.id = match.id
+          merged.threadId = threadId
+          if (JSON.stringify(merged) !== JSON.stringify(match)) {
+            opened.upsert.turns.run(`${threadId}_${merged.id}`, JSON.stringify(merged))
+            changed = true
+            const index = existingRows.findIndex(row => row.id === match.id)
+            if (index >= 0) existingRows[index] = merged
+            byId.set(merged.id, merged)
+          }
+          savedTurns.push(merged)
+        } else {
+          const created = { ...incoming }
+          if (typeof created.order !== 'number' || !Number.isFinite(created.order)) {
+            const orders = existingRows.map(row => typeof row.order === 'number' ? row.order : 0)
+            created.order = orders.length > 0 ? Math.max(...orders) + 1 : 0
+          }
+          opened.upsert.turns.run(`${threadId}_${created.id}`, JSON.stringify(created))
+          existingRows.push(created)
+          byId.set(created.id, created)
+          savedTurns.push(created)
+          changed = true
+          addedTurn = true
+        }
+      }
+      const existingThread = opened.readRows('threads').find(row => row.id === threadId)
+      let savedThread = existingThread
+      if (body.thread !== undefined) {
+        savedThread = mergeLedgerThread(existingThread, { ...body.thread, id: threadId }, addedTurn)
+        if (JSON.stringify(savedThread) !== JSON.stringify(existingThread)) {
+          opened.upsert.threads.run(threadId, JSON.stringify(savedThread))
+          changed = true
+        }
+      }
+      const nextRev = changed ? current.rev + 1 : current.rev
+      if (changed) opened.setMeta({ rev: nextRev })
+      return {
+        rev: nextRev,
+        changed,
+        turns: savedTurns,
+        ...(savedThread === undefined ? {} : { thread: savedThread }),
+      }
+    })
+    return json({ ok: true, api: API_VERSION, ...result })
   })
 
   // One-shot migration from the panel's legacy localStorage ledger.

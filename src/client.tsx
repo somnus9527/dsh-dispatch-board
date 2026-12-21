@@ -5140,13 +5140,13 @@ class Board {
    * @param body - JSON body, or undefined for GET.
    * @returns the parsed reply, or null when the request failed.
    */
-  private async ledgerRequest(path: string, body?: any): Promise<any | null> {
+  private async ledgerRequest(path: string, body?: any, timeoutMs = LEDGER_WRITE_TIMEOUT_MS): Promise<any | null> {
     try {
       const response = await fetch(this.ledgerUrl(path), {
         method: body === undefined ? 'GET' : 'POST',
         headers: body === undefined ? { accept: 'application/json' } : { 'content-type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(LEDGER_WRITE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       })
       const parsed = await response.json().catch(() => null)
       if (parsed === null) return { ok: false, status: response.status }
@@ -5315,6 +5315,52 @@ class Board {
     }, 250)
   }
 
+  /** The durable Thread row (without turns/runtime view) for atomic turn routes. */
+  private ledgerThreadRow(thread: Thread): any {
+    return { ...(ledgerRows([thread]).threads[0] as any) }
+  }
+
+  /** The durable Turn row with its thread routing/order fields. */
+  private ledgerTurnRow(thread: Thread, turn: Turn): any {
+    const index = thread.turns.indexOf(turn)
+    return { ...turn, threadId: thread.id, order: index >= 0 ? index : thread.turns.length }
+  }
+
+  /**
+   * Persist one local pending turn before its prompt is handed to the Host.
+   *
+   * The Host merges it atomically by id/requestId/agentTurn; if this panel dies
+   * before the debounced ledger write (or another client bumps baseRev), the
+   * card and its first turn are already durable. Older Hosts without this
+   * route answer 404 and the normal ledger write still covers the change.
+   */
+  private async persistTurnAtomically(thread: Thread, turn: Turn): Promise<void> {
+    if (this.storageMode !== 'host' || this.disposed) return
+    const reply = await this.ledgerRequest('turns/append', {
+      rev: this.ledgerRev,
+      thread: this.ledgerThreadRow(thread),
+      turns: [this.ledgerTurnRow(thread, turn)],
+    }, 1_500)
+    if (reply?.ok === true && typeof reply.rev === 'number') this.ledgerRev = reply.rev
+  }
+
+  /** Re-assert captured local pending/dirty turns on the Host during a conflict. */
+  private async persistPendingAtomically(
+    captured: Array<{ thread: Thread; turns: Array<{ original: Turn; snapshot: any }> }>,
+  ): Promise<void> {
+    if (this.storageMode !== 'host' || this.disposed) return
+    for (const item of captured) {
+      const turns = item.turns.map(entry => this.ledgerTurnRow(item.thread, entry.original))
+      if (turns.length === 0) continue
+      const reply = await this.ledgerRequest('turns/append', {
+        rev: this.ledgerRev,
+        thread: this.ledgerThreadRow(item.thread),
+        turns,
+      }, 3_000)
+      if (reply?.ok === true && typeof reply.rev === 'number') this.ledgerRev = reply.rev
+    }
+  }
+
   /** Whether one local turn carries an unacknowledged action that a snapshot must not swallow. */
   private isLocalPendingTurn(turn: Turn): boolean {
     if (turnIsActive(turn) || turn.stopRequestedAt !== undefined) return true
@@ -5414,6 +5460,9 @@ class Board {
       if (reply === null || reply.ok !== true) {
         if (reply?.error === 'rev-conflict') {
           const pending = this.captureLocalPending()
+          // Prefer the Host-side atomic merge for the turns/actions that have
+          // not been acknowledged yet, then read the merged snapshot back.
+          await this.persistPendingAtomically(pending)
           const state = await this.fetchLedgerState()
           if (state !== null) {
             this.applyLedgerState(state)
@@ -8629,6 +8678,9 @@ class Board {
     turn.endedAt = undefined
     thread.updatedAt = Date.now()
     this.emit()
+    // Durable admission record first (bounded and best-effort; an older Host
+    // or network error falls back to the debounced ledger path below).
+    await this.persistTurnAtomically(thread, turn)
     this.save()
     let failure: unknown
     let explicitRejection = false

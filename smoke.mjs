@@ -1241,6 +1241,76 @@ const boardHost = {
 const hostThreads = () => [...boardHost.threads.values()]
 const hostTurns = () => [...boardHost.turns.values()]
 const hostGlobal = () => boardHost.global
+const hostTerminalTurn = new Set(['done', 'failed', 'stopped'])
+function mergeHostTurn(existing, incoming) {
+  if (!existing) return { ...incoming }
+  const healDone = incoming.status === 'done' && existing.status !== 'done'
+    && typeof incoming.report === 'string' && incoming.report.length > 0
+  if (hostTerminalTurn.has(existing.status) && !healDone) {
+    const merged = { ...existing }
+    for (const [key, value] of Object.entries(incoming)) {
+      if (value === undefined) continue
+      if (['status', 'report', 'error', 'endedAt', 'endReason', 'sessionContinues', 'stopRequestedAt'].includes(key)) continue
+      if (key === 'steers') {
+        const lines = Array.isArray(existing.steers) ? existing.steers.map(line => ({ ...line })) : []
+        for (const line of Array.isArray(value) ? value : []) {
+          if (!lines.some(prior => (typeof line.seq === 'number' && prior.seq === line.seq)
+            || (prior.text === line.text && prior.at === line.at))) lines.push({ ...line })
+        }
+        merged.steers = lines
+      } else if (key === 'changes') {
+        if (existing.changes === undefined && value !== null) merged.changes = value
+      } else if (key === 'attachments') {
+        if ((!Array.isArray(existing.attachments) || existing.attachments.length === 0) && Array.isArray(value)) merged.attachments = value
+      } else if (key === 'order') {
+        if (typeof value === 'number') merged.order = value
+      } else if (merged[key] === undefined) merged[key] = value
+    }
+    return merged
+  }
+  const merged = { ...existing, ...incoming }
+  if (incoming.steers !== undefined || existing.steers !== undefined) {
+    const lines = Array.isArray(existing.steers) ? existing.steers.map(line => ({ ...line })) : []
+    for (const line of Array.isArray(incoming.steers) ? incoming.steers : []) {
+      if (!lines.some(prior => (typeof line.seq === 'number' && prior.seq === line.seq)
+        || (prior.text === line.text && prior.at === line.at))) lines.push({ ...line })
+    }
+    merged.steers = lines
+  }
+  if (incoming.changes === undefined && existing.changes !== undefined) merged.changes = existing.changes
+  if (incoming.attachments === undefined && existing.attachments !== undefined) merged.attachments = existing.attachments
+  for (const key of ['requestId', 'agentTurn', 'promptSeq', 'goalId', 'goalRevision', 'goalRound', 'origin', 'sourceKind']) {
+    if ((merged[key] === undefined || merged[key] === null) && existing[key] !== undefined) merged[key] = existing[key]
+  }
+  if (existing.status === 'needs-input' && incoming.status === 'running') merged.status = 'needs-input'
+  if ((existing.status === 'running' || existing.status === 'needs-input') && incoming.status === 'queued') merged.status = existing.status
+  return merged
+}
+function mergeHostThread(existing, incoming, addedTurn) {
+  if (!existing) {
+    const { turns: _turns, ...rest } = incoming
+    return { ...rest }
+  }
+  const merged = { ...existing }
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value === undefined) continue
+    if (['id', 'updatedAt', 'filed', 'filedAt', 'turns'].includes(key)) continue
+    merged[key] = value
+  }
+  merged.id = existing.id
+  if (typeof incoming.updatedAt === 'number') merged.updatedAt = Math.max(existing.updatedAt ?? 0, incoming.updatedAt)
+  if (addedTurn && incoming.filed !== true) {
+    delete merged.filed
+    delete merged.filedAt
+  } else if (incoming.filed === true) {
+    merged.filed = true
+    if (incoming.filedAt !== undefined) merged.filedAt = incoming.filedAt
+  } else if (incoming.filed === false) {
+    delete merged.filed
+    delete merged.filedAt
+  }
+  return merged
+}
 let todoSeq = 0
 let runSeq = 0
 let refineSeq = 0
@@ -1265,6 +1335,8 @@ function resetBoardHost() {
   boardHost.workspaceGit = initialWorkspaceGit()
   boardHost.workspaceGitReads.length = 0
   boardHost.global = { rev: 0 }
+  boardHost.afterAtomic = null
+  boardHost.conflicts = 0
 }
 const boardHostState = () => ({
   ok: true,
@@ -1324,8 +1396,65 @@ const boardFetch = async (input, init = {}) => {
     }
     return boardHostReply({ ok: true, api: 1, rev: 1, counts: boardHost.global.importedCounts })
   }
+  if (route === 'turns/append' && method === 'POST') {
+    const rows = Array.isArray(body.turns) ? body.turns : body.turn ? [body.turn] : []
+    if (rows.length === 0) return boardHostReply({ ok: false, error: 'bad-turns' }, 400)
+    const threadId = rows[0].threadId
+    if (rows.some(row => row.threadId !== threadId)) return boardHostReply({ ok: false, error: 'mixed-threads' }, 400)
+    const existingRows = hostTurns().filter(row => row.threadId === threadId)
+    let changed = false
+    let addedTurn = false
+    const savedTurns = []
+    for (const raw of rows) {
+      const incoming = { ...raw, threadId }
+      let match = existingRows.find(row => row.id === incoming.id)
+        ?? existingRows.find(row => incoming.requestId !== undefined && row.requestId === incoming.requestId)
+        ?? existingRows.find(row => typeof incoming.agentTurn === 'number' && row.agentTurn === incoming.agentTurn)
+      if (match) {
+        const merged = mergeHostTurn(match, incoming)
+        merged.id = match.id
+        merged.threadId = threadId
+        if (JSON.stringify(merged) !== JSON.stringify(match)) {
+          boardHost.turns.set(`${threadId}_${merged.id}`, merged)
+          const index = existingRows.findIndex(row => row.id === match.id)
+          if (index >= 0) existingRows[index] = merged
+          changed = true
+        }
+        savedTurns.push(merged)
+      } else {
+        const created = { ...incoming }
+        if (typeof created.order !== 'number') created.order = existingRows.length
+        boardHost.turns.set(`${threadId}_${created.id}`, created)
+        existingRows.push(created)
+        savedTurns.push(created)
+        changed = true
+        addedTurn = true
+      }
+    }
+    let savedThread = boardHost.threads.get(threadId)
+    if (body.thread) {
+      const incomingThread = { ...body.thread, id: threadId }
+      savedThread = mergeHostThread(savedThread, incomingThread, addedTurn)
+      if (JSON.stringify(savedThread) !== JSON.stringify(boardHost.threads.get(threadId))) {
+        boardHost.threads.set(threadId, savedThread)
+        changed = true
+      }
+    }
+    if (changed) {
+      boardHost.rev += 1
+      boardHost.global = { ...boardHost.global, rev: boardHost.rev }
+    }
+    const committed = boardHost.rev
+    if (boardHost.afterAtomic) {
+      const hook = boardHost.afterAtomic
+      boardHost.afterAtomic = null
+      hook()
+    }
+    return boardHostReply({ ok: true, api: 1, rev: committed, changed, turns: savedTurns, thread: savedThread })
+  }
   if (route === 'write' && method === 'POST') {
     if (typeof body.baseRev === 'number' && body.baseRev !== boardHost.rev) {
+      boardHost.conflicts += 1
       return boardHostReply({ ok: false, error: 'rev-conflict', rev: boardHost.rev }, 409)
     }
     for (const op of body.ops ?? []) {
@@ -6665,17 +6794,20 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
     }],
   })
   await waitFor(() => hostThreads().some(row => row.id === 'mirror-conflict'), 'conflict fixture to reach the Host ledger')
-  // Simulate another client committing a rev bump and its own card.
-  boardHost.rev += 1
-  boardHost.global = { ...boardHost.global, rev: boardHost.rev }
-  boardHost.threads.set('other-client-card', {
-    id: 'other-client-card', workspaceId: 'w2', workspaceTitle: 'b2b-web', title: '别端卡片',
-    mode: 'continue', createdAt: Date.now() - 20_000, updatedAt: Date.now() - 10_000, turns: [],
-  })
-  boardHost.turns.set('other-client-card_other-turn', {
-    id: 'other-turn', threadId: 'other-client-card', order: 0, task: '别端任务', status: 'done',
-    createdAt: Date.now() - 20_000, report: '别端回复', origin: 'board',
-  })
+  // Another client commits its own card immediately after our atomic initial
+  // turn row lands, so the debounced full-row write still hits rev-conflict.
+  boardHost.afterAtomic = () => {
+    boardHost.rev += 1
+    boardHost.global = { ...boardHost.global, rev: boardHost.rev }
+    boardHost.threads.set('other-client-card', {
+      id: 'other-client-card', workspaceId: 'w2', workspaceTitle: 'b2b-web', title: '别端卡片',
+      mode: 'continue', createdAt: Date.now() - 20_000, updatedAt: Date.now() - 10_000, turns: [],
+    })
+    boardHost.turns.set('other-client-card_other-turn', {
+      id: 'other-turn', threadId: 'other-client-card', order: 0, task: '别端任务', status: 'done',
+      createdAt: Date.now() - 20_000, report: '别端回复', origin: 'board',
+    })
+  }
   waitScript.push('completed')
   {
     const card = cardByTitle('冲突合并卡')
@@ -6686,6 +6818,7 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   await waitFor(() => hostTurns().some(row => row.threadId === 'mirror-conflict'
     && row.task !== '冲突旧任务' && row.report?.includes('本轮回声：冲突里发出的回复')),
   'rev-conflict merge to persist the sent turn after reconciliation', 5000)
+  expect(boardHost.conflicts >= 1, 'M10 should exercise the rev-conflict path after the atomic pre-write')
   await waitFor(() => hostThreads().some(row => row.id === 'other-client-card')
     && hostTurns().some(row => row.threadId === 'other-client-card' && row.task === '别端任务'),
   'rev-conflict merge to keep the other client row')

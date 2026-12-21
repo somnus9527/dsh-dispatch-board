@@ -149,10 +149,131 @@ test('apply registers every ledger route exactly once', async () => {
     '/api/dispatch-board/todo-refinements',
     '/api/dispatch-board/todo-runs',
     '/api/dispatch-board/todos',
+    '/api/dispatch-board/turns/append',
     '/api/dispatch-board/workspace-git',
     '/api/dispatch-board/write',
   ])
   assert.deepEqual(h.routes.get('/api/dispatch-board/roots')[0].methods.sort(), ['GET', 'POST'])
+})
+
+test('atomic turn append merges concurrent writers, dedupes identity and never lets a replay erase a terminal report', async () => {
+  const h = harness()
+  const imported = await h.call('/import', {
+    method: 'POST',
+    body: {
+      threads: [{ id: 'thread-a', title: 'A', updatedAt: 100 }],
+      turns: [],
+      global: { settings: {}, ui: {} },
+    },
+  })
+  assert.equal(imported.status, 200)
+  assert.equal(imported.body.ok, true)
+
+  // Client A appends a local turn with a stale rev, no baseRev gate.
+  const first = await h.call('/turns/append', {
+    method: 'POST',
+    body: {
+      rev: 0,
+      thread: { id: 'thread-a', title: 'A', updatedAt: 200 },
+      turns: [{ id: 'a-local', threadId: 'thread-a', order: 0, task: '派发 A', requestId: 'rpc-a', status: 'queued', createdAt: 200 }],
+    },
+  })
+  assert.equal(first.status, 200)
+  assert.equal(first.body.ok, true)
+  assert.equal(first.body.rev, imported.body.rev + 1)
+  assert.equal(first.body.changed, true)
+
+  // Client B, using the old rev, appends a different turn to the same card.
+  const second = await h.call('/turns/append', {
+    method: 'POST',
+    body: {
+      rev: 1,
+      thread: { id: 'thread-a', title: 'A', updatedAt: 300 },
+      turns: [{ id: 'b-local', threadId: 'thread-a', order: 1, task: '外部 B', requestId: 'rpc-b', status: 'running', createdAt: 300 }],
+    },
+  })
+  assert.equal(second.status, 200)
+  assert.equal(second.body.ok, true)
+  assert.equal(second.body.rev, first.body.rev + 1)
+  let state = await h.call('/state')
+  assert.deepEqual(state.body.turns.map(row => row.id).sort(), ['a-local', 'b-local'])
+  assert.equal(state.body.threads.find(row => row.id === 'thread-a').updatedAt, 300)
+
+  // Authoritative completion lands.
+  const done = await h.call('/turns/append', {
+    method: 'POST',
+    body: {
+      thread: { id: 'thread-a', title: 'A', updatedAt: 400 },
+      turns: [{ id: 'a-local', threadId: 'thread-a', order: 0, task: '派发 A', requestId: 'rpc-a', status: 'done', report: '最终回答', agentTurn: 2, endedAt: 420, endReason: 'completed' }],
+    },
+  })
+  assert.equal(done.status, 200)
+  assert.equal(done.body.turns[0].status, 'done')
+  assert.equal(done.body.turns[0].report, '最终回答')
+
+  // Another client already projected the same requestId with a different
+  // local row id and an older active state: it maps to the canonical row and
+  // cannot resurrect running or wipe the report.
+  const replay = await h.call('/turns/append', {
+    method: 'POST',
+    body: {
+      thread: { id: 'thread-a', title: 'A', updatedAt: 500 },
+      turns: [{ id: 'a-other', threadId: 'thread-a', task: '派发 A', requestId: 'rpc-a', status: 'running', createdAt: 250 }],
+    },
+  })
+  assert.equal(replay.status, 200)
+  assert.equal(replay.body.turns[0].id, 'a-local')
+  assert.equal(replay.body.turns[0].status, 'done')
+  assert.equal(replay.body.turns[0].report, '最终回答')
+  const staleFailed = await h.call('/turns/append', {
+    method: 'POST',
+    body: {
+      turns: [{ id: 'a-local', threadId: 'thread-a', requestId: 'rpc-a', status: 'failed', error: 'old failure', task: '派发 A' }],
+    },
+  })
+  assert.equal(staleFailed.status, 200)
+  assert.equal(staleFailed.body.turns[0].status, 'done')
+  assert.equal(staleFailed.body.turns[0].report, '最终回答')
+  assert.equal(staleFailed.body.turns[0].error, undefined)
+  state = await h.call('/state')
+  assert.equal(state.body.turns.filter(row => row.threadId === 'thread-a').length, 2)
+
+  // A newer turn by agentTurn identity merges in place too, and the thread
+  // carrying a new turn is unfiled.
+  await h.call('/write', {
+    method: 'POST',
+    body: {
+      baseRev: state.body.global.rev,
+      ops: [{ table: 'threads', key: 'thread-a', value: { id: 'thread-a', title: 'A', updatedAt: 500, filed: true, filedAt: 501 } }],
+    },
+  })
+  const third = await h.call('/turns/append', {
+    method: 'POST',
+    body: {
+      thread: { id: 'thread-a', title: 'A', updatedAt: 600 },
+      turns: [
+        { id: 'c-local', threadId: 'thread-a', order: 2, task: '目标续跑', status: 'running', agentTurn: 3, goalId: 'g', goalRevision: 1, goalRound: 1, createdAt: 600 },
+      ],
+    },
+  })
+  assert.equal(third.status, 200)
+  assert.equal(third.body.thread.filed, undefined)
+  assert.equal(third.body.thread.filedAt, undefined)
+  assert.equal(third.body.thread.updatedAt, 600)
+
+  // Malformed or mixed-thread requests never enter a transaction.
+  for (const body of [
+    undefined,
+    {},
+    { turns: [] },
+    { turns: [{ id: '', threadId: 'thread-a' }] },
+    { turns: [{ id: 'x', threadId: 'thread-a' }, { id: 'y', threadId: 'thread-b' }] },
+    { turns: [{ id: 'x', threadId: 'unknown-thread' }] },
+  ]) {
+    const reply = await h.call('/turns/append', { method: 'POST', body })
+    assert.equal(reply.status, 400, JSON.stringify(body))
+    assert.equal(reply.body.ok, false)
+  }
 })
 
 test('control bearer provider accepts the configured bearer only for POST the exact control route', async () => {
