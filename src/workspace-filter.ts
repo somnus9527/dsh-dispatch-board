@@ -49,7 +49,9 @@ export function workspaceTagBucket(status: string): WorkspaceTagStatus | null {
   switch (status) {
     case 'needs-input': return 'needs-input'
     case 'running':
-    case 'queued': return 'running'
+    case 'queued':
+    case 'syncing':
+    case 'unknown': return 'running'
     case 'failed': return 'failed'
     case 'done': return 'done'
     case 'stopped': return 'stopped'

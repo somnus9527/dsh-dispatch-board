@@ -1,8 +1,8 @@
 # 调度台任务卡跟随 Session 权威状态实施方案
 
 - 日期：2026-12-21
-- 基线：`a29567b`（`main`，已包含停止本轮/设置弹层修复；实现从该提交之后开始）
-- 状态：方案已定，待实施
+- 基线：`a29567b`（设计起点；实施提交基线为 `e019578`，`main` 已包含停止本轮/设置弹层修复与方案文档）
+- 状态：已实施（A–D 代码/单测/smoke/只读真机核验完成；交互式真机动态验收见 §15 残留项）
 - 关联待办：[session-mirror-todo.md](./session-mirror-todo.md)
 
 ## 1. 背景与根因
@@ -372,3 +372,55 @@ async reconcileSession(sessionId):
 4. 启动恢复、可见性/重连对账、周期状态检查；回填 LanoxWeb 样本（thread 4a420851... 的 turn3、turn5，不重复 turn6/7）；更新 README。
 5. 每批跑 pnpm test、pnpm smoke、pnpm build（最后再构建）、git diff --check；按 docs/session-mirror-plan.md §13 验收；未获指示不要发布、不要打 tag、不要 push；遇到与方案冲突的真实 API 约束先记录证据再调整并在方案/待办中回写。
 ```
+
+
+## 15. 实施记录（2026-12-21）
+
+### 15.1 落地文件
+
+- `src/session-projection.ts`：纯 TS（无 DOM/React）投影器。`applySessionEvent` / `classifyUserMessage` / `projectStatusOverlay` / `planCatchUp`（别名 `planCursorCatchUp`）/ `mergeTurnIdentities` / `adoptTurnFromEvent` / `turnIsActive`。含 turn/start 追踪、rpcId/goal/agentTurn 认领、同活跃轮 steer、纯注入上下文过滤、系统唤醒轮、assistant/tool/workspace 事件归属、权威 turn/end 结算、重复 seq 幂等、缺口标记与状态覆盖优先级。
+- `src/session-mirror.ts`：`SessionMirror`（依赖注入 remote/clock/callbacks）。以 sessionId 为 key、single-flight 合并；权威 `state` + 分页 `events(throughSeq/beforeSeq/maxMessages)` 补账；首次历史回填按已有 `promptSeq`/`requestId` 锚点选起点（`since` / `request` / `recent`）；`follow` 快照与实时帧去重；断流指数退避重连且不写 failed；状态读失败保留最后已知并退避重试；generation/dispose 防晚到结果；`authority()` 输出展示覆盖。
+- `src/client.tsx`：`Thread` 增加 `sync`，`Turn` 增加 `origin/sourceKind/projectionComplete`、steer 增 `seq`；规范化/持久化/运行期 `syncView`（不落账本）。Board 接 SessionMirror：绑定所有者的全量对账、状态变化/visible/online/12 秒运行会话采样触发、本地动作确认、`start`/`resumeAll` 恢复、canFile/状态标签/筛选计数走派生状态；删除旧 `consumeTurnEvent`/`turnOfEvent`/`finishTurn`，`markStreamFailed` 只触发对账。`flushLedger` rev-conflict 捕获本地 pending/dirty 未持久化 turns + 原对象身份，合并 Host 快照、立即对相关 Session `reconcile` 并重试保存。`dispose` 后不再排写账本，避免旧实例覆盖新实例。
+- `smoke.mjs`：fake remote 改为每 Session 独立 seq/日志，`state` 从日志和队列推导；follow 快照+实时帧；events 支持 throughSeq 分页；write 做 baseRev CAS 冲突检测；按批次释放旧 Board 的 ctx effects 防 reload 测试串台；新增 M1–M12 场景（见 15.3）。
+- `test/session-projection.test.mjs` 26 项、`test/session-mirror.test.mjs` 10 项；原 `test/turn-reconcile.test.mjs` / `test/turn-recovery.test.mjs` / 其余旧单测保持通过。
+
+### 15.2 与方案的真实 API 对照/偏差
+
+- 实际 `remote.session.state` 返回 `{ok:true,value:{cursor,active,running,queue,pendingInput}}`；空 Session `cursor=-1`，`queue` 为空时可为 `null`，队列 row 用 `rpcId` 与 prompt `requestId` 对齐。`pendingInput` 是数组（smoke 据此及 status table 推导 needs-input）。
+- `remote.session.events` 分页用 `{address,beforeSeq,throughSeq,maxMessages}`；分页按尾部切片补 `beforeSeq` 直到覆盖游标或预算耗尽。首次历史回填遇到旧账本无锚点/压缩/超预算时显式 `incomplete=true` / `projectionComplete:false`，不伪造。
+- `remote.session.follow` 帧为 snapshot `{type:'snapshot',records:[{event}],cursor,...}` 与 live `{type:'event',event}`；`assistant/message` 用 `data.turn`，“user/message” 以 `source.kind,rpcId,goalId/revision/round` 分类。`turn/end` 主要是 `{turn,reason:{kind,...}}`。
+- 纯注入 kind：`time-context/runtime-context/skill-catalog/agent-instructions/model-selection/tmux-context/session-reference/skill-invocation/plan-mode/user-approval/tool-registry/plugin*` 等不建轮；`subagent-settled`/`agent-message`/schedule/webhook/goal 等在新 agentTurn 时建对应来源轮；同一 agentTurn 内后到上下文折叠。
+- `session.state.running===false` 而本地仍有未收尾 active turn 时覆盖层显示 settling（不显示旧 done/旧 running），由对账补日志；idle 双确认兜底扩展到挂载后运行轮：先强制 `mirror.ensure` 再确认权威 idle/日志，仍无 ending 才 stopped+明确原因（历史 incomplete 时提示历史不完整）。队列轮询只在确认队列无行且权威空闲/日志无身份时才标 queueLost。
+- 多客户端冲突未新增 Host 原子 append 路由（遵循 §14 第一版范围）；客户端合并未确认/未持久化轮次并重试写。仍保留 Host 账本 SQLite 原 CAS/revision 语义，不以 localStorage 覆盖。
+
+### 15.3 自动化验证
+
+- `pnpm test`：**238 项通过、0 失败**（原 202 + session-projection 26 + session-mirror 10）。
+- `pnpm smoke`：**exit 0**。原有 202 项覆盖的停止失败/停止被 completed 覆盖、goal 暂停、队列取消/插话、审批提问、重载恢复等保持全绿；新增 M1–M12：
+  - M1 完成卡被 Session 外部 prompt 拉起→running→新增 user 轮并落 reply/report；
+  - M2 运行中 unknown rpcId 插话进 steers，不重复建轮；
+  - M3 goal round 1→done→round 2 仍按 goal 身份各一轮；
+  - M4 `subagent-settled` 系统轮 + 同轮注入上下文不建轮；
+  - M5 旧账本缺 turn2 回填，保留已有 turn1/3 原报告；
+  - M6 同 Session 两卡仅最新 open owner 认领新轮；
+  - M7 state 读失败→unknown 非旧 done；authority running 空投影显示「运行中 · 正在同步轮次…」；online 恢复后回 done；
+  - M8 prompt RPC 网络错误/超时但日志已接收→从日志确认、成单轮不重发；M9 Cancel queue Host 拒绝保留 queued 不伪造 stopped，二次确认取消；
+  - M10 模拟别端先 bump rev + 写卡，本端 rev-conflict 保留并合并已发轮次、别端行未丢、最终 done；
+  - M11 follow 首帧抛错不 failed、退避重连后收尾；M12 运行中重载/晚到结尾恢复。
+- `pnpm build`：成功生成 `client.js`；`git diff --check` 最终门通过后本地提交（未 push、未 tag、未发布版本）。
+- 单测 `node --test test/session-projection.test.mjs test/session-mirror.test.mjs`：36 项通过。
+
+### 15.4 LanoxWeb 真机样本只读证据（D5）
+
+只读路径：`~/.dsh/storages/dispatch-board.db`（`node:sqlite` readOnly）与 `~/.dsh/sessions/--Users-somnuszyy9527-workspace-dealkeys-lanox-web-cn--/session-fdfd8a3f-66a9-4fbf-9dcb-c6965776067d/session.v4.jsonl.zstd`（`zstd -dc` 只读解压）。未手工改写用户 SQLite 或 Session 日志；运行中的面板加载新 bundle 后自动对账并落库，最终账本：
+
+- thread `4a420851-43df-4e30-a2d1-6e9ea4567ed0`：`sync={cursor:1166,startSeq:10,syncedAt:…,running:false,pending:false}`，turns **11** 条，日志 seq 0..1166 共 1167 事件，重放 `currentTurnOpen=false`，无重复/无占位。
+- 保留原账本轮：agentTurn 1、2、4、6、7（report 长度分别 3052、2929、971、5201、3128）；补出 agentTurn 3（`origin:'system', sourceKind:'subagent-settled', promptSeq:351, reportLen:426`，起止 `2026-12-21T08:16:39.780Z–08:16:51.245Z`）与 agentTurn 5（`origin:'user', rpcId:'668c59f1-84ff-4575-88a7-d214f7dce9ee', promptSeq:563, task:'现在回到要调整的部分…', reportLen:16471`，起止 `2026-12-21T08:28:55.225Z–08:31:44.388Z`）。
+- 同一 Session 在本日后续真实发生的 turn 8–11（promptSeq 1007/1016/1051/1147，rpcId 8fee91f6/49a74f5f/8e286ed3/91dc5bb8，reportLen 753/889/1161/2880）也在账本中且报告完整；不是伪造/重复。初始样本仅 1/2/4/6/7 与缺失 3/5 的对照结论仍成立，最终快照为 11 个真实权威轮。
+- 验证时中间构建曾误建过 system/user 占位行；已在最终实现中于 reducer 重放及启动迁移清理，并重建/重载后只读确认最终库为上述 11 条干净记录（没有保留中间污染；也未手工删用户数据）。
+
+### 15.5 残留风险/未完成项
+
+- **D6 交互式真机动态验收未在用户真实运行环境执行**：为避免向用户真实 Session 注入测试 prompt/创建真实会话，未走“真机新卡外部 prompt/双窗口操作”；对应链路以 M1–M12 smoke 与单测覆盖，真机仅做上节只读核验。需要人工验收时可按 §13.3 在测试工作区执行。
+- 仍无 Host 侧原子 append/update 路由或多客户端单写者：若客户端在完成写回前崩溃、或从未加载新代码的旧客户端并发覆盖，账本行仍可能丢；已加载面板可通过日志/镜像重建，但不保证离线期间其他客户端永久保留。
+- 历史窗口被压缩/预算外且日志不可读时只能显式显示不完整/已停止原因，不能恢复不存在的正文；符合“不伪造”边界。

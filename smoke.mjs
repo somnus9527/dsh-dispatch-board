@@ -301,7 +301,7 @@ const sessionLogs = new Map()
 const sessionFollowers = new Map()
 /** Whether the Host desktop answers the open-path gestures in this run. */
 let desktopCanOpen = true
-let eventSeq = 100
+const sessionEventSeq = new Map()
 const agentTurnOf = new Map()
 /** Sessions whose admitted turn is parked on a request. */
 const blockedSessions = new Set()
@@ -320,11 +320,36 @@ function sessionLog(sessionId) {
   return log
 }
 
-function pushEvent(sessionId, type, data) {
-  const event = { type, seq: eventSeq++, time: Date.now(), data }
+function nextSessionSeq(sessionId) {
+  const next = sessionEventSeq.get(sessionId) ?? 0
+  sessionEventSeq.set(sessionId, next + 1)
+  return next
+}
+
+/** Append one durable Session event; sequence numbers are contiguous per Session. */
+function appendEvent(sessionId, type, data, time = Date.now(), notify = true) {
+  const event = { type, seq: nextSessionSeq(sessionId), time, data }
   sessionLog(sessionId).push(event)
-  for (const follower of sessionFollowers.get(sessionId) ?? []) follower(event)
+  if (notify) for (const follower of sessionFollowers.get(sessionId) ?? []) follower(event)
   return event
+}
+
+function pushEvent(sessionId, type, data, time = Date.now()) {
+  return appendEvent(sessionId, type, data, time, true)
+}
+
+/** Push a raw log event without waking followers (a quiet/dropped stream). */
+function pushRawEvent(sessionId, type, data, time = Date.now()) {
+  return appendEvent(sessionId, type, data, time, false)
+}
+
+/** Whether a Session log currently ends inside an open Turn. */
+function sessionLogOpen(log) {
+  for (let index = log.length - 1; index >= 0; index -= 1) {
+    if (log[index]?.type === 'turn/end') return false
+    if (log[index]?.type === 'turn/start') return true
+  }
+  return false
 }
 
 function nextAgentTurn(sessionId) {
@@ -464,8 +489,21 @@ const workspaceFiles = {
 
 /** Optional goal Remote face the stop tests can install through ctx.get. */
 let goalsRemote
+const ctxEffectDisposers = []
+function disposeCtxEffects() {
+  for (const disposer of ctxEffectDisposers.splice(0).reverse()) {
+    try { disposer() } catch { /* dispose best effort */ }
+  }
+}
 const ctx = {
-  effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },
+  effect(fn) {
+    const disposer = fn()
+    if (typeof disposer === 'function') {
+      ctxEffectDisposers.push(disposer)
+      return disposer
+    }
+    return () => {}
+  },
   // Cordis reads optional services through ctx.get; fileUpload is one of them.
   get(name) {
     if (name === 'remote.goals') return goalsRemote
@@ -622,18 +660,39 @@ const ctx = {
     session: {
       state: async (request) => {
         calls.push(['state', request])
+        const sessionId = request?.sessionId
+        if (sessionId === 's-recovered') {
+          return {
+            ok: true,
+            value: { cursor: 12, active: false, running: false, queue: null, pendingInput: [] },
+          }
+        }
+        const log = sessionLog(sessionId)
+        const lastEvent = log.length > 0 ? log[log.length - 1] : undefined
+        const cursor = typeof lastEvent?.seq === 'number' ? lastEvent.seq : -1
+        const queueRows = heldPrompts
+          .map((held, index) => ({ held, index }))
+          .filter(item => item.held.sessionId === sessionId)
+          .map(item => ({
+            id: `m-${item.index}`,
+            placement: 'queued',
+            rpcId: item.held.requestId,
+            content: item.held.content,
+          }))
+        const open = sessionLogOpen(log)
+        const active = open || queueRows.length > 0
+        const status = statusMap.get(sessionId)
+        const pending = status?.pendingInteraction
+        const pendingInput = pending === undefined || pending === null ? [] : [pending.kind === 'question' ? 'question' : 'approval']
         return {
           ok: true,
           value: {
-            cursor: eventSeq,
-            running: stateRunning,
-            // Held prompts are the rows a card's queued turn must find again.
-            queue: heldPrompts.map((held, index) => ({
-              id: `m-${index}`,
-              placement: 'queued',
-              rpcId: held.requestId,
-              content: held.content,
-            })),
+            cursor,
+            active,
+            running: active,
+            // A Session with no live Agent exposes no readable queue.
+            queue: active ? queueRows : null,
+            pendingInput,
           },
         }
       },
@@ -674,6 +733,14 @@ const ctx = {
         if (scripted === 'error') {
           queueMicrotask(() => endTurn(sessionId, turn, text, 'error'))
           return { ok: true, value: { accepted: true } }
+        }
+        if (scripted === 'network-after-accept') {
+          queueMicrotask(() => endTurn(sessionId, turn, text))
+          throw new Error('network connection dropped after admission')
+        }
+        if (scripted === 'timeout-after-accept') {
+          queueMicrotask(() => endTurn(sessionId, turn, text))
+          return await new Promise(() => {})
         }
         if (scripted === 'context-then-end') {
           // The runtime injects a time-context message mid-turn; the turn must
@@ -721,11 +788,12 @@ const ctx = {
       follow: async function* follow(request, signal) {
         const sessionId = request?.address?.sessionId
         calls.push(['follow', sessionId])
+        const snapshotLog = sessionLog(sessionId)
         yield {
           type: 'snapshot',
           header: { id: sessionId },
-          cursor: eventSeq - 1,
-          records: sessionLog(sessionId).map(event => ({ type: 'event', event })),
+          cursor: snapshotLog.length > 0 ? snapshotLog[snapshotLog.length - 1].seq : -1,
+          records: snapshotLog.map(event => ({ type: 'event', event })),
           hasMore: false,
           projections: {},
         }
@@ -755,6 +823,31 @@ const ctx = {
       events: async (request) => {
         calls.push(['events', request])
         const sessionId = request?.address?.sessionId
+        // Mirror catch-up pages are requested with an explicit throughSeq cut.
+        if (typeof request?.throughSeq === 'number') {
+          if (sessionId === 's-recovered') {
+            const recoveredRecords = [
+              { type: 'event', event: { type: 'user/message', seq: 10, time: now - 500_000, data: { content: [{ type: 'text', text: '重载时已经结束的一轮' }] } } },
+              { type: 'event', event: { type: 'assistant/message', seq: 11, time: now - 500_000, data: { message: { content: [{ type: 'text', text: '日志里恢复的回复' }] } } } },
+              { type: 'event', event: { type: 'turn/end', seq: 12, time: now - 500_000, data: { turn: 4, reason: { kind: 'completed' } } } },
+            ]
+            const filtered = recoveredRecords.filter(record => record.event.seq <= request.throughSeq
+              && (request.beforeSeq === undefined || record.event.seq < request.beforeSeq))
+            return { ok: true, value: { records: filtered, hasMore: false, cursor: request.throughSeq } }
+          }
+          let events = sessionLog(sessionId).filter(event => event.seq <= request.throughSeq)
+          if (request.beforeSeq !== undefined) events = events.filter(event => event.seq < request.beforeSeq)
+          const size = typeof request.maxMessages === 'number' ? request.maxMessages : 500
+          const page = events.slice(-size)
+          return {
+            ok: true,
+            value: {
+              records: page.map(event => ({ type: 'event', event })),
+              hasMore: events.length > page.length,
+              cursor: request.throughSeq,
+            },
+          }
+        }
         // A process row opened on demand reads the live log by position.
         if (typeof request?.beforeSeq === 'number') {
           const page = sessionLog(sessionId)
@@ -953,6 +1046,12 @@ function interpolate(key, params) {
     forkConfirmAsk: '从「{title}」分叉出新会话？', forkConfirmContext: '该会话上下文已 {percent}%',
     forkConfirmAdvice: '建议交接并新开（分叉会继承整段历史）',
     running: '运行中', queued: '排队中', done: '已完成', failed: '失败', stopped: '已停止', needsInput: '需要你确认',
+    syncing: '同步中', statusUnknown: '状态未知', settlingTurns: '收尾同步中',
+    runningSyncing: '运行中 · 正在同步轮次…', historyIncomplete: '历史记录不完整，部分轮次未能取回',
+    syncInterrupted: '同步中断，最后同步于 {time}', sessionUnavailable: '会话不可用',
+    promptUnconfirmed: '发送结果未确认：{message}；已核对会话队列与日志，确认未送达，请重试',
+    sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
+    fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
     mentionHint: '↑↓ 选择', mentionEmpty: '没有匹配的会话或工作区', timeJustNow: '刚刚', ctxLabel: '上下文',
     expand: '展开', collapse: '收起', close: '关闭', refreshTitle: '刷新会话列表', settingsHint: '设置只保存在本机',
     qqRelay: 'QQ 小秘书接管', qqRelayOn: '已接管', qqRelayOff: '走本地', qqRelaySaving: '切换中…',
@@ -1226,6 +1325,9 @@ const boardFetch = async (input, init = {}) => {
     return boardHostReply({ ok: true, api: 1, rev: 1, counts: boardHost.global.importedCounts })
   }
   if (route === 'write' && method === 'POST') {
+    if (typeof body.baseRev === 'number' && body.baseRev !== boardHost.rev) {
+      return boardHostReply({ ok: false, error: 'rev-conflict', rev: boardHost.rev }, 409)
+    }
     for (const op of body.ops ?? []) {
       const table = op.table === 'threads' ? boardHost.threads : op.table === 'turns' ? boardHost.turns : null
       if (table === null) continue
@@ -3444,6 +3546,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
   ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null },
 }))
+disposeCtxEffects()
 exported.apply(ctx)
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
 const migratedMain = registrations.get('main')
@@ -3508,6 +3611,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
   ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: ['w1'] },
 }))
+disposeCtxEffects()
 exported.apply(ctx)
 await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
 const resumedMain = registrations.get('main')
@@ -3535,6 +3639,7 @@ expect(!resumeHost.textContent.includes('已派发，等待结果'), 'a resolved
 // stays in the document (the earlier hosts are removed, not just unmounted).
 const reseed = async (payload) => {
   for (const node of [...document.body.children]) if (node.id !== 'root') node.remove()
+  disposeCtxEffects()
   resetBoardHost()
   window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify(payload))
   exported.apply(ctx)
@@ -3658,14 +3763,10 @@ const lateCase = await reseed({
 await waitFor(() => lateCase.host.querySelector('.db-card')?.getAttribute('data-status') === 'running',
   'the inherited turn should be running before its delayed ending arrives')
 const lateAt = Date.now()
-sessionLog('s-late').push(
-  {
-    type: 'assistant/message', seq: 700, time: lateAt,
-    data: { turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '迟到的收尾回复' }] } },
-  },
-  { type: 'turn/end', seq: 701, time: lateAt + 1, data: { turn: 3, reason: { kind: 'completed' } } },
-)
-eventSeq = Math.max(eventSeq, 702)
+pushRawEvent('s-late', 'assistant/message', {
+  turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '迟到的收尾回复' }] },
+}, lateAt)
+pushRawEvent('s-late', 'turn/end', { turn: 3, reason: { kind: 'completed' } }, lateAt + 1)
 await act(async () => { publishStatus('s-late', undefined, false) })
 await waitFor(() => lateCase.host.querySelector('.db-card')?.getAttribute('data-status') === 'done',
   'the idle guard should re-read the log and recover the delayed ending', 7000)
@@ -3683,13 +3784,10 @@ expect(text().includes('本轮回声：带上下文的一轮'), 'the reply shoul
 // 6i. A reattached stream whose page starts after the turn's own boundaries
 //     (cut by message count) still closes it from the event order.
 const cutAt = Date.now() - 60_000
-sessionLog('s-cut').push(
-  {
-    type: 'assistant/message', seq: 500, time: cutAt + 30_000,
-    data: { turn: 7, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '长轮里已经写了一半的结论' }] } },
-  },
-  { type: 'turn/end', seq: 501, time: cutAt + 31_000, data: { turn: 7, reason: { kind: 'completed' } } },
-)
+pushRawEvent('s-cut', 'assistant/message', {
+  turn: 7, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '长轮里已经写了一半的结论' }] },
+}, cutAt + 30_000)
+pushRawEvent('s-cut', 'turn/end', { turn: 7, reason: { kind: 'completed' } }, cutAt + 31_000)
 const cut = await reseed({
   v: 4,
   threads: [{
@@ -6174,6 +6272,492 @@ expect(boardHost.arena.games.length === 0 && boardHost.arena.events.size === 0,
   'deleting a game should remove its snapshot and timeline')
 expect(document.querySelector('[data-db="arena-error"]') === null,
   'deleting a selected game should not leave a stale detail-fetch error behind')
+
+
+// ---------------------------------------------------------------------------
+// Session mirror: authoritative status, external turns, steering, goal/system
+// wakes, backfill, rev-conflict, prompt confirmation and ownership.
+// ---------------------------------------------------------------------------
+{
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const seedTurnLog = (sessionId, turn, rpcId, task, answer) => {
+    agentTurnOf.set(sessionId, Math.max(agentTurnOf.get(sessionId) ?? 0, turn))
+    pushEvent(sessionId, 'turn/start', { turn })
+    pushEvent(sessionId, 'user/message', {
+      role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text: task }],
+    })
+    pushEvent(sessionId, 'assistant/message', {
+      turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: answer }] },
+    })
+    pushEvent(sessionId, 'turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  const cardByTitle = title => cards().find(card => card.querySelector('.db-card-title')?.textContent === title)
+  const cardTasks = card => [...card.querySelectorAll('.db-turn')].map(node => node.textContent).join(' | ')
+  const mountAt = async payload => {
+    waitScript.length = 0
+    holdPrompts = 0
+    heldPrompts.length = 0
+    openTurns.length = 0
+    blockedSessions.clear()
+    const view = await reseed(payload)
+    await act(async () => { await pause(950) })
+    await flush()
+    return view
+  }
+  const baseSeed = {
+    ...LEDGER_SHELL,
+    v: 4,
+  }
+
+  // M1. A completed card is pulled live by an external Session prompt, then
+  //     closes that new turn with its answer; the old turn is untouched.
+  seedTurnLog('s-mirror-ext', 1, 'rpc-ext-old', '旧任务', '旧回复')
+  const extCard = await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-ext', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '外部拉起卡',
+      mode: 'continue', sessionId: 's-mirror-ext', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{
+        id: 'mirror-ext:1', task: '旧任务', status: 'done', createdAt: Date.now() - 60_000,
+        startedAt: Date.now() - 60_000, endedAt: Date.now() - 50_000, report: '旧回复',
+        requestId: 'rpc-ext-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board',
+      }],
+    }],
+  })
+  const extCardNode = () => document.querySelector('.db-card')
+  expect(extCardNode()?.getAttribute('data-status') === 'done', 'seeded completed card should be done')
+  pushEvent('s-mirror-ext', 'turn/start', { turn: 2 })
+  pushEvent('s-mirror-ext', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-ext-new' }, content: [{ type: 'text', text: '外部用户新任务' }],
+  })
+  publishStatus('s-mirror-ext', undefined, true)
+  await flush()
+  await waitFor(() => extCardNode()?.getAttribute('data-status') === 'running'
+    && extCardNode().textContent.includes('外部用户新任务'), 'completed card to follow an external prompt immediately')
+  pushEvent('s-mirror-ext', 'assistant/message', {
+    turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '外部新回复' }] },
+  })
+  pushEvent('s-mirror-ext', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-ext', undefined, false)
+  await flush()
+  await waitFor(() => extCardNode()?.getAttribute('data-status') === 'done'
+    && extCardNode().textContent.includes('外部新回复'), 'external turn to finish with its report')
+  await waitFor(() => hostTurns().filter(row => row.threadId === 'mirror-ext').length === 2,
+    'external prompt to persist its own turn')
+  const extHostTurns = hostTurns().filter(row => row.threadId === 'mirror-ext').sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  expect(extHostTurns[0].report === '旧回复' && extHostTurns[1].origin === 'user'
+    && extHostTurns[1].requestId === 'rpc-ext-new' && extHostTurns[1].report === '外部新回复',
+  `external turn must be one new owner turn, saw ${JSON.stringify(extHostTurns.map(t => [t.origin, t.requestId, t.report]))}`)
+
+  // M2. An unknown rpcId inside the active agentTurn is a steer, not a second turn.
+  pushEvent('s-mirror-steer', 'turn/start', { turn: 1 })
+  pushEvent('s-mirror-steer', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-steer-main' }, content: [{ type: 'text', text: '主任务' }],
+  })
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-steer', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '插话卡',
+      mode: 'continue', sessionId: 's-mirror-steer', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{
+        id: 'mirror-steer:1', task: '主任务', status: 'running', createdAt: Date.now() - 60_000,
+        startedAt: Date.now() - 60_000, requestId: 'rpc-steer-main', agentTurn: 1, promptSeq: 1, origin: 'board',
+      }],
+    }],
+  })
+  publishStatus('s-mirror-steer', undefined, true)
+  await flush()
+  await waitFor(() => document.querySelector('.db-card')?.getAttribute('data-status') === 'running', 'steer card to run')
+  pushEvent('s-mirror-steer', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-steer-extra' }, content: [{ type: 'text', text: '插进来的补充' }],
+  })
+  await flush()
+  await waitFor(() => document.querySelector('.db-card')?.textContent.includes('插进来的补充'), 'steer text to land in the running turn')
+  pushEvent('s-mirror-steer', 'assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '带插话的回复' }] },
+  })
+  pushEvent('s-mirror-steer', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-steer', undefined, false)
+  await flush()
+  await waitFor(() => document.querySelector('.db-card')?.getAttribute('data-status') === 'done', 'steered turn to finish')
+  await waitFor(() => {
+    const rows = hostTurns().filter(row => row.threadId === 'mirror-steer')
+    return rows.length === 1 && rows[0].report === '带插话的回复'
+      && rows[0].steers?.some(line => line.text === '插进来的补充') === true
+  }, 'the one steered turn with its text and answer to persist')
+  expect(hostTurns().filter(row => row.threadId === 'mirror-steer').length === 1,
+    'a steer must never add a duplicate turn')
+
+  // M3. Goal rounds stay one turn per agent turn, including a new goal round after done.
+  seedTurnLog('s-mirror-goal', 1, 'rpc-goal-old', '旧任务', '旧回复')
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-goal', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '目标续跑卡',
+      mode: 'continue', sessionId: 's-mirror-goal', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{
+        id: 'mirror-goal:1', task: '旧任务', status: 'done', createdAt: Date.now() - 60_000,
+        startedAt: Date.now() - 60_000, endedAt: Date.now() - 50_000, report: '旧回复',
+        requestId: 'rpc-goal-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board',
+      }],
+    }],
+  })
+  pushEvent('s-mirror-goal', 'turn/start', { turn: 2 })
+  pushEvent('s-mirror-goal', 'user/message', {
+    role: 'user', source: { kind: 'goal', goalId: 'goal-mirror', revision: 1, round: 1 },
+    content: [{ type: 'text', text: '目标第一轮' }],
+  })
+  publishStatus('s-mirror-goal', undefined, true)
+  await flush()
+  await waitFor(() => cardByTitle('目标续跑卡')?.getAttribute('data-status') === 'running', 'goal round 1 to run')
+  pushEvent('s-mirror-goal', 'assistant/message', {
+    turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '目标第一轮完成' }] },
+  })
+  pushEvent('s-mirror-goal', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-goal', undefined, false)
+  await flush()
+  await waitFor(() => cardByTitle('目标续跑卡')?.getAttribute('data-status') === 'done', 'goal round 1 to finish')
+  pushEvent('s-mirror-goal', 'turn/start', { turn: 3 })
+  pushEvent('s-mirror-goal', 'user/message', {
+    role: 'user', source: { kind: 'goal', goalId: 'goal-mirror', revision: 1, round: 2 },
+    content: [{ type: 'text', text: '目标第二轮' }],
+  })
+  publishStatus('s-mirror-goal', undefined, true)
+  await flush()
+  await waitFor(() => cardByTitle('目标续跑卡')?.getAttribute('data-status') === 'running'
+    && cardByTitle('目标续跑卡').textContent.includes('目标第二轮'), 'a new goal round after done to run')
+  pushEvent('s-mirror-goal', 'assistant/message', {
+    turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '目标第二轮完成' }] },
+  })
+  pushEvent('s-mirror-goal', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-goal', undefined, false)
+  await flush()
+  await waitFor(() => hostTurns().filter(row => row.threadId === 'mirror-goal').length === 3, 'both goal rounds to persist')
+  const goalTurns = hostTurns().filter(row => row.threadId === 'mirror-goal').sort((a, b) => (a.agentTurn ?? 0) - (b.agentTurn ?? 0))
+  expect(goalTurns[1].origin === 'goal' && goalTurns[1].goalRound === 1 && goalTurns[2].goalRound === 2
+    && goalTurns[2].requestId === undefined, 'goal identity should attribute each internal follow-up once')
+
+  // M4. A subagent-settled system wake creates its own turn; injected context does not.
+  seedTurnLog('s-mirror-wake', 1, 'rpc-wake-old', '旧任务', '旧回复')
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-wake', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '系统唤醒卡',
+      mode: 'continue', sessionId: 's-mirror-wake', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{
+        id: 'mirror-wake:1', task: '旧任务', status: 'done', createdAt: Date.now() - 60_000,
+        startedAt: Date.now() - 60_000, endedAt: Date.now() - 50_000, report: '旧回复',
+        requestId: 'rpc-wake-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board',
+      }],
+    }],
+  })
+  pushEvent('s-mirror-wake', 'turn/start', { turn: 2 })
+  pushEvent('s-mirror-wake', 'user/message', {
+    role: 'user', source: { kind: 'subagent-settled', summary: '子代理回执续跑', senderSessionId: 'child-9' },
+    content: [{ type: 'text', text: 'Background subagent finished' }],
+  })
+  publishStatus('s-mirror-wake', undefined, true)
+  await flush()
+  await waitFor(() => cardByTitle('系统唤醒卡')?.getAttribute('data-status') === 'running', 'system wake turn to run')
+  pushEvent('s-mirror-wake', 'user/message', {
+    role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Time sampled mid-turn' }],
+  })
+  await flush()
+  await act(async () => { await pause(350) })
+  expect(hostTurns().filter(row => row.threadId === 'mirror-wake').length === 2,
+    'injected context must not create a third turn')
+  pushEvent('s-mirror-wake', 'assistant/message', {
+    turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '唤醒轮回答' }] },
+  })
+  pushEvent('s-mirror-wake', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-wake', undefined, false)
+  await flush()
+  await waitFor(() => cardByTitle('系统唤醒卡')?.getAttribute('data-status') === 'done'
+    && cardByTitle('系统唤醒卡').textContent.includes('唤醒轮回答'), 'system wake turn to complete')
+  const wakeTurn = hostTurns().find(row => row.threadId === 'mirror-wake' && row.agentTurn === 2)
+  expect(wakeTurn?.origin === 'system' && wakeTurn.sourceKind === 'subagent-settled',
+    'system wake should carry its origin and sourceKind')
+
+  // M5. Old ledger backfill recovers the missing middle turn and preserves existing answers.
+  seedTurnLog('s-mirror-backfill', 1, 'rpc-bf-1', '第一轮', '日志一')
+  seedTurnLog('s-mirror-backfill', 2, 'rpc-bf-2', '缺失的第二轮', '日志二')
+  seedTurnLog('s-mirror-backfill', 3, 'rpc-bf-3', '第三轮', '日志三')
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-backfill', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '回填卡',
+      mode: 'continue', sessionId: 's-mirror-backfill', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [
+        { id: 'mirror-backfill:1', task: '第一轮', status: 'done', createdAt: Date.now() - 60_000, report: '原一', requestId: 'rpc-bf-1', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board' },
+        { id: 'mirror-backfill:3', task: '第三轮', status: 'done', createdAt: Date.now() - 40_000, report: '原三', requestId: 'rpc-bf-3', agentTurn: 3, promptSeq: 9, endReason: 'completed', origin: 'board' },
+      ],
+    }],
+  })
+  await waitFor(() => hostTurns().filter(row => row.threadId === 'mirror-backfill').length === 3, 'backfill to recover the missing turn')
+  const backfilled = hostTurns().filter(row => row.threadId === 'mirror-backfill').sort((a, b) => (a.agentTurn ?? 0) - (b.agentTurn ?? 0))
+  expect(backfilled.map(row => row.agentTurn).join(',') === '1,2,3'
+    && backfilled[0].report === '原一' && backfilled[2].report === '原三' && backfilled[1].report === '日志二',
+  `backfill should merge only the missing turn, saw ${JSON.stringify(backfilled.map(row => [row.agentTurn, row.report]))}`)
+
+  // M6. Two cards bound to one Session: only the newest open owner claims new turns.
+  seedTurnLog('s-mirror-owner', 1, 'rpc-owner-old', '共享旧任务', '共享旧回复')
+  await mountAt({
+    ...baseSeed,
+    threads: [
+      {
+        id: 'mirror-owner-a', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '旧所有者卡',
+        mode: 'continue', sessionId: 's-mirror-owner', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 40_000,
+        turns: [{ id: 'mirror-owner-a:1', task: '共享旧任务', status: 'done', createdAt: Date.now() - 60_000, report: '共享旧回复', requestId: 'rpc-owner-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board' }],
+      },
+      {
+        id: 'mirror-owner-b', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '新所有者卡',
+        mode: 'continue', sessionId: 's-mirror-owner', createdAt: Date.now() - 50_000, updatedAt: Date.now() - 30_000,
+        turns: [{ id: 'mirror-owner-b:1', task: '共享旧任务', status: 'done', createdAt: Date.now() - 50_000, report: '共享旧回复', requestId: 'rpc-owner-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board' }],
+      },
+    ],
+  })
+  pushEvent('s-mirror-owner', 'turn/start', { turn: 2 })
+  pushEvent('s-mirror-owner', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-owner-new' }, content: [{ type: 'text', text: '只归新所有者' }],
+  })
+  publishStatus('s-mirror-owner', undefined, true)
+  await flush()
+  await waitFor(() => cardByTitle('新所有者卡')?.getAttribute('data-status') === 'running', 'owner card to claim the new external turn')
+  expect(!cardByTitle('旧所有者卡')?.textContent.includes('只归新所有者'), 'non-owner card must keep its historical snapshot')
+  pushEvent('s-mirror-owner', 'assistant/message', {
+    turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '所有者回复' }] },
+  })
+  pushEvent('s-mirror-owner', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-owner', undefined, false)
+  await flush()
+  await waitFor(() => cardByTitle('新所有者卡')?.getAttribute('data-status') === 'done', 'owner card to finish new turn')
+  await waitFor(() => hostTurns().filter(row => row.threadId === 'mirror-owner-b').length === 2, 'new turn to belong to owner card')
+  expect(hostTurns().filter(row => row.threadId === 'mirror-owner-a').length === 1,
+    'non-owner card must not receive a duplicate turn')
+
+  // M7. Unknown/unavailable authority is shown as unknown, never as the stored terminal.
+  const realMirrorState = ctx.remote.session.state
+  let failMirrorState = true
+  ctx.remote.session.state = async (request) => {
+    if (request.sessionId === 's-mirror-unknown' && failMirrorState) throw new Error('host offline')
+    if (request.sessionId === 's-mirror-emptyrun') {
+      return { ok: true, value: { cursor: -1, active: true, running: true, queue: [], pendingInput: [] } }
+    }
+    return realMirrorState(request)
+  }
+  seedTurnLog('s-mirror-unknown', 1, 'rpc-unknown-old', '未知旧任务', '未知旧回复')
+  await mountAt({
+    ...baseSeed,
+    threads: [
+      {
+        id: 'mirror-unknown', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '未知状态卡',
+        mode: 'continue', sessionId: 's-mirror-unknown', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+        turns: [{ id: 'mirror-unknown:1', task: '未知旧任务', status: 'done', createdAt: Date.now() - 60_000, report: '未知旧回复', requestId: 'rpc-unknown-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board' }],
+      },
+      {
+        id: 'mirror-emptyrun', workspaceId: 'w2', workspaceTitle: 'b2b-web', title: '运行占位卡',
+        mode: 'continue', sessionId: 's-mirror-emptyrun', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+        turns: [{ id: 'mirror-emptyrun:1', task: '占位旧任务', status: 'done', createdAt: Date.now() - 60_000, report: '占位旧回复', requestId: 'rpc-empty-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board' }],
+      },
+    ],
+  })
+  await waitFor(() => cardByTitle('未知状态卡')?.getAttribute('data-status') === 'unknown'
+    && cardByTitle('未知状态卡').textContent.includes('状态未知'), 'unavailable Session state to render status unknown')
+  await waitFor(() => cardByTitle('运行占位卡')?.textContent.includes('运行中 · 正在同步轮次…'),
+    'authority running with no projected turn to show a running placeholder')
+  failMirrorState = false
+  window.dispatchEvent(new window.Event('online'))
+  await flush()
+  await waitFor(() => cardByTitle('未知状态卡')?.getAttribute('data-status') === 'done',
+    'reconnect to recover the terminal state after the Session becomes readable')
+  ctx.remote.session.state = realMirrorState
+
+  // M8. Prompt RPC network failure/timeout after Host admission confirms from
+  //     queue/log instead of failing or re-sending; the turn lands once.
+  seedTurnLog('s-mirror-net', 1, 'rpc-net-old', '旧任务', '旧回复')
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-net', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '确认发送卡',
+      mode: 'continue', sessionId: 's-mirror-net', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{ id: 'mirror-net:1', task: '旧任务', status: 'done', createdAt: Date.now() - 60_000, report: '旧回复', requestId: 'rpc-net-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board' }],
+    }],
+  })
+  const sendReplyOnNet = async (text) => {
+    const card = cardByTitle('确认发送卡')
+    if (!card.querySelector('.db-reply')) {
+      await click([...card.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+    }
+    await typeIntoEditor(card.querySelector('.db-reply .db-input'), text)
+    await click([...card.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+  }
+  const promptCallsForNet = () => calls.filter(([name, request]) => name === 'prompt' && request?.sessionId === 's-mirror-net').length
+  const beforeNet = promptCallsForNet()
+  waitScript.push('network-after-accept')
+  await sendReplyOnNet('网络断开但已接收')
+  await waitFor(() => cardByTitle('确认发送卡')?.getAttribute('data-status') === 'done'
+    && cardByTitle('确认发送卡').textContent.includes('网络断开但已接收'), 'network-dropped prompt to confirm from the log')
+  expect(promptCallsForNet() === beforeNet + 1, 'a network-dropped prompt must not be auto-sent twice')
+  waitScript.push('timeout-after-accept')
+  await sendReplyOnNet('超时但已接收')
+  await waitFor(() => cardByTitle('确认发送卡')?.getAttribute('data-status') === 'done'
+    && cardByTitle('确认发送卡').textContent.includes('超时但已接收'), 'timed-out prompt to confirm from the log', 6500)
+  expect(promptCallsForNet() === beforeNet + 2, 'a timed-out prompt must not be auto-sent twice')
+  expect(!cardByTitle('确认发送卡')?.textContent.includes('发送结果未确认'), 'confirmed prompts must not show an unconfirmed error')
+
+  // M9. Queue cancellation refused by the Host stays queued for reconciliation;
+  //     a later confirmed withdrawal removes it without a stopped tombstone.
+  agentTurnOf.set('s-mirror-cancel', 1)
+  pushEvent('s-mirror-cancel', 'turn/start', { turn: 1 })
+  pushEvent('s-mirror-cancel', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-cancel-main' }, content: [{ type: 'text', text: '正在跑的主任务' }],
+  })
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-cancel', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '排队取消卡',
+      mode: 'continue', sessionId: 's-mirror-cancel', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{ id: 'mirror-cancel:1', task: '正在跑的主任务', status: 'running', createdAt: Date.now() - 60_000, startedAt: Date.now() - 60_000, requestId: 'rpc-cancel-main', agentTurn: 1, promptSeq: 1, origin: 'board' }],
+    }],
+  })
+  publishStatus('s-mirror-cancel', undefined, true)
+  await flush()
+  await waitFor(() => cardByTitle('排队取消卡')?.getAttribute('data-status') === 'running', 'cancel fixture to run')
+  holdPrompts = 1
+  {
+    const card = cardByTitle('排队取消卡')
+    await click([...card.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+    await typeIntoEditor(card.querySelector('.db-reply .db-input'), '要取消的排队')
+    await click([...card.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+  }
+  await waitFor(() => cardByTitle('排队取消卡')?.querySelector('.db-queue-row') !== null, 'queued reply to wait in the strip')
+  const realUpdateQueue = ctx.remote.session.updateQueue
+  let refuseRemove = true
+  ctx.remote.session.updateQueue = async (request) => {
+    if (request?.sessionId === 's-mirror-cancel' && request?.action?.kind === 'remove' && refuseRemove) {
+      refuseRemove = false
+      return { ok: false, error: { code: 'gateway/internal', message: 'queue write failed' } }
+    }
+    return realUpdateQueue(request)
+  }
+  await click(cardByTitle('排队取消卡').querySelector('.db-queue-row .db-queue-cancel'))
+  await flush()
+  await act(async () => { await pause(100) })
+  expect(cardByTitle('排队取消卡')?.querySelector('.db-queue-row') !== null,
+    'a refused queue withdrawal must keep the prompt queued pending reconciliation')
+  expect(!cardByTitle('排队取消卡')?.textContent.includes('本轮已停止'),
+    'a refused queue withdrawal must not fabricate a stopped turn')
+  await click(cardByTitle('排队取消卡').querySelector('.db-queue-row .db-queue-cancel'))
+  await waitFor(() => cardByTitle('排队取消卡')?.querySelector('.db-queue-row') === null, 'confirmed withdrawal to clear the queue row')
+  ctx.remote.session.updateQueue = realUpdateQueue
+  heldPrompts.length = 0
+  holdPrompts = 0
+
+  // M10. Rev-conflict: another client writes first; our just-sent turn must not
+  //      be swallowed and the Host snapshot keeps both clients' rows.
+  seedTurnLog('s-mirror-conflict', 1, 'rpc-conflict-old', '冲突旧任务', '冲突旧回复')
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-conflict', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '冲突合并卡',
+      mode: 'continue', sessionId: 's-mirror-conflict', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{ id: 'mirror-conflict:1', task: '冲突旧任务', status: 'done', createdAt: Date.now() - 60_000, report: '冲突旧回复', requestId: 'rpc-conflict-old', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board' }],
+    }],
+  })
+  await waitFor(() => hostThreads().some(row => row.id === 'mirror-conflict'), 'conflict fixture to reach the Host ledger')
+  // Simulate another client committing a rev bump and its own card.
+  boardHost.rev += 1
+  boardHost.global = { ...boardHost.global, rev: boardHost.rev }
+  boardHost.threads.set('other-client-card', {
+    id: 'other-client-card', workspaceId: 'w2', workspaceTitle: 'b2b-web', title: '别端卡片',
+    mode: 'continue', createdAt: Date.now() - 20_000, updatedAt: Date.now() - 10_000, turns: [],
+  })
+  boardHost.turns.set('other-client-card_other-turn', {
+    id: 'other-turn', threadId: 'other-client-card', order: 0, task: '别端任务', status: 'done',
+    createdAt: Date.now() - 20_000, report: '别端回复', origin: 'board',
+  })
+  waitScript.push('completed')
+  {
+    const card = cardByTitle('冲突合并卡')
+    await click([...card.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
+    await typeIntoEditor(card.querySelector('.db-reply .db-input'), '冲突里发出的回复')
+    await click([...card.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+  }
+  await waitFor(() => hostTurns().some(row => row.threadId === 'mirror-conflict'
+    && row.task !== '冲突旧任务' && row.report?.includes('本轮回声：冲突里发出的回复')),
+  'rev-conflict merge to persist the sent turn after reconciliation', 5000)
+  await waitFor(() => hostThreads().some(row => row.id === 'other-client-card')
+    && hostTurns().some(row => row.threadId === 'other-client-card' && row.task === '别端任务'),
+  'rev-conflict merge to keep the other client row')
+  expect(hostTurns().filter(row => row.threadId === 'mirror-conflict').length === 2,
+    'rev-conflict must keep the previously persisted turn and the newly sent one')
+  expect(cardByTitle('冲突合并卡')?.getAttribute('data-status') === 'done',
+    'the conflicted card should converge to its authoritative terminal state')
+
+  // M11. A dropped follow stream never fails the turn; reconnect catches up the log.
+  pushEvent('s-mirror-drop', 'turn/start', { turn: 1 })
+  pushEvent('s-mirror-drop', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-drop-main' }, content: [{ type: 'text', text: '断流重连任务' }],
+  })
+  const realFollow = ctx.remote.session.follow
+  let dropOnce = true
+  ctx.remote.session.follow = async function* (request, signal) {
+    if (request?.address?.sessionId === 's-mirror-drop' && dropOnce) {
+      dropOnce = false
+      throw new Error('stream dropped')
+    }
+    yield* realFollow(request, signal)
+  }
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-drop', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '断流重连卡',
+      mode: 'continue', sessionId: 's-mirror-drop', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{ id: 'mirror-drop:1', task: '断流重连任务', status: 'running', createdAt: Date.now() - 60_000, startedAt: Date.now() - 60_000, requestId: 'rpc-drop-main', agentTurn: 1, promptSeq: 1, origin: 'board' }],
+    }],
+  })
+  publishStatus('s-mirror-drop', undefined, true)
+  await flush()
+  await waitFor(() => cardByTitle('断流重连卡')?.getAttribute('data-status') === 'running', 'drop fixture to run')
+  await act(async () => { await pause(700) })
+  expect(cardByTitle('断流重连卡')?.getAttribute('data-status') === 'running'
+    && !cardByTitle('断流重连卡')?.textContent.includes('失败'), 'a dropped stream must not fail the running turn')
+  pushEvent('s-mirror-drop', 'assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '重连后的回复' }] },
+  })
+  pushEvent('s-mirror-drop', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-drop', undefined, false)
+  await flush()
+  await waitFor(() => cardByTitle('断流重连卡')?.getAttribute('data-status') === 'done'
+    && cardByTitle('断流重连卡').textContent.includes('重连后的回复'), 'reconnected mirror to settle the turn', 4000)
+  ctx.remote.session.follow = realFollow
+
+  // M12. A reload while running recovers the reply when the ending arrives later.
+  pushEvent('s-mirror-reload', 'turn/start', { turn: 1 })
+  pushEvent('s-mirror-reload', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-reload-main' }, content: [{ type: 'text', text: '刷新中的任务' }],
+  })
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-reload', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '重载恢复卡',
+      mode: 'continue', sessionId: 's-mirror-reload', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{ id: 'mirror-reload:1', task: '刷新中的任务', status: 'running', createdAt: Date.now() - 60_000, startedAt: Date.now() - 60_000, requestId: 'rpc-reload-main', agentTurn: 1, promptSeq: 1, origin: 'board' }],
+    }],
+  })
+  publishStatus('s-mirror-reload', undefined, true)
+  await flush()
+  await waitFor(() => cardByTitle('重载恢复卡')?.getAttribute('data-status') === 'running', 'reload fixture to run')
+  await act(async () => { await pause(300) })
+  pushRawEvent('s-mirror-reload', 'assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '重载后补回的回复' }] },
+  })
+  pushRawEvent('s-mirror-reload', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-reload', undefined, false)
+  await flush()
+  await waitFor(() => cardByTitle('重载恢复卡')?.getAttribute('data-status') === 'done'
+    && cardByTitle('重载恢复卡').textContent.includes('重载后补回的回复'), 'idle reconciliation to recover a late ending', 5000)
+}
 
 console.log(JSON.stringify({
   ok: true,

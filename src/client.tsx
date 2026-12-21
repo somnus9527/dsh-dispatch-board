@@ -28,6 +28,9 @@ import { pickActiveTurn } from './turn-rail.ts'
 import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
 import type { RecoveredOutcome } from './turn-recovery.ts'
 import { goalRoundOf, pickGoalTurn, settleTurnOutcome } from './turn-reconcile.ts'
+import { SessionMirror } from './session-mirror.ts'
+import { projectStatusOverlay, turnIsActive } from './session-projection.ts'
+import type { DisplayStatus, ProjectionApplyResult, StatusOverlay, ThreadSync, TurnOrigin } from './session-projection.ts'
 import { ArenaView } from './arena-view.tsx'
 import {
   WORKSPACE_TAG_MAX_WIDTH,
@@ -173,6 +176,8 @@ const FOLLOW_TAIL_MESSAGES = 500
 const TURN_UNATTRIBUTED = '这条记录缺少可核对的请求，旧版本没有收尾；会话可能已经结束，请重试'
 /** How often a card with still-queued turns compares them with the Host inbox. */
 const QUEUE_POLL_MS = 2_500
+/** How long session.prompt may wait before admission is checked from state/log. */
+const PROMPT_RPC_TIMEOUT_MS = 4_000
 /**
  * How long a failed turn's Session counts as its follow-up.
  *
@@ -382,6 +387,12 @@ interface Turn {
   steers?: SteeringLine[]
   /** Turn this one continues after a retry; set only on a retry's own turn. */
   resumeOf?: string
+  /** What started this turn: this card, an external user, goal, a system wake, or an old ledger. */
+  origin?: TurnOrigin
+  /** Source kind label for system-wake turns (subagent-settled, goal, …). */
+  sourceKind?: string
+  /** False when the log window did not cover this turn completely. */
+  projectionComplete?: boolean
   /**
    * This turn failed, but its Session kept running afterward: the Session went
    * on in a turn this card did not dispatch (a subagent message, injected
@@ -397,6 +408,8 @@ interface SteeringLine {
   text: string
   /** When the card folded it into the turn. */
   at: number
+  /** Session log seq of the steered user/message, for replay dedupe. */
+  seq?: number
 }
 
 /**
@@ -478,6 +491,10 @@ interface Thread {
   pendingKey?: string
   /** For a refinement card turned implementation: the permission presets it crossed. */
   permissionSwitch?: { from: string; to: string }
+  /** Durable mirror cursor and last authority snapshot. */
+  sync?: ThreadSync
+  /** Derived display state for the latest Session authority sample (runtime only). */
+  syncView?: StatusOverlay
 }
 
 /** Panel state that outlives a reload but is not a dispatch setting. */
@@ -1288,6 +1305,14 @@ const ZH: Dict = {
   turnStopped: '（本轮已停止）',
   queueLost: '排队未执行（会话已不在运行）',
   trackingLost: '面板重载后没追上这一轮的收尾；会话已空闲，结果请打开会话查看',
+  syncing: '同步中',
+  statusUnknown: '状态未知',
+  settlingTurns: '收尾同步中',
+  runningSyncing: '运行中 · 正在同步轮次…',
+  historyIncomplete: '历史记录不完整，部分轮次未能取回',
+  syncInterrupted: '同步中断，最后同步于 {time}',
+  sessionUnavailable: '会话不可用',
+  promptUnconfirmed: '发送结果未确认：{message}；已核对会话队列与日志，确认未送达，请重试',
   turnFailed: '本轮出错',
   sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
   retryWhileRunning: '会话还在跑，重试会排在它后面；等它停下再重试。',
@@ -2090,6 +2115,14 @@ const EN: Dict = {
   turnStopped: '(this turn was stopped)',
   queueLost: 'Never ran: the session is no longer running',
   trackingLost: 'The panel reloaded before this turn ended; the session is idle, so open it to read the result',
+  syncing: 'Syncing',
+  statusUnknown: 'Status unknown',
+  settlingTurns: 'Settling',
+  runningSyncing: 'Running · syncing turns…',
+  historyIncomplete: 'History incomplete: some turns could not be recovered',
+  syncInterrupted: 'Sync interrupted; last synced {time}',
+  sessionUnavailable: 'Session unavailable',
+  promptUnconfirmed: 'Delivery unconfirmed: {message}; the session queue and log show it never arrived, please retry',
   turnFailed: 'The turn failed',
   sessionContinuesNote: 'This turn failed, but its session is still working (in a turn this card did not dispatch); the card settles once the session goes idle.',
   retryWhileRunning: 'The session is still working, so a retry would queue behind it; retry once it goes idle.',
@@ -3730,7 +3763,7 @@ function turnShown(thread: Thread, turn: Turn): Status {
  * state that needs attention wins: a pending question, then a running turn,
  * then the queue, and only then the turn the card is showing.
  */
-function threadStatus(thread: Thread): Status {
+function legacyThreadStatus(thread: Thread): Status {
   const turns = thread.turns
   if (turns.some(turn => turn.status === 'needs-input')) return 'needs-input'
   if (turns.some(turn => turn.status === 'running')) return 'running'
@@ -3740,6 +3773,21 @@ function threadStatus(thread: Thread): Status {
   // is still in flight, so reporting the failure as final would say it stopped.
   if (turns.some(turn => turn.sessionContinues !== undefined)) return 'running'
   return currentTurn(thread)?.status ?? 'done'
+}
+
+function threadStatus(thread: Thread): DisplayStatus {
+  const view = thread.syncView
+  if (view === undefined) return legacyThreadStatus(thread)
+  // The data attribute keeps the legacy running bucket while the visible label
+  // says 收尾同步中 / Settling; it must never look like a confirmed terminal.
+  if (view.kind === 'settling') return 'running'
+  return view.status
+}
+
+function threadStatusLabel(thread: Thread, t: Locale): string {
+  const view = thread.syncView
+  if (view?.kind === 'settling') return t('settlingTurns')
+  return statusLabel(threadStatus(thread), t)
 }
 
 /** The turn that is running or waiting on the user, when the card has one. */
@@ -3860,7 +3908,7 @@ function ledgerRows(threads: readonly Thread[]): { threads: any[]; turns: any[] 
   const threadRows: any[] = []
   const turnRows: any[] = []
   for (const thread of threads) {
-    const { turns, ...rest } = thread
+    const { turns, syncView, ...rest } = thread
     threadRows.push(rest)
     turns.forEach((turn, order) => turnRows.push({ ...turn, threadId: thread.id, order }))
   }
@@ -3999,6 +4047,17 @@ function normalizeTurn(raw: any, index: number): Turn | undefined {
     // Re-derived from the Session's own running state on load; the stored value
     // only keeps the clock honest across a reload.
     ...(typeof raw.sessionContinues?.since === 'number' ? { sessionContinues: { since: raw.sessionContinues.since } } : {}),
+    ...(raw.origin === 'board' || raw.origin === 'user' || raw.origin === 'goal' || raw.origin === 'system' || raw.origin === 'legacy'
+      ? { origin: raw.origin as TurnOrigin }
+      : typeof raw.goalId === 'string'
+        ? { origin: 'goal' as const }
+        : typeof raw.requestId === 'string'
+          ? { origin: 'board' as const }
+          : typeof raw.sourceKind === 'string'
+            ? { origin: 'system' as const }
+            : { origin: 'legacy' as const }),
+    ...(typeof raw.sourceKind === 'string' && raw.sourceKind.length > 0 ? { sourceKind: raw.sourceKind } : {}),
+    ...(raw.projectionComplete === false ? { projectionComplete: false } : raw.projectionComplete === true ? { projectionComplete: true } : {}),
   }
 }
 
@@ -4008,9 +4067,30 @@ function normalizeSteers(raw: any): SteeringLine[] | undefined {
   const lines: SteeringLine[] = []
   for (const item of raw) {
     if (!item || typeof item.text !== 'string' || item.text.length === 0) continue
-    lines.push({ text: item.text, at: typeof item.at === 'number' ? item.at : 0 })
+    lines.push({
+      text: item.text,
+      at: typeof item.at === 'number' ? item.at : 0,
+      ...(typeof item.seq === 'number' ? { seq: item.seq } : {}),
+    })
   }
   return lines.length > 0 ? lines : undefined
+}
+
+/**
+ * Stored metadata mirror cursor, dropping a hand-edited broken record.
+ * @param raw - stored `sync` object.
+ * @returns normalized sync metadata, or undefined when no cursor was stored.
+ */
+function normalizeThreadSync(raw: any): ThreadSync | undefined {
+  if (!raw || typeof raw !== 'object' || typeof raw.cursor !== 'number' || !Number.isFinite(raw.cursor)) return undefined
+  return {
+    cursor: Math.trunc(raw.cursor),
+    ...(typeof raw.startSeq === 'number' && Number.isFinite(raw.startSeq) ? { startSeq: Math.trunc(raw.startSeq) } : {}),
+    ...(typeof raw.syncedAt === 'number' && Number.isFinite(raw.syncedAt) ? { syncedAt: raw.syncedAt } : {}),
+    ...(typeof raw.running === 'boolean' ? { running: raw.running } : {}),
+    ...(typeof raw.pending === 'boolean' ? { pending: raw.pending } : {}),
+    ...(raw.incomplete === true ? { incomplete: true } : {}),
+  }
 }
 
 /**
@@ -4075,6 +4155,7 @@ function normalizeThread(raw: any): Thread | undefined {
       && typeof raw.permissionSwitch.from === 'string' && typeof raw.permissionSwitch.to === 'string'
       ? { permissionSwitch: { from: raw.permissionSwitch.from, to: raw.permissionSwitch.to } }
       : {}),
+    ...(normalizeThreadSync(raw.sync) === undefined ? {} : { sync: normalizeThreadSync(raw.sync) }),
   }
 }
 
@@ -4173,8 +4254,18 @@ type WorkspaceActionResult =
 class Board {
   readonly ctx: any
   private readonly listeners = new Set<() => void>()
-  /** Open event stream of each card that has work in flight. */
+  /** Open event stream of each card that has work in flight (legacy fallback only). */
   private readonly watches = new Map<string, { cancelled: boolean; abort: AbortController }>()
+  /** Per-Session authoritative mirror; one instance per Board. */
+  private readonly mirror: SessionMirror
+  /** Periodic lightweight state sample while sessions are known working. */
+  private mirrorPollTimer: number | null = null
+  /** Listener removers for visibility/online reconciliation triggers. */
+  private readonly mirrorListeners: Array<() => void> = []
+  /** Status snapshot of the previous subscription tick, for change detection. */
+  private lastStatusSnapshot = new Map<string, { running?: boolean; pending?: string }>()
+  /** Defer Board emits while a batched historical projection is being folded. */
+  private suppressEmits = 0
   /** Queue probes of cards whose prompts still wait in the Host inbox. */
   private readonly queuePolls = new Map<string, any>()
   private readonly inputPolls = new Map<string, any>()
@@ -4317,7 +4408,176 @@ class Board {
 
   constructor(ctx: any) {
     this.ctx = ctx
+    this.mirror = new SessionMirror({
+      remote: {
+        state: request => this.call(() => this.ctx.remote.session.state(request)),
+        events: request => this.call(() => this.ctx.remote.session.events(request)),
+        follow: (request, signal) => this.ctx.remote.session.follow(request, signal),
+      },
+      getOwnerThread: sessionId => this.ownerFor(sessionId),
+      getStatus: sessionId => this.sessionStatusOf(sessionId),
+      onApplyEvent: (sessionId, thread, event, result, info) => this.onMirrorEvent(sessionId, thread as Thread, event, result, info),
+      onPatch: (sessionId, thread, info) => this.onMirrorPatch(sessionId, thread as Thread | undefined, info),
+      createId: () => newId(),
+      labels: () => ({
+        turnFailedLabel: this.ctx.locale.bind(NS)('turnFailed'),
+        noOutputLabel: this.ctx.locale.bind(NS)('noOutput'),
+        missingTaskLabel: this.t('historyIncomplete'),
+        userTaskFallback: this.t('syncing'),
+        goalTaskFallback: this.t('syncing'),
+        systemTaskFallback: this.t('syncing'),
+      }),
+    })
     this.loadLegacy()
+  }
+
+  /**
+   * The card that owns a Session: the newest open card, else the newest filed
+   * one.  Owner rules are shared by mirror claiming, pending answers and
+   * continuation; filing a card does not transfer ownership to an older one.
+   * @param sessionId - Session to look up.
+   * @returns the owning card, or undefined when no card is bound to it.
+   */
+  private ownerFor(sessionId: string | undefined): Thread | undefined {
+    if (!sessionId) return undefined
+    const bound = this.threads.filter(thread => thread.sessionId === sessionId)
+    if (bound.length === 0) return undefined
+    const open = bound.filter(thread => !thread.filed)
+    const pool = open.length > 0 ? open : bound
+    return pool.reduce((best, thread) => (thread.updatedAt > best.updatedAt
+      || (thread.updatedAt === best.updatedAt && thread.createdAt > best.createdAt) ? thread : best), pool[0] as Thread)
+  }
+
+  /** Session UI status row projected to the two fields the mirror consumes. */
+  private sessionStatusOf(sessionId: string): { running?: boolean; pending?: boolean } | undefined {
+    try {
+      const row = this.statusTable()?.getSnapshot?.()?.get?.(sessionId)
+      if (row === undefined || row === null) return undefined
+      return {
+        running: row.running === true,
+        pending: row.pendingInteraction !== undefined && row.pendingInteraction !== null,
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Recompute one card's derived display state from the mirror authority. */
+  private refreshSyncView(thread: Thread): void {
+    if (!thread.sessionId) {
+      thread.syncView = undefined
+      return
+    }
+    if (this.ownerFor(thread.sessionId)?.id !== thread.id) {
+      // Non-owner cards keep their historical snapshot; only the owner claims
+      // new turns, pending requests and the live Session status.
+      thread.syncView = undefined
+      return
+    }
+    const authority = this.mirror.authority(thread.sessionId, this.sessionStatusOf(thread.sessionId))
+    if (authority === undefined) {
+      thread.syncView = undefined
+      return
+    }
+    thread.syncView = projectStatusOverlay(
+      { turns: thread.turns, incomplete: thread.sync?.incomplete === true },
+      authority,
+    )
+  }
+
+  /** Recompute every bound card's derived display state. */
+  private refreshAllSyncViews(): void {
+    for (const thread of this.threads) this.refreshSyncView(thread)
+  }
+
+  /** Mirror event callback: fold transient live-process state without owning turns. */
+  private onMirrorEvent(
+    sessionId: string,
+    thread: Thread,
+    event: any,
+    result: ProjectionApplyResult,
+    info: { live: boolean; backfill: boolean; silent: boolean },
+  ): void {
+    if (!event || typeof event.type !== 'string') return
+    if (!this.threads.includes(thread) && this.ownerFor(sessionId) !== thread) return
+    const silent = info.silent === true
+    if (silent) this.suppressEmits += 1
+    try {
+      if (event.type === 'turn/start' && typeof event.data?.turn === 'number') {
+        this.agentTurns.set(thread.id, event.data.turn)
+      }
+      if (info.live && result.createdTurnId !== undefined) {
+        if (thread.filed) {
+          thread.filed = false
+          thread.filedAt = undefined
+          this.moveToTop(thread)
+        }
+        thread.updatedAt = Date.now()
+      }
+      if (event.type === 'user/message') {
+        const action = result.classification?.action
+        if (action === 'context') this.foldContextRow(thread, event)
+      } else if (event.type === 'assistant/message') {
+        this.foldAssistantMessage(thread, event)
+      } else if (event.type === 'tool/call') {
+        this.foldToolCall(thread, event)
+      } else if (event.type === 'tool/result') {
+        this.foldToolResult(thread, event)
+      } else if (event.type === 'workspace/changes') {
+        const hostTurn = event.data?.turn
+        const seq = event.seq
+        if (typeof hostTurn === 'number' && typeof seq === 'number') {
+          const turn = thread.turns.find(candidate => candidate.agentTurn === hostTurn) ?? currentTurn(thread)
+          if (turn !== undefined && turn.changes?.seq !== seq) {
+            void this.loadTurnChanges(thread, turn, seq, hostTurn)
+          }
+        }
+      } else if (event.type === 'turn/end' && result.settledTurnId !== undefined) {
+        const turn = thread.turns.find(candidate => candidate.id === result.settledTurnId)
+        if (turn !== undefined) {
+          this.forgetLive(thread, turn)
+          if (turn.status !== 'stopped' && !this.panelOpen) this.unread += 1
+        }
+        thread.updatedAt = Date.now()
+        if (this.pendingOf(sessionId) === undefined) thread.pendingKey = undefined
+      }
+    } finally {
+      if (silent) this.suppressEmits -= 1
+    }
+  }
+
+  /** Mirror patch callback: persist cursor/projection, refresh overlay and UI. */
+  private onMirrorPatch(
+    sessionId: string,
+    thread: Thread | undefined,
+    info: {
+      projectionChanged: boolean
+      cursorChanged: boolean
+      stateChanged: boolean
+      eventsApplied: number
+      bootstrap?: boolean
+      backfill?: boolean
+      live?: boolean
+      syncing?: boolean
+      error?: string
+    },
+  ): void {
+    if (this.disposed) return
+    const owner = thread !== undefined && this.threads.includes(thread) ? thread : this.ownerFor(sessionId)
+    if (owner !== undefined) {
+      if (info.projectionChanged) trimTurns(owner)
+      this.refreshSyncView(owner)
+      if (info.projectionChanged) this.reconcilePending()
+      this.reconcileSessionContinues()
+      if (info.projectionChanged && owner.filed && info.bootstrap !== true && info.backfill === true) {
+        // Historical backfill on a filed card must not yank it back to the feed.
+      }
+    } else {
+      this.refreshAllSyncViews()
+    }
+    if (info.stateChanged || info.projectionChanged || info.cursorChanged) this.emit()
+    if (info.projectionChanged || info.cursorChanged) this.save()
+    if (info.stateChanged) this.reconcileIdleTurns()
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -5004,11 +5264,23 @@ class Board {
         Object.assign(currentTurn, incomingTurn)
         incoming.turns[turnIndex] = currentTurn
       }
+      const previousSync = current.sync
+      const previousView = current.syncView
       const target = current as unknown as Record<string, unknown>
       for (const key of Object.keys(target)) {
         if (!Object.prototype.hasOwnProperty.call(incoming, key)) delete target[key]
       }
       Object.assign(current, incoming)
+      if (incoming.sync === undefined && previousSync !== undefined) current.sync = previousSync
+      else if (incoming.sync !== undefined && previousSync !== undefined && previousSync.cursor > incoming.sync.cursor) {
+        current.sync = {
+          ...incoming.sync,
+          cursor: previousSync.cursor,
+          ...(previousSync.startSeq === undefined ? {} : { startSeq: previousSync.startSeq }),
+          ...(previousSync.incomplete === true || incoming.sync.incomplete === true ? { incomplete: true } : {}),
+        }
+      }
+      current.syncView = previousView
       threads[index] = current
     }
     this.threads = threads
@@ -5031,7 +5303,7 @@ class Board {
    * @returns nothing.
    */
   private save(): void {
-    if (this.storageMode === 'offline') return
+    if (this.disposed || this.storageMode === 'offline') return
     if (this.storageMode !== 'host') {
       this.bootingWrites = true
       return
@@ -5041,6 +5313,75 @@ class Board {
       this.saveTimer = null
       this.writeChain = this.writeChain.then(() => this.flushLedger()).catch(() => undefined)
     }, 250)
+  }
+
+  /** Whether one local turn carries an unacknowledged action that a snapshot must not swallow. */
+  private isLocalPendingTurn(turn: Turn): boolean {
+    if (turnIsActive(turn) || turn.stopRequestedAt !== undefined) return true
+    if (turn.status === 'failed' && (turn.agentTurn === undefined || turn.promptSeq === undefined)) return true
+    return false
+  }
+
+  /**
+   * Snapshot locally pending cards/turns before a rev-conflict applies another
+   * client's Host ledger snapshot; those actions must survive the merge.
+   */
+  private captureLocalPending(): Array<{ thread: Thread; turns: Array<{ original: Turn; snapshot: any }> }> {
+    const captured: Array<{ thread: Thread; turns: Array<{ original: Turn; snapshot: any }> }> = []
+    for (const thread of this.threads) {
+      const turns = thread.turns.filter((turn, order) => {
+        if (this.isLocalPendingTurn(turn)) return true
+        const rowKey = `turns:${thread.id}_${turn.id}`
+        const persisted = this.persisted.get(rowKey)?.signature
+        if (persisted === undefined) return true
+        return persisted !== recordSignature({ ...turn, threadId: thread.id, order })
+      }).map(turn => ({
+        original: turn,
+        snapshot: {
+          ...turn,
+          ...(Array.isArray(turn.steers) ? { steers: turn.steers.map(line => ({ ...line })) } : {}),
+          ...(turn.changes === undefined ? {} : {
+            changes: { ...turn.changes, files: turn.changes.files.map(file => ({ ...file })) },
+          }),
+          ...(Array.isArray(turn.attachments) ? { attachments: turn.attachments.map(item => ({ ...item })) } : {}),
+        },
+      }))
+      if (turns.length > 0) captured.push({ thread, turns })
+    }
+    return captured
+  }
+
+  /**
+   * Re-apply captured pending turns on top of an adopted snapshot, keeping the
+   * original Thread/Turn object identities so in-flight actions stay attached.
+   */
+  private restoreLocalPending(
+    captured: Array<{ thread: Thread; turns: Array<{ original: Turn; snapshot: any }> }>,
+  ): Set<string> {
+    const sessions = new Set<string>()
+    for (const item of captured) {
+      let thread = this.threads.find(candidate => candidate.id === item.thread.id)
+      if (thread === undefined) {
+        thread = item.thread
+        this.threads.unshift(thread)
+      }
+      for (const entry of item.turns) {
+        let target = thread.turns.find(turn => turn.id === entry.original.id)
+        if (target === undefined) {
+          target = entry.original
+          thread.turns.push(target)
+        }
+        const record = target as unknown as Record<string, unknown>
+        for (const key of Object.keys(record)) {
+          if (!Object.prototype.hasOwnProperty.call(entry.snapshot, key)) delete record[key]
+        }
+        Object.assign(target, entry.snapshot)
+      }
+      thread.updatedAt = Math.max(thread.updatedAt, item.thread.updatedAt)
+      if (thread.sessionId !== undefined) sessions.add(thread.sessionId)
+    }
+    this.refreshAllSyncViews()
+    return sessions
   }
 
   /** Write every changed row; a failed batch leaves the signatures untouched so it retries. */
@@ -5072,9 +5413,18 @@ class Board {
       })
       if (reply === null || reply.ok !== true) {
         if (reply?.error === 'rev-conflict') {
+          const pending = this.captureLocalPending()
           const state = await this.fetchLedgerState()
           if (state !== null) {
             this.applyLedgerState(state)
+            const sessions = this.restoreLocalPending(pending)
+            if (sessions.size > 0) {
+              // Another client won the ledger row, so the prompt we just sent
+              // may be missing from our snapshot; rebuild it from Session logs
+              // before writing the merged rows back.
+              await Promise.all([...sessions].map(id => this.mirror.ensure(id)))
+              this.save()
+            }
             this.notify(this.t('storageConflict'))
           }
           return
@@ -5142,12 +5492,13 @@ class Board {
 
 
   private emit(): void {
+    if (this.suppressEmits > 0) return
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
     const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.ui.workspaceFilterIds.join(',')}|${this.ui.workspaceTagWidth ?? ''}|${this.ui.workspaceTagOrder?.join(',') ?? ''}|${this.taskFilterNonce}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelCatalogRev}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${JSON.stringify(this.workspaceGit)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
-      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${turn?.stopRequestedAt ?? ''}:${turn?.goalId ?? ''}:${turn?.goalRound ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}`
+      return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${turn?.stopRequestedAt ?? ''}:${turn?.goalId ?? ''}:${turn?.goalRound ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}:${thread.syncView?.status ?? ''}:${thread.syncView?.kind ?? ''}:${thread.syncView?.runningPlaceholder ? 1 : 0}:${thread.syncView?.incomplete ? 1 : 0}:${thread.syncView?.interrupted ? 1 : 0}:${thread.syncView?.syncing ? 1 : 0}:${thread.sync?.incomplete ? 1 : 0}:${thread.sync?.cursor ?? ''}`
     }).join(';')}`
     if (signature === this.lastSignature) return
     this.lastSignature = signature
@@ -5934,7 +6285,62 @@ class Board {
       // Session log still holds, then let the idle guard settle the rest.
       void this.reconcileBootTurns()
       this.reconcileIdleTurns()
+      this.reconcileAllBound()
+      this.startMirrorTriggers()
     }, 800)
+  }
+
+  /** Trigger a reconcile for every card bound to a Session. */
+  private reconcileAllBound(): void {
+    if (this.disposed) return
+    const sessions = new Set<string>()
+    for (const thread of this.threads) {
+      if (typeof thread.sessionId === 'string' && thread.sessionId.length > 0) sessions.add(thread.sessionId)
+    }
+    for (const sessionId of sessions) void this.mirror.ensure(sessionId)
+  }
+
+  /**
+   * Wire visibility/online triggers and the periodic running-Session sample.
+   * Idle finished cards are reconciled on mount/visible/reconnect, not by
+   * polling their logs.
+   */
+  private startMirrorTriggers(): void {
+    if (this.disposed) return
+    if (this.mirrorListeners.length > 0) return
+    const onVisible = (): void => {
+      if (this.disposed) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      this.reconcileAllBound()
+    }
+    const onOnline = (): void => { if (!this.disposed) this.reconcileAllBound() }
+    try {
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+      if (typeof window !== 'undefined') window.addEventListener('online', onOnline)
+    } catch {
+      // Listener support is optional in lightweight harnesses.
+    }
+    this.mirrorListeners.push(() => {
+      try { if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible) } catch { /* ignore */ }
+      try { if (typeof window !== 'undefined') window.removeEventListener('online', onOnline) } catch { /* ignore */ }
+    })
+    this.mirrorPollTimer = window.setInterval(() => {
+      if (this.disposed) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const sessions = new Set<string>()
+      for (const thread of this.threads) {
+        if (!thread.sessionId) continue
+        if (this.mirror.isRunning(thread.sessionId) || hasActiveTurn(thread)
+          || this.pendingOf(thread.sessionId) !== undefined) {
+          sessions.add(thread.sessionId)
+        }
+      }
+      for (const sessionId of sessions) void this.mirror.ensure(sessionId)
+    }, 12_000)
+    this.mirrorListeners.push(() => {
+      if (this.mirrorPollTimer !== null) window.clearInterval(this.mirrorPollTimer)
+      this.mirrorPollTimer = null
+    })
   }
 
   /**
@@ -5952,15 +6358,44 @@ class Board {
     try {
       const observable = this.statusTable()
       if (!observable || typeof observable.subscribe !== 'function') return
-      this.pendingUnsubscribe = observable.subscribe(() => {
+      const onChange = (): void => {
+        if (this.disposed) return
+        let statuses: Map<string, any> = new Map()
+        try {
+          const snapshot = observable.getSnapshot?.()
+          if (snapshot instanceof Map) statuses = snapshot
+        } catch {
+          statuses = new Map()
+        }
+        const changed = new Set<string>()
+        const next = new Map<string, { running?: boolean; pending?: string }>()
+        for (const [sessionId, row] of statuses.entries()) {
+          const pending = row?.pendingInteraction !== undefined && row?.pendingInteraction !== null
+            ? String(row?.pendingInteraction?.key ?? row?.pendingInteraction?.kind ?? 'pending')
+            : undefined
+          next.set(sessionId, { running: row?.running === true, pending })
+          const previous = this.lastStatusSnapshot.get(sessionId)
+          if (previous === undefined || previous.running !== (row?.running === true) || previous.pending !== pending) {
+            changed.add(sessionId)
+          }
+        }
+        for (const sessionId of this.lastStatusSnapshot.keys()) {
+          if (!next.has(sessionId)) changed.add(sessionId)
+        }
+        this.lastStatusSnapshot = next
+        this.refreshAllSyncViews()
         this.reconcilePending()
         this.reconcileSessionContinues()
         this.reconcileIdleTurns()
-      })
-      this.reconcilePending()
-      this.reconcileSessionContinues()
+        for (const sessionId of changed) {
+          if (this.threads.some(thread => thread.sessionId === sessionId)) void this.mirror.ensure(sessionId)
+        }
+        this.emit()
+      }
+      this.pendingUnsubscribe = observable.subscribe(onChange)
+      onChange()
     } catch {
-      // Without the Session UI status the card falls back to the wait loop.
+      // Without the Session UI status the card falls back to mirror state reads.
     }
   }
 
@@ -6011,18 +6446,19 @@ class Board {
     let changed = false
     for (const thread of this.threads) {
       const sessionId = thread.sessionId
+      if (sessionId === undefined) continue
       const turn = currentTurn(thread)
-      if (sessionId === undefined || turn === undefined) continue
       const running = this.sessionRunning(sessionId)
-      if (turn.sessionContinues !== undefined) {
-        if (running) continue
-        delete turn.sessionContinues
+      for (const candidate of thread.turns) {
+        if (candidate.sessionContinues === undefined) continue
+        const keep = running && candidate === turn && candidate.status === 'failed'
+        if (keep) continue
+        delete candidate.sessionContinues
         thread.updatedAt = Date.now()
         changed = true
-        continue
       }
-      if (!running || hasActiveTurn(thread)) continue
-      if (turn.endReason !== 'error') continue
+      if (turn === undefined || !running || hasActiveTurn(thread)) continue
+      if (turn.endReason !== 'error' || turn.sessionContinues !== undefined) continue
       const endedAt = turn.endedAt ?? turn.createdAt
       if (Date.now() - endedAt > SESSION_CONTINUE_WINDOW_MS) continue
       turn.sessionContinues = { since: endedAt }
@@ -6454,10 +6890,11 @@ class Board {
     if (!sessionId) return false
     try {
       const status = this.statusTable()?.getSnapshot?.()
-      return status?.get?.(sessionId)?.running === true
+      if (status?.get?.(sessionId)?.running === true) return true
     } catch {
-      return false
+      // fall through to mirror authority
     }
+    return this.mirror.isRunning(sessionId)
   }
 
   private jobsOnce: { service: any } | null = null
@@ -6837,12 +7274,7 @@ class Board {
    * @returns the owning thread, or undefined when none is bound to it.
    */
   ownerOf(sessionId: string | undefined): Thread | undefined {
-    if (!sessionId) return undefined
-    const bound = this.threads.filter(thread => thread.sessionId === sessionId)
-    if (bound.length === 0) return undefined
-    const live = bound.filter(thread => hasActiveTurn(thread))
-    const pool = live.length > 0 ? live : bound
-    return pool.reduce((best, thread) => (thread.createdAt > best.createdAt ? thread : best), pool[0] as Thread)
+    return this.ownerFor(sessionId)
   }
 
   /**
@@ -6922,6 +7354,14 @@ class Board {
 
   dispose(): void {
     this.disposed = true
+    for (const remove of this.mirrorListeners.splice(0)) {
+      try { remove() } catch { /* ignore */ }
+    }
+    if (this.mirrorPollTimer !== null) {
+      window.clearInterval(this.mirrorPollTimer)
+      this.mirrorPollTimer = null
+    }
+    try { this.mirror.dispose() } catch { /* ignore */ }
     if (this.pendingUnsubscribe) {
       try {
         this.pendingUnsubscribe()
@@ -6977,6 +7417,17 @@ class Board {
         }
         continue
       }
+      const pruned = thread.turns.filter(turn =>
+        (turn.origin === 'system' && turn.requestId === undefined && turn.agentTurn === undefined
+          && typeof turn.promptSeq === 'number' && turn.status === 'failed'
+          && typeof turn.sourceKind === 'string')
+        || (turn.origin === 'user' && turn.agentTurn === undefined && turn.requestId !== undefined
+          && typeof turn.promptSeq === 'number' && (turn.status === 'done' || turn.status === 'failed')))
+      if (pruned.length > 0 && thread.turns.length > pruned.length) {
+        const drop = new Set(pruned)
+        thread.turns = thread.turns.filter(turn => !drop.has(turn))
+        thread.updatedAt = Date.now()
+      }
       for (const turn of thread.turns) {
         if (turn.requestId === undefined && turn.agentTurn === undefined) closeUnattributedTurn(turn)
       }
@@ -6996,6 +7447,8 @@ class Board {
     // A stored continuation mark is only as good as the Session's own state:
     // one whose Session stopped while the page was away settles here.
     this.reconcileSessionContinues()
+    this.refreshAllSyncViews()
+    this.reconcileAllBound()
     this.emit()
     this.save()
   }
@@ -7064,7 +7517,6 @@ class Board {
       const turn = liveTurn(thread)
       const sessionId = thread.sessionId
       if (turn === undefined || turn.status !== 'running' || sessionId === undefined
-        || !this.bootActiveTurns.has(this.liveKey(thread, turn))
         || this.recoveringTurns.has(this.liveKey(thread, turn))
         || this.sessionRunning(sessionId)
         || this.pendingOf(sessionId) !== undefined
@@ -7099,9 +7551,14 @@ class Board {
     const sessionId = thread.sessionId
     const current = liveTurn(thread)
     if (this.disposed || current === undefined || current.id !== turn.id || sessionId === undefined) return
-    if (!turnActive(current) || !this.bootActiveTurns.has(this.liveKey(thread, current))) return
+    if (!turnActive(current)) return
     if (this.recoveringTurns.has(this.liveKey(thread, current))) return
+    try { await this.mirror.ensure(sessionId) } catch { /* fall through to authority state */ }
+    if (this.disposed || !turnActive(current) || liveTurn(thread) !== current) return
     if (this.sessionRunning(sessionId) || this.pendingOf(sessionId) !== undefined || hasQueuedTurn(thread)) return
+    const authority = this.mirror.authority(sessionId, this.sessionStatusOf(sessionId))
+    if (authority !== undefined && authority.known && (authority.interrupted === true
+      || authority.running === true || authority.pending === true || (authority.queueLength ?? 0) > 0)) return
     if (!this.statusKnown(sessionId)) {
       let running = true
       try {
@@ -7135,6 +7592,8 @@ class Board {
 
   /** Whether the Session UI has a status row for this Session (unknown is not idle). */
   private statusKnown(sessionId: string): boolean {
+    const authority = this.mirror.authority(sessionId, this.sessionStatusOf(sessionId))
+    if (authority !== undefined && authority.known) return true
     try {
       const table = this.statusTable()?.getSnapshot?.()
       return table?.has?.(sessionId) === true
@@ -7163,6 +7622,7 @@ class Board {
     this.activeTurn.delete(thread.id)
     thread.updatedAt = Date.now()
     this.bootActiveTurns.delete(this.liveKey(thread, turn))
+    this.refreshSyncView(thread)
     this.emit()
     this.save()
     this.reconcileSessionContinues()
@@ -7179,11 +7639,14 @@ class Board {
     this.forgetLive(thread, turn)
     delete turn.stopRequestedAt
     turn.status = 'stopped'
-    turn.error = this.ctx.locale.bind(NS)('trackingLost')
+    turn.error = thread.sync?.incomplete === true
+      ? this.ctx.locale.bind(NS)('historyIncomplete')
+      : this.ctx.locale.bind(NS)('trackingLost')
     turn.endedAt = Date.now()
     this.activeTurn.delete(thread.id)
     thread.updatedAt = Date.now()
     this.bootActiveTurns.delete(this.liveKey(thread, turn))
+    this.refreshSyncView(thread)
     this.emit()
     this.save()
     this.reconcileSessionContinues()
@@ -7687,7 +8150,9 @@ class Board {
    */
   canFile(thread: Thread): boolean {
     if (hasActiveTurn(thread)) return false
-    return currentTurn(thread)?.sessionContinues === undefined
+    if (currentTurn(thread)?.sessionContinues !== undefined) return false
+    if (thread.syncView !== undefined) return thread.syncView.kind === 'terminal'
+    return true
   }
 
   /**
@@ -7697,8 +8162,24 @@ class Board {
    * filed; the card leaves the feed and the folder appears above it.
    * @param thread - terminal ledger entry to archive.
    */
-  file(thread: Thread): void {
-    if (thread.filed || !this.canFile(thread)) return
+  async file(thread: Thread): Promise<void> {
+    if (thread.filed) return
+    if (thread.sessionId !== undefined) {
+      // Filing is terminal in the UI, so confirm the Session's live state first
+      // instead of archiving a card whose Session just started another turn.
+      try {
+        await this.mirror.ensure(thread.sessionId)
+      } catch {
+        // fall through to the current derived status
+      }
+      this.refreshSyncView(thread)
+      this.reconcileSessionContinues()
+      this.emit()
+    }
+    if (!this.canFile(thread)) {
+      this.notify(this.t('fileBlocked'))
+      return
+    }
     thread.filed = true
     thread.filedAt = Date.now()
     thread.updatedAt = Date.now()
@@ -7829,6 +8310,7 @@ class Board {
       task,
       status: 'queued',
       createdAt: Date.now(),
+      origin: 'board',
       ...(attachments.length > 0 ? { attachments } : {}),
     }
   }
@@ -7840,11 +8322,8 @@ class Board {
    * @returns the card to extend, or undefined when no card owns that Session.
    */
   private cardForSession(sessionId: string): Thread | undefined {
-    const bound = this.threads.filter(thread => thread.sessionId === sessionId)
-    if (bound.length === 0) return undefined
-    const open = bound.filter(thread => !thread.filed)
-    const pool = open.length > 0 ? open : bound
-    const target = pool.reduce((best, thread) => (thread.updatedAt > best.updatedAt ? thread : best), pool[0] as Thread)
+    const target = this.ownerFor(sessionId)
+    if (target === undefined) return undefined
     if (target.filed) {
       target.filed = false
       target.filedAt = undefined
@@ -8019,6 +8498,100 @@ class Board {
   }
 
   /**
+   * Freeze the Session's current log cursor before a brand-new binding sends
+   * its first prompt.  History before this card's own dispatch must never be
+   * replayed as that card's turns.
+   */
+  private async captureBaseline(thread: Thread): Promise<void> {
+    if (thread.sync !== undefined || !thread.sessionId || thread.turns.length > 1) return
+    try {
+      const raw = await this.call(() => this.ctx.remote.session.state({ sessionId: thread.sessionId as string }))
+      if (!raw || typeof raw !== 'object') return
+      const cursor = typeof raw.cursor === 'number' && Number.isFinite(raw.cursor) ? Math.trunc(raw.cursor) : -1
+      thread.sync = {
+        cursor,
+        startSeq: cursor + 1,
+        syncedAt: Date.now(),
+        running: raw.running === true,
+        pending: this.sessionStatusOf(thread.sessionId)?.pending === true
+          || (Array.isArray(raw.pendingInput) && raw.pendingInput.length > 0),
+      }
+      this.emit()
+      this.save()
+    } catch {
+      // Mirror falls back to request-id anchoring when the baseline read fails.
+    }
+  }
+
+  /** Resolve after `ms`, clearing the timer when the operation settles first. */
+  private withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let settled = false
+      const timer = window.setTimeout(() => {
+        if (settled) return
+        settled = true
+        reject(new Error('prompt rpc timed out'))
+      }, ms)
+      promise.then(value => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        resolve(value)
+      }, error => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        reject(error)
+      })
+    })
+  }
+
+  /**
+   * Confirm whether a prompt whose RPC failed/timed out was admitted anyway.
+   * Queue membership or a durable rpcId binding is acceptance; absent from a
+   * readable idle state and the log is a confirmed non-admission.
+   */
+  private async confirmPromptAcceptance(
+    thread: Thread,
+    turn: Turn,
+  ): Promise<'accepted' | 'queued' | 'absent' | 'unknown'> {
+    const sessionId = thread.sessionId
+    if (!sessionId) return 'absent'
+    if (turn.promptSeq !== undefined || turn.agentTurn !== undefined
+      || turn.status === 'running' || turn.status === 'needs-input'
+      || turn.status === 'done' || turn.status === 'failed' || turn.status === 'stopped') {
+      return 'accepted'
+    }
+    let state: any
+    let stateOk = false
+    try {
+      state = await this.call(() => this.ctx.remote.session.state({ sessionId }))
+      stateOk = state !== null && state !== undefined && typeof state === 'object'
+      if (stateOk && Array.isArray(state.queue)
+        && state.queue.some((item: any) => turn.requestId !== undefined && item?.rpcId === turn.requestId)) {
+        turn.status = 'queued'
+        thread.updatedAt = Date.now()
+        void this.mirror.ensure(sessionId)
+        return 'queued'
+      }
+    } catch {
+      stateOk = false
+    }
+    try {
+      await this.mirror.ensure(sessionId)
+    } catch {
+      // Mirror reconciliation is best effort here; turn state below decides.
+    }
+    if (turn.promptSeq !== undefined || turn.agentTurn !== undefined
+      || turn.status === 'running' || turn.status === 'needs-input'
+      || turn.status === 'done' || turn.status === 'failed' || turn.status === 'stopped') {
+      return 'accepted'
+    }
+    if (!stateOk) return 'unknown'
+    return 'absent'
+  }
+
+  /**
    * Admit one already-recorded turn: install the picked settings, build the
    * prompt, and hand it to the Host queue.
    *
@@ -8043,21 +8616,62 @@ class Board {
     // starts only when that turn's own `user/message` names it. The Session's
     // own status covers a turn another client is running right now.
     const solo = this.startsNext(thread, turn) && !this.sessionRunning(sessionId)
+    await this.captureBaseline(thread)
     turn.requestId = requestId
     turn.status = 'queued'
     turn.report = undefined
     turn.error = undefined
+    turn.endReason = undefined
+    turn.projectionComplete = undefined
+    turn.sessionContinues = undefined
+    turn.stopRequestedAt = undefined
     turn.startedAt = solo ? (turn.startedAt ?? Date.now()) : undefined
     turn.endedAt = undefined
     thread.updatedAt = Date.now()
     this.emit()
     this.save()
-    await this.call(() => this.ctx.remote.session.prompt({
-      sessionId,
-      requestId,
-      mode: 'queue',
-      content,
-    }))
+    let failure: unknown
+    let explicitRejection = false
+    try {
+      const reply: any = await this.withTimeout(
+        Promise.resolve().then(() => this.ctx.remote.session.prompt({
+          sessionId,
+          requestId,
+          mode: 'queue',
+          content,
+        })),
+        PROMPT_RPC_TIMEOUT_MS,
+      )
+      if (reply && reply.ok === false) {
+        const error = new Error(reply.error?.message ?? reply.error?.code ?? 'prompt rejected')
+        ;(error as any).explicitRejection = true
+        throw error
+      }
+    } catch (error) {
+      failure = error
+      explicitRejection = (error as any)?.explicitRejection === true
+    }
+    if (failure !== undefined) {
+      const outcome = await this.confirmPromptAcceptance(thread, turn)
+      if (outcome === 'accepted' || outcome === 'queued') {
+        thread.updatedAt = Date.now()
+        this.emit()
+        this.save()
+        this.ensureTracking(thread)
+        return
+      }
+      if (outcome === 'unknown') {
+        // Admission is still unknown: keep the turn pending and let the mirror
+        // confirm from authority; never auto-send a second prompt.
+        thread.updatedAt = Date.now()
+        this.emit()
+        this.save()
+        void this.mirror.ensure(sessionId)
+        return
+      }
+      if (explicitRejection) throw failure
+      throw new Error(this.t('promptUnconfirmed', { message: errorMessage(failure) }))
+    }
     thread.updatedAt = Date.now()
     this.emit()
     this.save()
@@ -8193,11 +8807,12 @@ class Board {
     }
     thread.pendingKey = undefined
     const turn = liveTurn(thread) ?? currentTurn(thread)
-    if (turn) {
+    if (turn && turnActive(turn)) {
       turn.status = 'running'
       turn.startedAt ??= turn.createdAt
     }
     thread.updatedAt = Date.now()
+    this.refreshSyncView(thread)
     this.emit()
     this.save()
     this.ensureTracking(thread)
@@ -8242,7 +8857,8 @@ class Board {
     const turn = liveTurn(thread)
     const continuedMarker = currentTurn(thread)?.sessionContinues
     const continued = continuedMarker !== undefined
-    const running = turn !== undefined || continued
+    const authorityRunning = thread.sessionId !== undefined && this.sessionRunning(thread.sessionId)
+    const running = turn !== undefined || continued || authorityRunning
     if (!running) return
     // A persisted or failed request must not make the button a dead end: every
     // click stamps a fresh attempt and asks the Host again. The card still
@@ -8254,6 +8870,7 @@ class Board {
     if (continued) delete currentTurn(thread)?.sessionContinues
     thread.pendingKey = undefined
     thread.updatedAt = Date.now()
+    this.refreshSyncView(thread)
     this.emit()
     this.save()
     void this.dropQueuedTurns(thread)
@@ -8279,6 +8896,7 @@ class Board {
           this.notify(this.ctx.locale.bind(NS)('stopTurnFailed', { message: errorMessage(error) }))
         }
       }
+      if (thread.sessionId !== undefined) void this.mirror.ensure(thread.sessionId)
       if (hasActiveTurn(thread)) this.ensureTracking(thread)
     }
   }
@@ -8354,32 +8972,71 @@ class Board {
    * this card admitted are addressed.
    */
   private async dropTurns(thread: Thread, turns: readonly Turn[]): Promise<void> {
-    if (turns.length === 0) {
-      if (!hasActiveTurn(thread)) this.releaseTracking(thread)
+    const queued = turns.filter(turn => turn.status === 'queued')
+    if (queued.length === 0) {
+      if (thread.sessionId !== undefined) void this.mirror.ensure(thread.sessionId)
+      else if (!hasActiveTurn(thread)) this.releaseTracking(thread)
       return
     }
-    const rows = thread.sessionId === undefined ? null : await this.readQueue(thread.sessionId)
+    const sessionId = thread.sessionId
+    let state: any
+    let stateOk = false
+    if (sessionId !== undefined) {
+      try {
+        state = await this.call(() => this.ctx.remote.session.state({ sessionId }))
+        stateOk = state !== null && state !== undefined && typeof state === 'object'
+      } catch {
+        stateOk = false
+      }
+    }
+    const rows: any[] | null = stateOk && Array.isArray(state?.queue) ? state.queue : null
     const withdrawn = new Set<Turn>()
-    for (const turn of turns) {
+    let changed = false
+    for (const turn of queued) {
       const row = rows?.find((item: any) => turn.requestId !== undefined && item.rpcId === turn.requestId)
-      if (row !== undefined && thread.sessionId !== undefined) {
+      if (row !== undefined && sessionId !== undefined) {
         try {
           await this.call(() => this.ctx.remote.session.updateQueue({
-            sessionId: thread.sessionId,
+            sessionId,
             itemId: row.id,
             action: { kind: 'remove' },
           }))
-          // The Host no longer holds this prompt, so it can never start: the
-          // row leaves the card instead of closing into a stopped turn.
+          // The Host confirmed the inbox row was removed before starting: this
+          // prompt can never execute, so its row leaves the card.
           withdrawn.add(turn)
+          changed = true
           continue
-        } catch (error: any) {
-          // The row may have started or gone already; the card still closes it.
-          turn.error = errorMessage(error)
+        } catch {
+          // Removal was refused (possibly the prompt just started).  Keep it
+          // queued and let authority decide; never fabricate a terminal state.
+          if (sessionId !== undefined) void this.mirror.ensure(sessionId)
+          continue
         }
       }
+      if (sessionId === undefined) {
+        turn.status = 'stopped'
+        turn.endedAt = Date.now()
+        changed = true
+        continue
+      }
+      // The row is absent from the snapshot: reconcile the durable log before
+      // deciding.  Only a readable idle Session whose log never bound this
+      // request confirms that the prompt never ran.
+      try {
+        await this.mirror.ensure(sessionId)
+      } catch {
+        // keep queued on uncertainty
+      }
+      if (withdrawn.has(turn)) continue
+      if (turn.status !== 'queued' || turn.promptSeq !== undefined || turn.agentTurn !== undefined) continue
+      if (!stateOk) continue
+      const queueNow = Array.isArray(state?.queue) ? state.queue : []
+      if (queueNow.some((item: any) => turn.requestId !== undefined && item?.rpcId === turn.requestId)) continue
+      if (state?.running === true || this.pendingOf(sessionId) !== undefined) continue
       turn.status = 'stopped'
+      turn.error = this.t('queueLost')
       turn.endedAt = Date.now()
+      changed = true
     }
     if (withdrawn.size > 0) {
       const kept = thread.turns.filter(turn => !withdrawn.has(turn))
@@ -8389,10 +9046,14 @@ class Board {
       }
       thread.turns = kept
     }
-    thread.updatedAt = Date.now()
-    this.emit()
-    this.save()
-    if (!hasActiveTurn(thread)) this.releaseTracking(thread)
+    if (changed || withdrawn.size > 0) {
+      thread.updatedAt = Date.now()
+      this.refreshSyncView(thread)
+      this.emit()
+      this.save()
+    }
+    if (sessionId !== undefined) void this.mirror.ensure(sessionId)
+    else if (!hasActiveTurn(thread)) this.releaseTracking(thread)
   }
 
   /** Pending inbox rows of one Session, or null when it has no live Agent. */
@@ -8538,15 +9199,14 @@ class Board {
    */
   private ensureTracking(thread: Thread): void {
     if (this.disposed || thread.sessionId === undefined) return
-    if (!hasActiveTurn(thread)) {
-      this.releaseTracking(thread)
-      return
-    }
-    if (!this.watches.has(thread.id)) void this.followEvents(thread).catch(() => undefined)
-    this.ensureQueuePoll(thread)
+    // The per-Session mirror, not hasActiveTurn(thread), decides whether the
+    // Session stream stays open (an already finished card can receive an
+    // external prompt at any time).
+    void this.mirror.ensure(thread.sessionId)
+    if (hasQueuedTurn(thread)) this.ensureQueuePoll(thread)
   }
 
-  /** Stop the event stream and queue probe of one card. */
+  /** Stop legacy local probes of one card; the Session mirror owns the stream. */
   private releaseTracking(thread: Thread): void {
     const token = this.watches.get(thread.id)
     if (token) {
@@ -8559,58 +9219,11 @@ class Board {
     this.queuePolls.delete(thread.id)
     this.activeTurn.delete(thread.id)
     this.foreignPrompt.delete(thread.id)
-    this.agentTurns.delete(thread.id)
   }
 
-  /**
-   * Follow one Session's durable events and fold them into the card's turns.
-   *
-   * A dropped stream is reopened from its tail while the card still has live
-   * turns; after the retry budget the running turn reports the failure instead
-   * of leaving the card spinning.
-   */
+  /** Delegate live following to the per-Session mirror. */
   private async followEvents(thread: Thread): Promise<void> {
-    const sessionId = thread.sessionId
-    if (!sessionId) return
-    const token = { cancelled: false, abort: new AbortController() }
-    this.watches.set(thread.id, token)
-    let attempts = 0
-    try {
-      while (!this.disposed && !token.cancelled) {
-        let ended = false
-        try {
-          const stream = this.ctx.remote.session.follow({
-            address: { kind: 'session', sessionId },
-            activate: true,
-            maxMessages: FOLLOW_TAIL_MESSAGES,
-            turnWindow: { minMessages: 1, minTurns: 4 },
-          }, token.abort.signal)
-          for await (const frame of stream) {
-            if (this.disposed || token.cancelled) return
-            if (frame?.type === 'snapshot') {
-              const records: any[] = Array.isArray(frame.records) ? frame.records : []
-              for (const record of records) this.consumeTurnEvent(thread, record?.event)
-              continue
-            }
-            if (frame?.type === 'event') this.consumeTurnEvent(thread, frame.event)
-          }
-          ended = true
-        } catch (error: any) {
-          if (this.disposed || token.cancelled) return
-          attempts += 1
-          if (attempts > FOLLOW_RETRIES) throw error
-        }
-        if (!ended) await sleep(500 * attempts)
-        if (!hasActiveTurn(thread)) return
-        attempts += 1
-        if (attempts > FOLLOW_RETRIES) throw new Error('会话事件流已断开')
-        await sleep(500 * attempts)
-      }
-    } catch (error: any) {
-      if (!token.cancelled && !this.disposed) this.markStreamFailed(thread, error)
-    } finally {
-      if (this.watches.get(thread.id) === token) this.watches.delete(thread.id)
-    }
+    if (thread.sessionId !== undefined) await this.mirror.ensure(thread.sessionId)
   }
 
   /** Key of one turn's transient process and answer state. */
@@ -8768,25 +9381,23 @@ class Board {
    * @returns the owning turn, or undefined when it is not a live turn of this card.
    */
   private turnOfLiveEvent(thread: Thread, event: any): Turn | undefined {
-    // `turnOfEvent` already owns attribution: the turn the card admitted, the
-    // event's own agent turn, or the only open turn after its prompt. Live
-    // folding adds one guard — an event at or before the turn's own prompt is a
-    // replay of an earlier turn, whatever `activeTurn` happens to be now.
-    const turn = this.turnOfEvent(thread, event)
+    const declared = event?.data?.turn
+    let turn: Turn | undefined
+    if (typeof declared === 'number') {
+      turn = thread.turns.find(candidate => candidate.agentTurn === declared)
+    }
+    if (turn === undefined && thread.sessionId !== undefined) {
+      const current = this.mirror.currentAgentTurn(thread.sessionId)
+      if (typeof current === 'number') {
+        turn = thread.turns.find(candidate => candidate.agentTurn === current && turnActive(candidate))
+      }
+    }
+    if (turn === undefined) {
+      turn = [...thread.turns].reverse().find(candidate => turnActive(candidate))
+    }
     if (turn === undefined || !turnActive(turn)) return undefined
     const seq = typeof event?.seq === 'number' ? event.seq : undefined
     if (seq !== undefined && typeof turn.promptSeq === 'number' && seq <= turn.promptSeq) return undefined
-    // A turn opened before the card saw its `turn/start` (the opening page is cut
-    // by message count) carries the previous agent turn number. The sequence
-    // guard above already placed the event inside this turn, so only distrust
-    // the number when there is no prompt position to fall back on: an event
-    // after the turn's own clock is newer than anything it replays.
-    const agentTurn = event?.data?.turn
-    if (typeof agentTurn === 'number' && typeof turn.agentTurn === 'number' && agentTurn !== turn.agentTurn
-      && typeof turn.promptSeq !== 'number') {
-      const time = typeof event?.time === 'number' ? event.time : undefined
-      if (time === undefined || time < turnAnchor(turn)) return undefined
-    }
     return turn
   }
 
@@ -9033,204 +9644,14 @@ class Board {
     this.answerText.delete(key)
   }
 
-  /** Fold one durable Session event into the card's turns. */
-  private consumeTurnEvent(thread: Thread, event: any): void {
-    if (!event || typeof event.type !== 'string') return
-    if (event.type === 'turn/start') {
-      const agentTurn = event.data?.turn
-      if (typeof agentTurn === 'number') this.agentTurns.set(thread.id, agentTurn)
-      return
-    }
-    if (event.type === 'user/message') {
-      const source = event.data?.source
-      const rpcId = source?.rpcId
-      const goalRound = goalRoundOf(event)
-      // A steered prompt arrives inside the running turn, without a new
-      // `turn/start`. The agent turn the card had seen when the steer was
-      // accepted tells the two cases apart, so a promoted row never turns into
-      // a second card turn while the Host put it inside the current one.
-      const steered = typeof rpcId === 'string'
-        ? thread.turns.find(candidate => candidate.requestId === rpcId && candidate.steering === true)
-        : undefined
-      if (steered !== undefined && steered.steerAtTurn === (this.agentTurns.get(thread.id) ?? null)) {
-        const live = liveTurn(thread)
-        if (live !== undefined && live !== steered) {
-          live.steers = [...(live.steers ?? []), { text: steered.task, at: typeof event.time === 'number' ? event.time : Date.now() }]
-          thread.turns = thread.turns.filter(candidate => candidate !== steered)
-          thread.updatedAt = Date.now()
-          this.emit()
-          this.save()
-          return
-        }
-      }
-      const turn = typeof rpcId === 'string'
-        ? thread.turns.find(candidate => candidate.requestId === rpcId)
-        : goalRound === undefined ? undefined : pickGoalTurn(thread.turns)
-      if (!turn) {
-        // A prompt a person sent opens its own turn; its output must not land in
-        // one of this card's turns. Runtime context (`time-context`, injected
-        // instructions, the skill catalog) belongs to the turn already running,
-        // so it must leave that turn's ownership alone.
-        if (source?.kind === 'user') {
-          this.activeTurn.set(thread.id, null)
-          if (typeof event.seq === 'number') this.foreignPrompt.set(thread.id, event.seq)
-        } else {
-          // Injected context is part of the turn's process, not a user prompt.
-          this.foldContextRow(thread, event)
-        }
-        return
-      }
-      // A reopened stream replays the tail: a turn the card already closed
-      // must not come back to life, nor count as unread again.
-      if (!turnActive(turn)) return
-      // The steer did land as its own turn after all; it is a normal turn now.
-      if (turn.steering === true) {
-        turn.steering = false
-        turn.steerAtTurn = undefined
-      }
-      if (goalRound !== undefined) {
-        turn.goalId = goalRound.goalId
-        turn.goalRevision = goalRound.revision
-        turn.goalRound = goalRound.round
-      }
-      this.activeTurn.set(thread.id, turn.id)
-      if (typeof event.seq === 'number') turn.promptSeq = event.seq
-      turn.status = 'running'
-      // The clock is set once: an answered approval or question arrives as the
-      // same turn's message stream, and re-anchoring it there restarted the
-      // elapsed text from zero.
-      turn.startedAt ??= typeof event.time === 'number' ? event.time : Date.now()
-      const agentTurn = this.agentTurns.get(thread.id)
-      if (typeof agentTurn === 'number') turn.agentTurn = agentTurn
-      thread.updatedAt = Date.now()
-      this.emit()
-      this.save()
-      return
-    }
-    if (event.type === 'tool/call') {
-      this.foldToolCall(thread, event)
-      return
-    }
-    if (event.type === 'tool/result') {
-      this.foldToolResult(thread, event)
-      return
-    }
-    if (event.type === 'assistant/message') {
-      this.foldAssistantMessage(thread, event)
-      return
-    }
-    if (event.type === 'workspace/changes') {
-      // The event names only the turn; the file list is served separately and
-      // only while the Session lives, so it is read once and kept in the ledger.
-      const hostTurn = event.data?.turn
-      const seq = event.seq
-      if (typeof hostTurn !== 'number' || typeof seq !== 'number') return
-      const turn = thread.turns.find(candidate => candidate.agentTurn === hostTurn) ?? thread.turns[thread.turns.length - 1]
-      if (turn === undefined || turn.changes?.seq === seq) return
-      void this.loadTurnChanges(thread, turn, seq, hostTurn)
-      return
-    }
-    if (event.type === 'turn/end') {
-      const turn = this.turnOfEvent(thread, event)
-      if (!turn || (!turnActive(turn) && turn.stopRequestedAt === undefined)) return
-      this.finishTurn(thread, turn, event)
-    }
-  }
-
   /**
-   * Read and keep one turn's changed-file list.
-   *
-   * A Host that no longer serves the summary (its Session was disposed) leaves
-   * the turn without the list; the card then shows nothing rather than an
-   * empty claim.
-   * @param thread - card owning the turn.
-   * @param turn - turn to attach the list to.
-   * @param seq - the announcing event's sequence.
-   * @param hostTurn - Host turn number the event summarized.
+   * A dropped event stream is a sync interruption, never a turn failure.
+   * Keep the authority overlay live and ask the Session mirror to reconcile
+   * and reconnect; only an authoritative turn/end error may fail a turn.
    */
-  private async loadTurnChanges(thread: Thread, turn: Turn, seq: number, hostTurn: number): Promise<void> {
-    const sessionId = thread.sessionId
-    if (!sessionId) return
-    const changes = await this.readTurnChanges(sessionId, seq, hostTurn)
-    if (changes === undefined) return
-    turn.changes = changes
-    turn.agentTurn ??= hostTurn
-    thread.updatedAt = Date.now()
+  private markStreamFailed(thread: Thread, _error: any): void {
+    if (thread.sessionId !== undefined) void this.mirror.ensure(thread.sessionId)
     this.emit()
-    this.save()
-  }
-
-  /** The card turn an assistant/end event belongs to. */
-  private turnOfEvent(thread: Thread, event: any): Turn | undefined {
-    const activeId = this.activeTurn.get(thread.id)
-    if (activeId) {
-      const active = thread.turns.find(candidate => candidate.id === activeId)
-      if (active) return active
-    }
-    const agentTurn = event.data?.turn
-    if (typeof agentTurn === 'number') {
-      const byAgentTurn = thread.turns.find(candidate => candidate.agentTurn === agentTurn && turnActive(candidate))
-      if (byAgentTurn) return byAgentTurn
-    }
-    // The opening page is cut by message count, so it can start after this
-    // turn's own `turn/start` (leaving no agent turn number); and a context
-    // message a Session injects mid-turn once detached `activeTurn` entirely.
-    // Event order still names the turn: the only open one whose own prompt
-    // precedes this event, with no prompt from another client after it.
-    const seq = typeof event.seq === 'number' ? event.seq : undefined
-    if (seq === undefined) return undefined
-    const time = typeof event.time === 'number' ? event.time : undefined
-    const foreign = this.foreignPrompt.get(thread.id)
-    const candidates = thread.turns.filter(turn => {
-      // A queued turn has admitted nothing yet: no Session event can be its.
-      if (!turnActive(turn) || turn.requestId === undefined || turn.status === 'queued') return false
-      // A replayed event older than the turn itself belongs to an earlier one.
-      if (time !== undefined && time < turnAnchor(turn)) return false
-      if (turn.promptSeq === undefined) return foreign === undefined
-      return turn.promptSeq < seq && (foreign === undefined || turn.promptSeq > foreign)
-    })
-    return candidates.length === 1 ? candidates[0] : undefined
-  }
-
-  /** Close one turn from its `turn/end` boundary. */
-  private finishTurn(thread: Thread, turn: Turn, event: any): void {
-    const reason = event.data?.reason
-    const kind = typeof reason?.kind === 'string' ? reason.kind : 'completed'
-    const answer = this.collectAnswer(thread, turn)
-    this.forgetLive(thread, turn)
-    const message = reason?.error?.message
-    settleTurnOutcome(turn, {
-      reason: kind,
-      endedAt: typeof event.time === 'number' ? event.time : Date.now(),
-      answer,
-      ...(typeof message === 'string' && message.length > 0 ? { error: message } : {}),
-      failedLabel: this.ctx.locale.bind(NS)('turnFailed'),
-      noOutputLabel: this.ctx.locale.bind(NS)('noOutput'),
-    })
-    if (turn.status !== 'stopped' && !this.panelOpen) this.unread += 1
-    this.activeTurn.delete(thread.id)
-    thread.updatedAt = Date.now()
-    this.emit()
-    this.save()
-    // A Session that is still working at this instant cannot have its status
-    // change again, so the continuation has to be noticed here as well as on
-    // the status subscription.
-    this.reconcileSessionContinues()
-    if (!hasActiveTurn(thread)) this.releaseTracking(thread)
-    else this.ensureQueuePoll(thread)
-  }
-
-  /** Mark the turn a dropped event stream left behind as failed. */
-  private markStreamFailed(thread: Thread, error: any): void {
-    const turn = thread.turns.find(candidate => candidate.status === 'running' || candidate.status === 'needs-input')
-      ?? currentTurn(thread)
-    if (!turn || !turnActive(turn)) return
-    turn.status = 'failed'
-    turn.error = errorMessage(error)
-    turn.endedAt = Date.now()
-    thread.updatedAt = Date.now()
-    this.emit()
-    this.save()
   }
 
   private failTurn(thread: Thread, turn: Turn | undefined, error: any): void {
@@ -9239,6 +9660,7 @@ class Board {
     turn.error = errorMessage(error)
     turn.endedAt = Date.now()
     thread.updatedAt = Date.now()
+    this.refreshSyncView(thread)
     if (!this.panelOpen) this.unread += 1
     this.emit()
     this.save()
@@ -9264,25 +9686,33 @@ class Board {
         if (!hasActiveTurn(thread)) this.releaseTracking(thread)
         return
       }
+      // Reconcile the durable log before concluding a queued prompt never
+      // started: the Host may have accepted it into a running turn.
+      try { await this.mirror.ensure(sessionId) } catch { /* probe below decides */ }
       let state: any
       try {
         state = await this.call(() => this.ctx.remote.session.state({ sessionId }))
       } catch {
-        // A failed probe retries on the next tick.
+        // A failed probe retries on the next tick; never fabricate a stop.
       }
       if (state !== undefined) {
         const rows: any[] | null = Array.isArray(state.queue) ? state.queue : null
-        if (rows === null) {
-          // No live Agent holds an inbox, so a prompt still marked queued
-          // never started.
+        const authority = this.mirror.authority(sessionId, this.sessionStatusOf(sessionId))
+        const confirmedIdle = rows === null && state.running !== true
+          && (authority === undefined || (authority.known && authority.interrupted !== true && authority.running !== true))
+        if (confirmedIdle) {
           for (const turn of thread.turns) {
             if (turn.status !== 'queued') continue
-            turn.status = 'stopped'
-            turn.error = this.ctx.locale.bind(NS)('queueLost')
-            turn.endedAt = Date.now()
+            if (turn.promptSeq !== undefined || turn.agentTurn !== undefined) continue
+            if (turn.requestId !== undefined && rows === null && state.running !== true) {
+              turn.status = 'stopped'
+              turn.error = this.ctx.locale.bind(NS)('queueLost')
+              turn.endedAt = Date.now()
+            }
           }
           thread.updatedAt = Date.now()
         }
+        this.refreshSyncView(thread)
         this.emit()
         this.save()
       }
@@ -11315,6 +11745,10 @@ const CSS = `
 }
 .db-turns-toggle:hover { color: var(--dsw-alias-label-primary); }
 .db-turns-note { margin-top: 6px; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.db-sync-placeholder { padding: 8px 10px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.db-sync-interrupted { margin: 0 0 4px; font-size: 11px; }
+.db-incomplete { color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary)); }
+.db-turn-tag.is-incomplete { color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary)); }
 .db-progress {
   margin-top: 8px;
   display: flex;
@@ -15154,7 +15588,7 @@ function installStyles(): void {
 // UI helpers
 // ---------------------------------------------------------------------------
 
-function statusLabel(status: Status, t: Locale): string {
+function statusLabel(status: DisplayStatus, t: Locale): string {
   switch (status) {
     case 'queued': return t('queued')
     case 'running': return t('running')
@@ -15162,13 +15596,19 @@ function statusLabel(status: Status, t: Locale): string {
     case 'done': return t('done')
     case 'failed': return t('failed')
     case 'stopped': return t('stopped')
+    case 'syncing': return t('syncing')
+    case 'unknown': return t('statusUnknown')
+    case 'settling': return t('settlingTurns')
   }
 }
 
-function statusClass(status: Status): string {
+function statusClass(status: DisplayStatus): string {
   switch (status) {
-    case 'running': return 'is-running'
-    case 'needs-input': return 'is-warn'
+    case 'running':
+    case 'syncing':
+    case 'settling': return 'is-running'
+    case 'needs-input':
+    case 'unknown': return 'is-warn'
     case 'done': return 'is-ok'
     case 'failed': return 'is-error'
     default: return ''
@@ -17741,7 +18181,7 @@ function FolderDialog(props: {
               >
                 <span className="db-thumb-top">
                   <span className={`db-dot ${statusClass(threadStatus(thread))}`} aria-hidden />
-                  <span>{statusLabel(threadStatus(thread), t)}</span>
+                  <span>{threadStatusLabel(thread, t)}</span>
                   <span className="db-spacer" />
                   <span>{relativeTime(thread.filedAt ?? thread.updatedAt, t)}</span>
                 </span>
@@ -19413,9 +19853,12 @@ function ThreadCard(props: {
   const refinePermissionLabel = refinePermission.length > 0
     ? presetName(t, 'permission', refinePermission, refinePermission)
     : t('todoDefault')
-  const active = hasActiveTurn(thread)
+  const active = hasActiveTurn(thread) || status === 'running' || status === 'queued' || status === 'settling'
   const live = liveTurn(thread)
   const stopping = live?.stopRequestedAt !== undefined
+  const syncingPlaceholder = thread.syncView?.runningPlaceholder === true
+  const historyIncomplete = thread.syncView?.incomplete === true || thread.sync?.incomplete === true
+    || thread.turns.some(candidate => candidate.projectionComplete === false)
   const waiting = live ?? turn
   // A reply sent while the card is working becomes the next queued turn of the
   // same Session, so the box no longer has to wait for the current one.
@@ -19751,7 +20194,7 @@ function ThreadCard(props: {
         {/* Always shown: an unknown percentage reads "上下文 —" instead of
             leaving the head with a silent gap. */}
         {thread.sessionId ? <ContextMeter session={session} t={t} /> : null}
-        <span className="db-status"><span className={`db-dot ${statusClass(status)}`} />{statusLabel(status, t)}</span>
+        <span className="db-status"><span className={`db-dot ${statusClass(status)}`} />{(thread.syncView?.kind === 'settling' ? threadStatusLabel(thread, t) : statusLabel(status, t))}</span>
         <span className="db-time">{relativeTime(thread.updatedAt, t)}</span>
         {!thread.filed ? (
           <button
@@ -19811,6 +20254,17 @@ function ThreadCard(props: {
       ) : null}
 
       <div className="db-turns">
+        {syncingPlaceholder ? (
+          <div className="db-sync-placeholder" data-db-sync="running">{t('runningSyncing')}</div>
+        ) : null}
+        {thread.syncView?.interrupted === true ? (
+          <div className="db-turn-note db-sync-interrupted" data-db-sync="interrupted">
+            {t('syncInterrupted', { time: relativeTime(thread.sync?.syncedAt ?? thread.updatedAt, t) })}
+          </div>
+        ) : null}
+        {historyIncomplete ? (
+          <div className="db-turns-note db-incomplete" data-db-sync="incomplete">{t('historyIncomplete')}</div>
+        ) : null}
         {showRail ? (
           <aside className="db-turn-rail">
             <div className="db-turn-rail-inner">
@@ -20151,7 +20605,7 @@ function TaskTile(props: {
           <span className="db-badge is-workspace is-unbound" title={t('todoRefineNoWorkspace')}>{t('todoRefineNoWorkspace')}</span>
         )}
         <span className="db-spacer" />
-        <span className="db-status"><span className={`db-dot ${statusClass(status)}`} />{statusLabel(status, t)}</span>
+        <span className="db-status"><span className={`db-dot ${statusClass(status)}`} />{(thread.syncView?.kind === 'settling' ? threadStatusLabel(thread, t) : statusLabel(status, t))}</span>
       </span>
       <span className="db-tile-title">{title}</span>
     </article>
@@ -20901,6 +21355,7 @@ function TurnBlock(props: {
       <div className="db-turn-meta">
         <span className="db-turn-no">{t('turnNo', { n: index })}</span>
         {resumed > 0 ? <span className="db-turn-tag">{t('resumeTag', { n: resumed })}</span> : null}
+        {turn.projectionComplete === false ? <span className="db-turn-tag is-incomplete" data-db-sync="turn-incomplete">{t('historyIncomplete')}</span> : null}
         <span className="db-turn-time">{relativeTime(turn.createdAt, t)}</span>
         <span className="db-spacer" />
         <span className="db-turn-status"><span className={`db-dot ${statusClass(shown)}`} />{statusLabel(shown, t)}</span>
@@ -26067,7 +26522,7 @@ function Panel(props: any) {
       if (statusFilter !== 'all') {
         const status = threadStatus(thread)
         const matchesStatus = statusFilter === 'running'
-          ? status === 'running' || status === 'queued'
+          ? status === 'running' || status === 'queued' || status === 'syncing' || status === 'unknown'
           : status === statusFilter
         if (!matchesStatus) return false
       }
@@ -26080,7 +26535,7 @@ function Panel(props: any) {
   const tally = { running: 0, waiting: 0, done: 0, failed: 0, stopped: 0 }
   for (const thread of visibleThreads) {
     const status = threadStatus(thread)
-    if (status === 'queued' || status === 'running') tally.running += 1
+    if (status === 'queued' || status === 'running' || status === 'syncing' || status === 'unknown') tally.running += 1
     else if (status === 'needs-input') tally.waiting += 1
     else if (status === 'done') tally.done += 1
     else if (status === 'failed') tally.failed += 1
