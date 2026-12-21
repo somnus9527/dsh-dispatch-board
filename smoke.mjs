@@ -462,10 +462,13 @@ const workspaceFiles = {
   },
 }
 
+/** Optional goal Remote face the stop tests can install through ctx.get. */
+let goalsRemote
 const ctx = {
   effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },
   // Cordis reads optional services through ctx.get; fileUpload is one of them.
   get(name) {
+    if (name === 'remote.goals') return goalsRemote
     if (name === 'fileUpload') return ctx.fileUpload
     if (name === 'remote.workspace') return ctx.remote.workspace
     if (name === 'layout') return ctx.layout
@@ -921,6 +924,14 @@ const ctx = {
   },
 }
 
+// Cordis refuses `ctx.remote.goals` unless the plugin declares `remote.goals`
+// in its inject list (the dispatch board keeps goal support optional). Model
+// that refusal so the stop path is exercised against the deployed behavior.
+Object.defineProperty(ctx.remote, 'goals', {
+  configurable: true,
+  get() { throw new Error('cannot get property "goals" without inject') },
+})
+
 const registrations = new Map()
 function interpolate(key, params) {
   if (/^(agent|permission)\./.test(key)) return ctx.locale.zh[key]
@@ -970,7 +981,7 @@ function interpolate(key, params) {
     targetSearch: '搜索会话标题', targetSearchEmpty: '没有匹配的会话', targetCount: '共 {n} 个可续接会话',
     targetHidden: '另有 {n} 个空会话已隐藏', targetMatched: '命中 {n} / {total} 个',
     targetMore: '加载更多（还有 {n} 个）', targetSearchClear: '清空搜索',
-    stopTurn: '停止本轮', stopTurnHint: '中断当前回合', fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
+    stopTurn: '停止本轮', stopTurnHint: '中断当前回合', stopTurnFailed: '停止本轮失败：{message}。可以再点一次重试', fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
     backToBoard: '返回调度台',
     clearWorkspace: '移除工作区', clearSession: '移除会话', handoffClear: '移除交接',
     returnFailed: '回到调度台失败：{message}', returnUnavailable: '没有布局服务',
@@ -2452,10 +2463,63 @@ await click(stoppable.querySelector('.db-file-btn'))
 expect(text().includes('任务还没结束'), 'filing a running card should explain why it is refused')
 expect(Boolean(cardFor('这个要先停一下')), 'the refused card should stay in the feed')
 expect(Boolean(stoppable.querySelector('.db-stop-btn')), 'a blocked card should offer 停止本轮')
+// The optional goal pause must run through ctx.get (the direct remote.goals
+// read above throws), before session.cancel. A failed cancel returns the card
+// to running with an explanation and an enabled button; an accepted cancel
+// keeps the card live until the authoritative turn/end, and a late completed
+// ending still wins over the local stop request.
+const realCancel = ctx.remote.session.cancel
+goalsRemote = {
+  async get(sessionId) {
+    calls.push(['goalGet', sessionId])
+    return { ok: true, value: { id: 'g-stop', revision: 4, phase: 'active', activation: 'armed' } }
+  },
+  async pause(sessionId, ref) {
+    calls.push(['goalPause', sessionId, ref])
+    return { ok: true, value: { id: 'g-stop', revision: 5, phase: 'paused', activation: 'armed' } }
+  },
+}
+const firstAttempt = calls.length
+ctx.remote.session.cancel = async (request) => {
+  calls.push(['cancel', request])
+  return { ok: false, error: { code: 'gateway/internal', message: 'cancel transport down' } }
+}
 await click(stoppable.querySelector('.db-stop-btn'))
-expect(cardFor('这个要先停一下')?.getAttribute('data-status') === 'stopped', '停止本轮 should park the card')
+await waitFor(() => text().includes('停止本轮失败'), 'a failed cancel should be reported on the card')
+expect(cardFor('这个要先停一下')?.getAttribute('data-status') === 'running',
+  'a failed cancel must put the card back to running instead of leaving it stuck')
+expect(stoppable.querySelector('.db-stop-btn')?.hasAttribute('disabled') === false,
+  'a failed cancel should leave 停止本轮 clickable for a retry')
+const firstTrace = calls.slice(firstAttempt).map(([name]) => name)
+expect(firstTrace.indexOf('goalGet') >= 0 && firstTrace.indexOf('goalPause') > firstTrace.indexOf('goalGet')
+  && firstTrace.indexOf('cancel') > firstTrace.indexOf('goalPause'),
+  `goal pause should run before the failed cancel, saw ${firstTrace.join(' → ')}`)
+let pendingCancel
+let acceptedCancels = 0
+ctx.remote.session.cancel = async (request) => {
+  acceptedCancels += 1
+  calls.push(['cancel', request])
+  pendingCancel = request
+  return { ok: true, value: { accepted: true } }
+}
+await click(stoppable.querySelector('.db-stop-btn'))
+expect(cardFor('这个要先停一下')?.getAttribute('data-status') === 'running'
+  && stoppable.querySelector('.db-stop-btn')?.getAttribute('aria-busy') === 'true',
+  'an accepted stop must keep the card live until the authoritative turn/end, not park it optimistically')
+expect(acceptedCancels === 1 && typeof pendingCancel?.sessionId === 'string',
+  'stopping should reach session.cancel despite the optional goals namespace being unavailable')
+const pendingLog = sessionLog(pendingCancel.sessionId)
+const pendingTurn = [...pendingLog].reverse().find(event => event.type === 'turn/start')?.data?.turn
+  ?? agentTurnOf.get(pendingCancel.sessionId) ?? 1
+endTurn(pendingCancel.sessionId, pendingTurn, '这个要先停一下', 'completed')
+await waitFor(() => cardFor('这个要先停一下')?.getAttribute('data-status') === 'done',
+  'a late authoritative completed ending should settle the card as done')
+expect(cardFor('这个要先停一下')?.getAttribute('data-status') === 'done',
+  'the real completed turn must override the stop request instead of leaving the card stopped')
+ctx.remote.session.cancel = realCancel
+goalsRemote = undefined
 await click(stoppableTitle.closest('.db-card').querySelector('.db-file-btn'))
-await waitFor(() => !stoppableTitle.isConnected, 'a stopped card should file away')
+await waitFor(() => !stoppableTitle.isConnected, 'a finished card should file away')
 expect(folderFor('b2b-web')?.querySelector('.db-folder-count').textContent === '1', 'the folder should hold the restored card once, not twice')
 
 // 14. The card's session tag opens the Session, and that view offers a way back.
@@ -2839,6 +2903,12 @@ await flush()
 //     opened (the board's change signature must include settings).
 await click(document.querySelector('[data-db="settings-trigger"]'))
 expect(Boolean(document.querySelector('.db-settings')), 'the header should open the settings popover')
+expect(document.querySelector('.db-main > .db-settings') !== null,
+  'the settings popover should anchor to the board column, not to the whole panel')
+const settingsStyle = [...document.querySelectorAll('style[data-dsh-plugin="dsh-dispatch-board"]')]
+  .map(node => node.textContent).join('\n')
+expect(/\.db-main\s*\{[^}]*position:\s*relative/.test(settingsStyle),
+  'the board column should be the positioning context for the settings popover')
 const segButton = (label) => [...document.querySelectorAll('.db-settings .db-seg button')].find(node => node.textContent === label)
 expect(Boolean(segButton('续接')), 'the settings popover should carry the default-mode control')
 await click(segButton('续接'))

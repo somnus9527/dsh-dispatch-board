@@ -1511,6 +1511,7 @@ const ZH: Dict = {
   fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
   stopTurn: '停止本轮',
   stopTurnHint: '中断当前回合；会话保留，之后可以继续',
+  stopTurnFailed: '停止本轮失败：{message}。可以再点一次重试',
   backToBoard: '返回调度台',
   returnFailed: '回到调度台失败：{message}',
   returnUnavailable: '这个界面没有可用的布局服务，无法切回调度台',
@@ -2308,6 +2309,7 @@ const EN: Dict = {
   fileBlocked: 'The task has not finished: wait for it, or stop this turn before filing',
   stopTurn: 'Stop turn',
   stopTurnHint: 'Interrupt the current turn; the session is kept and can continue',
+  stopTurnFailed: 'Could not stop this turn: {message}. Click again to retry',
   backToBoard: 'Back to dispatch board',
   returnFailed: 'Could not return to the dispatch board: {message}',
   returnUnavailable: 'This shell has no layout service, so the board cannot be shown again',
@@ -8203,9 +8205,20 @@ class Board {
 
   /** Pause an armed goal before cancelling its Session turn. */
   private async pauseGoalForStop(sessionId: string): Promise<void> {
-    const goals = this.ctx.remote?.goals
-    if (goals === undefined || typeof goals.get !== 'function' || typeof goals.pause !== 'function') return
     try {
+      // `remote.goals` is optional and is not declared in this plugin's inject
+      // list, so Cordis refuses the direct `ctx.remote.goals` read (it throws
+      // before any cancel call). Read the namespace reflectively through
+      // `ctx.get`, the same way optional services are looked up elsewhere, and
+      // keep this helper total: goal support must never block stopping a turn.
+      let goals: any
+      try {
+        goals = this.ctx.get?.('remote.goals')
+        if (goals === undefined) goals = this.ctx.remote?.goals
+      } catch {
+        return
+      }
+      if (goals === undefined || goals === null || typeof goals.get !== 'function' || typeof goals.pause !== 'function') return
       const current = await this.call(() => goals.get(sessionId))
       if (current === undefined || current === null || current.phase !== 'active') return
       if (current.activation === 'disarmed') return
@@ -8227,14 +8240,15 @@ class Board {
    */
   async stop(thread: Thread): Promise<void> {
     const turn = liveTurn(thread)
-    const continued = currentTurn(thread)?.sessionContinues !== undefined
+    const continuedMarker = currentTurn(thread)?.sessionContinues
+    const continued = continuedMarker !== undefined
     const running = turn !== undefined || continued
     if (!running) return
+    // A persisted or failed request must not make the button a dead end: every
+    // click stamps a fresh attempt and asks the Host again. The card still
+    // stays live until the authoritative `turn/end` settles it.
     const requestedAt = Date.now()
-    if (turn !== undefined) {
-      if (turn.stopRequestedAt !== undefined) return
-      turn.stopRequestedAt = requestedAt
-    }
+    if (turn !== undefined) turn.stopRequestedAt = requestedAt
     // The card's own turn already ended, so stopping here means stopping the
     // Session turn that outlived it; the card then settles on its own failure.
     if (continued) delete currentTurn(thread)?.sessionContinues
@@ -8247,9 +8261,23 @@ class Board {
       await this.pauseGoalForStop(thread.sessionId)
       try {
         await this.call(() => this.ctx.remote.session.cancel({ sessionId: thread.sessionId }))
-      } catch {
-        // Keep the stop request on the live turn. A later Session event or the
-        // next reconciliation pass will settle the card from authoritative data.
+      } catch (error: any) {
+        // Only roll back this attempt if nothing authoritative settled the
+        // turn meanwhile (a goal pause can already abort the live turn before
+        // the follow-up cancel call answers). The card stays live while the
+        // Session is still working; a real turn/end is never masked here.
+        const current = currentTurn(thread)
+        const owned = turn !== undefined
+          ? turn.stopRequestedAt === requestedAt
+          : continuedMarker !== undefined && current?.sessionContinues === undefined
+        if (owned) {
+          if (turn !== undefined) delete turn.stopRequestedAt
+          else if (current !== undefined && continuedMarker !== undefined) current.sessionContinues = continuedMarker
+          thread.updatedAt = Date.now()
+          this.emit()
+          this.save()
+          this.notify(this.ctx.locale.bind(NS)('stopTurnFailed', { message: errorMessage(error) }))
+        }
       }
       if (hasActiveTurn(thread)) this.ensureTracking(thread)
     }
@@ -9406,7 +9434,10 @@ const CSS = `
    keeps its own vertical flow, and the slot only reserves the space the
    body-level container aligns to. */
 .db-body { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
-.db-main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
+/* The settings popover anchors to the board column rather than the whole panel:
+   with the browser docked as a sibling column, right: 28px must end under the
+   header's 设置 button, never on the browser column beside it. */
+.db-main { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
 /* Narrow windows get the floating form from the toolbar instead; the column
    keeps a floor so cards stay readable when the split is on. */
 .db-slot { flex: 0 0 clamp(340px, 42%, 760px); min-width: 280px; min-height: 0; margin: 10px 12px 10px 0; border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
@@ -20011,7 +20042,7 @@ function ThreadCard(props: {
         {active ? (
           <>
             <span className="db-spacer" />
-            <button className="db-stop-btn" title={t('stopTurnHint')} disabled={stopping} onClick={() => { void board.stop(thread) }}>
+            <button className="db-stop-btn" title={t('stopTurnHint')} aria-busy={stopping} onClick={() => { void board.stop(thread) }}>
               <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
                 <rect x="6" y="6" width="12" height="12" rx="2" />
               </svg>
@@ -21219,6 +21250,9 @@ function OpenerRow(props: { kind: FileKind | null; t: Locale; board: Board }) {
 
 /**
  * Board settings, opened from the panel header.
+ *
+ * Positioned against `.db-main` (the board column), so the docked browser
+ * column never pulls the popover over its own header.
  *
  * Everything here is local to this browser except the optional QQ relay
  * master switch, which is owned and persisted by dsh-qq-interactions. The
