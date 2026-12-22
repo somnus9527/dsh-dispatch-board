@@ -25,6 +25,8 @@ import type { Browser } from './browser/index.ts'
 import { BrowserSlot, leaseWorkspace, useBrowserState, wantsSplit } from './browser/panel.tsx'
 import { CODE_BLOCKS, findRanges, paintMatches, revealRange } from './find.ts'
 import { pickActiveTurn } from './turn-rail.ts'
+import { locateSessionInSidebar } from './session-locate.ts'
+import type { SidebarWorkspace } from './session-locate.ts'
 import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
 import type { RecoveredOutcome } from './turn-recovery.ts'
 import { goalRoundOf, pickGoalTurn, settleTurnOutcome } from './turn-reconcile.ts'
@@ -1538,6 +1540,7 @@ const ZH: Dict = {
   stopTurnHint: '中断当前回合；会话保留，之后可以继续',
   stopTurnFailed: '停止本轮失败：{message}。可以再点一次重试',
   backToBoard: '返回调度台',
+  locateSession: '在左侧工作区列表中定位',
   returnFailed: '回到调度台失败：{message}',
   returnUnavailable: '这个界面没有可用的布局服务，无法切回调度台',
   clearWorkspace: '移除工作区',
@@ -1775,14 +1778,22 @@ const ZH: Dict = {
   todoRunLaunchRefine: '由细化转实施',
   todoProposalTitle: '待办 brief 修改提案',
   todoProposalMeta: '基于 rev {base} · 当前 rev {rev}',
+  todoProposalSummary: '整理出一版修改建议：{fields}，共 {count} 项。尚未写入待办。',
+  todoProposalShowChanges: '展开对比',
+  todoProposalHideChanges: '收起对比',
   todoProposalBefore: '现在',
   todoProposalAfter: '改为',
-  todoProposalHint: '整张确认后才会写入；不确认不改待办。',
-  todoProposalReject: '忽略',
+  todoProposalHint: '只有点「确认修改」才会写入；想继续调整，直接在下面回复即可。',
+  todoProposalContinue: '继续提意见',
+  todoProposalReject: '这版先不用',
   todoProposalAccept: '确认修改',
+  todoProposalSuperseded: '上一版建议',
+  todoProposalSupersededNote: '你已继续补充意见，这版提案已被后续讨论取代——等模型给出新一版再确认。',
   todoProposalStale: '待办已变化，这张提案已过期：{message}',
-  todoProposalAccepted: '已确认，待办 brief 已更新。',
-  todoProposalRejected: '已忽略这张提案，待办未改变。',
+  todoProposalAccepted: '已确认，待办 brief 已更新到 rev {rev}。细化还能继续。',
+  todoProposalRejected: '这版提案先不采用，待办未改动；可以继续提修改意见。',
+  replyProposalPlaceholder: '还有哪里要改？直接说，确认前不会写入待办…',
+  replyProposalHint: '提案还没有写入待办。继续提问或说要改哪里，模型会据此再出一版；满意再确认。',
   todoReopen: '重新打开',
   todoComplete: '标记完成',
   todoCompleteHint: '由人标记完成，实施成功不会自动完成',
@@ -2344,6 +2355,7 @@ const EN: Dict = {
   stopTurnHint: 'Interrupt the current turn; the session is kept and can continue',
   stopTurnFailed: 'Could not stop this turn: {message}. Click again to retry',
   backToBoard: 'Back to dispatch board',
+  locateSession: 'Locate in the workspace list',
   returnFailed: 'Could not return to the dispatch board: {message}',
   returnUnavailable: 'This shell has no layout service, so the board cannot be shown again',
   clearWorkspace: 'Clear the workspace',
@@ -2581,14 +2593,22 @@ const EN: Dict = {
   todoRunLaunchRefine: 'Refined → implemented',
   todoProposalTitle: 'Brief change proposal',
   todoProposalMeta: 'Based on rev {base} · current rev {rev}',
+  todoProposalSummary: 'One proposed revision: {fields} · {count} changes. Nothing is written yet.',
+  todoProposalShowChanges: 'Show comparison',
+  todoProposalHideChanges: 'Hide comparison',
   todoProposalBefore: 'Now',
   todoProposalAfter: 'Change to',
-  todoProposalHint: 'Nothing is written until you confirm the whole proposal.',
-  todoProposalReject: 'Dismiss',
+  todoProposalHint: 'Nothing is written until you choose Confirm changes. Keep refining in the reply box below.',
+  todoProposalContinue: 'Keep refining',
+  todoProposalReject: 'Not this version',
   todoProposalAccept: 'Confirm changes',
+  todoProposalSuperseded: 'Earlier proposal',
+  todoProposalSupersededNote: 'You continued the discussion, so this proposal has been superseded by the later conversation. Wait for the next version before confirming.',
   todoProposalStale: 'The todo changed, so this proposal is stale: {message}',
-  todoProposalAccepted: 'Confirmed; the todo brief was updated.',
-  todoProposalRejected: 'Dismissed; the todo is unchanged.',
+  todoProposalAccepted: 'Confirmed; the todo brief is now rev {rev}. Refinement can continue.',
+  todoProposalRejected: 'Not using this version; the todo is unchanged. You can keep refining in the reply box.',
+  replyProposalPlaceholder: 'What else should change? Say it here — nothing is written before you confirm…',
+  replyProposalHint: 'This proposal has not been written to the todo. Ask a question or say what to change, and the model will revise it; confirm only when satisfied.',
   todoReopen: 'Reopen',
   todoComplete: 'Mark complete',
   todoCompleteHint: 'Only you mark a todo complete; a successful run does not',
@@ -12246,6 +12266,31 @@ const CSS = `
   to { opacity: 1; transform: translate(-50%, 0) }
 }
 .db-toast { transform: translateX(-50%); }
+/* Session-header locate control: sits beside the native agent-preset chip and
+   stays quiet until hovered, like the header's own icon buttons. */
+.db-session-locate {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+}
+.db-session-locate:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.db-session-locate:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, var(--dsw-alias-label-primary));
+  outline-offset: -2px;
+}
 /* The return control rides the composer card's own box: the same side clearance
    and dock inset the input card uses, so the pill lines up with the card's inner
    axis instead of sitting flush against the column edge. */
@@ -13867,9 +13912,16 @@ const CSS = `
 .db-refine-goal { flex: 1 1 160px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); }
 .db-refine-switch { margin: 2px 0 0; padding: 5px 8px; border-left: 2px solid var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.5; }
 .db-proposal { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--dsw-alias-state-business-primary); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-overlay); }
+.db-proposal.is-superseded { border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); }
+.db-proposal.is-superseded .db-proposal-title { color: var(--dsw-alias-label-secondary); }
 .db-proposal-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
 .db-proposal-title { color: var(--dsw-alias-state-business-primary); font-size: 12px; font-weight: 600; }
 .db-proposal-meta { color: var(--dsw-alias-label-tertiary); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.db-proposal-summary { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; }
+.db-proposal-summary-text { min-width: 0; color: var(--dsw-alias-label-primary); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.db-proposal-toggle { flex: none; padding: 1px 4px; font-size: 11px; }
+.db-proposal-superseded-note { color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 1.5; }
+.db-proposal-changes { display: flex; flex-direction: column; gap: 7px; }
 .db-proposal-row { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; padding-top: 6px; border-top: 1px dashed var(--dsw-alias-border-l1); }
 .db-proposal-field { color: var(--dsw-alias-label-secondary); font-size: 11.5px; font-weight: 600; }
 .db-proposal-values { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -13880,6 +13932,7 @@ const CSS = `
 .db-proposal-side.is-before .db-proposal-text { color: var(--dsw-alias-label-tertiary); }
 .db-proposal-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding-top: 2px; }
 .db-proposal-hint { margin-right: auto; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-reply-guidance { color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.5; }
 .db-todo-form { display: flex; flex-direction: column; gap: 12px; }
 .db-todo-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
 .db-todo-form label.db-field { min-width: 0; }
@@ -19838,6 +19891,9 @@ function ThreadCard(props: {
   const [forkAsk, setForkAsk] = useState(false)
   const [refineBusy, setRefineBusy] = useState(false)
   const [proposalBusy, setProposalBusy] = useState(false)
+  // The field-by-field diff is opt-in. Keying it by proposal id makes a new
+  // proposal start collapsed without an effect that first flashes the old state.
+  const [openProposal, setOpenProposal] = useState<{ id: string; open: boolean } | null>(null)
   const forkTrigger = useRef<HTMLButtonElement | null>(null)
   /** The card owns the quote gesture: its text is outside the conversation transcript. */
   const cardRef = useRef<HTMLElement | null>(null)
@@ -19901,6 +19957,16 @@ function ThreadCard(props: {
   const refineProposal = refinement !== undefined && refining
     ? board.pendingProposalOfRefinement(refinement.id)
     : undefined
+  // A pending proposal is part of the conversation, not the end of it: the
+  // reply box stays open below it and its action row offers "keep refining".
+  const proposalWaiting = refining && refineProposal !== undefined
+  const proposalOpen = refineProposal !== undefined && openProposal?.id === refineProposal.id && openProposal.open
+  // Any turn dispatched after this proposal was recorded is newer feedback to
+  // the model. Its old draft remains visible as history, but must not be
+  // confirmed as if it still answered the latest ask.
+  const proposalSuperseded = refineProposal !== undefined
+    && turns.some(candidate => (candidate.startedAt ?? candidate.createdAt) > refineProposal.createdAt)
+  const replyOpen = replying || proposalWaiting
   const refinePermission = refineTodo === undefined ? '' : (resolveTodoPolicy(refineTodo.policy).permission || permissionDefault)
   const refinePermissionLabel = refinePermission.length > 0
     ? presetName(t, 'permission', refinePermission, refinePermission)
@@ -19930,14 +19996,14 @@ function ThreadCard(props: {
   replyFiles.current = draft.addFiles
   useEffect(() => {
     const browser = currentRuntime?.browser
-    if (!browser || !replying) return
+    if (!browser || !replyOpen) return
     return browser.registerTarget({
       key: `reply:${thread.id}`,
       label: t('browserReplyTarget', { title }),
       input: replyInput,
       addFiles: files => replyFiles.current(files),
     })
-  }, [replying, t, thread.id, title])
+  }, [replyOpen, t, thread.id, title])
   const earlier = Math.max(0, turns.length - 1)
   // The latest turn is what the card shows, and a live one always comes first:
   // a reply queued behind a running turn must never push that turn down. When
@@ -20039,8 +20105,8 @@ function ThreadCard(props: {
   // summary has not carried it yet, so the control does not fall back to the
   // deployment default for a Session that chose another route.
   useEffect(() => {
-    if (replying) board.ensureProjections(thread.sessionId)
-  }, [board, replying, thread.sessionId])
+    if (replyOpen) board.ensureProjections(thread.sessionId)
+  }, [board, replyOpen, thread.sessionId])
 
   // The card's setup capsule is always on screen, so the fold is asked for on
   // mount rather than when a box opens: it names the model and permission the
@@ -20149,7 +20215,7 @@ function ThreadCard(props: {
     // The box that is open owns the quote: a pending question first (it is
     // modal in practice), then this card's reply box, then the composer.
     if (answerQuote.current !== null && answerQuote.current(text)) return
-    if (replying) {
+    if (replyOpen) {
       replyInput.current?.insertQuote(text)
       replyInput.current?.focus()
       return
@@ -20174,16 +20240,77 @@ function ThreadCard(props: {
   const decideProposal = async (accept: boolean): Promise<void> => {
     if (proposalBusy || refineProposal === undefined) return
     setProposalBusy(true)
+    // Keep the refinement composer open from this click onward, so accepting
+    // or skipping a version never drops the user out of the dialogue.
+    setReplying(true)
     try {
       const result = await board.decideTodoProposal(refineProposal.id, accept)
       if (result?.status === 'stale') board.notify(t('todoProposalStale', { message: result.error ?? '' }))
-      else board.notify(t(accept ? 'todoProposalAccepted' : 'todoProposalRejected'))
+      else if (accept) board.notify(t('todoProposalAccepted', { rev: result?.appliedRev ?? refineTodo?.rev ?? 0 }))
+      else board.notify(t('todoProposalRejected'))
     } catch (error: any) {
       board.notify(errorMessage(error))
     } finally {
       setProposalBusy(false)
     }
   }
+
+  /** Put the cursor in the refinement reply box without closing it. */
+  const keepRefining = (): void => {
+    setReplying(true)
+    replyInput.current?.focus()
+  }
+
+  /** Expand or collapse this proposal's field-by-field comparison. */
+  const toggleProposal = (): void => {
+    if (refineProposal === undefined) return
+    setOpenProposal(current => current?.id === refineProposal.id
+      ? { id: refineProposal.id, open: !current.open }
+      : { id: refineProposal.id, open: true })
+  }
+
+  /**
+   * The card's own composer. A pending proposal owns it: the box is always
+   * open, sits directly below the proposal and cannot be dismissed until a
+   * decision (or the next proposal) replaces that proposal.
+   */
+  const replyBox = replyOpen ? (
+    <div className="db-reply" onDragOver={event => event.preventDefault()} onDrop={draft.onDrop}>
+      {proposalWaiting ? <div className="db-reply-guidance" data-db="proposal-reply-hint">{t('replyProposalHint')}</div> : null}
+      {/* The box anchors its own candidate menu, which opens above it. */}
+      <div className="db-reply-input">
+        <BoardInput
+          ref={replyInput}
+          initialText={replySeed}
+          placeholder={proposalWaiting ? t('replyProposalPlaceholder') : t('replyPlaceholder')}
+          label={proposalWaiting ? t('replyProposalPlaceholder') : t('replyPlaceholder')}
+          className="db-input db-ta"
+          boxClassName="db-input-box"
+          minHeight={62}
+          find={findLabels(t)}
+          onChange={(value, paragraph) => {
+            setReplyText(value)
+            replyTriggers.scan(paragraph)
+          }}
+          removeQuoteLabel={t('quoteRemove')}
+          onSubmit={() => { void sendReply() }}
+          onEnter={() => replyTriggers.handleEnter()}
+          onKeyDown={event => { replyTriggers.handleKey(event) }}
+          onFiles={files => draft.addFiles(files)}
+          disabled={replySending}
+        />
+        {replyTriggers.menu}
+      </div>
+      <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
+      <div className="db-actions" style={{ marginTop: 0 }}>
+        <AttachButton t={t} onPick={draft.pick} inputRef={draft.inputRef} onFiles={draft.addFiles} />
+        <button className="db-btn is-primary" disabled={replySending || (replyBody.length === 0 && draft.attachments.length === 0)} onClick={sendReply}>{t('reply')}</button>
+        {proposalWaiting ? null : (
+          <button className="db-btn" onClick={() => { setReplying(false); setReplyText(''); replyInput.current?.setText(''); draft.clear() }}>{t('close')}</button>
+        )}
+      </div>
+    </div>
+  ) : null
 
   return (
     <article
@@ -20382,45 +20509,81 @@ function ThreadCard(props: {
       </div>
 
       {refining && refineProposal !== undefined && refineTodo !== undefined ? (
-        <section className="db-proposal" data-db="todo-proposal" data-proposal-id={refineProposal.id}>
+        <section
+          className={`db-proposal${proposalSuperseded ? ' is-superseded' : ''}`}
+          data-db="todo-proposal"
+          data-proposal-id={refineProposal.id}
+          data-proposal-superseded={proposalSuperseded ? 'true' : 'false'}
+        >
           <div className="db-proposal-head">
-            <span className="db-proposal-title">{t('todoProposalTitle')}</span>
+            <span className="db-proposal-title">{t(proposalSuperseded ? 'todoProposalSuperseded' : 'todoProposalTitle')}</span>
             <span className="db-proposal-meta">{t('todoProposalMeta', { base: refineProposal.baseRev, rev: refineTodo.rev })}</span>
           </div>
-          {refineProposal.changes.map(change => (
-            <div className="db-proposal-row" key={change.field} data-field={change.field}>
-              <div className="db-proposal-field">{todoProposalFieldLabel(change.field, t)}</div>
-              <div className="db-proposal-values">
-                <div className="db-proposal-side is-before">
-                  <span className="db-proposal-tag">{t('todoProposalBefore')}</span>
-                  <span className="db-proposal-text">{change.before === null ? t('todoNone') : change.before}</span>
-                </div>
-                <div className="db-proposal-side is-after">
-                  <span className="db-proposal-tag">{t('todoProposalAfter')}</span>
-                  <span className="db-proposal-text">{change.after === null ? t('todoNone') : change.after}{change.afterWorkspacePath ? `（${change.afterWorkspacePath}）` : ''}</span>
-                </div>
-              </div>
-            </div>
-          ))}
-          <div className="db-proposal-actions">
-            <span className="db-proposal-hint">{t('todoProposalHint')}</span>
+          {proposalSuperseded ? (
+            <div className="db-proposal-superseded-note" data-db="proposal-superseded">{t('todoProposalSupersededNote')}</div>
+          ) : null}
+          <div className="db-proposal-summary" data-db="proposal-summary">
+            <span className="db-proposal-summary-text">{t('todoProposalSummary', {
+              fields: refineProposal.changes.map(change => todoProposalFieldLabel(change.field, t)).join(' / '),
+              count: refineProposal.changes.length,
+            })}</span>
             <button
               type="button"
-              className="db-btn"
-              data-db="proposal-reject"
-              disabled={proposalBusy}
-              onClick={() => { void decideProposal(false) }}
-            >{t('todoProposalReject')}</button>
-            <button
-              type="button"
-              className="db-btn is-primary"
-              data-db="proposal-accept"
-              disabled={proposalBusy}
-              onClick={() => { void decideProposal(true) }}
-            >{t('todoProposalAccept')}</button>
+              className="db-btn is-quiet db-proposal-toggle"
+              data-db="proposal-toggle"
+              aria-expanded={proposalOpen}
+              onClick={toggleProposal}
+            >{t(proposalOpen ? 'todoProposalHideChanges' : 'todoProposalShowChanges')}</button>
           </div>
+          {proposalOpen ? (
+            <div className="db-proposal-changes">
+              {refineProposal.changes.map(change => (
+                <div className="db-proposal-row" key={change.field} data-field={change.field}>
+                  <div className="db-proposal-field">{todoProposalFieldLabel(change.field, t)}</div>
+                  <div className="db-proposal-values">
+                    <div className="db-proposal-side is-before">
+                      <span className="db-proposal-tag">{t('todoProposalBefore')}</span>
+                      <span className="db-proposal-text">{change.before === null ? t('todoNone') : change.before}</span>
+                    </div>
+                    <div className="db-proposal-side is-after">
+                      <span className="db-proposal-tag">{t('todoProposalAfter')}</span>
+                      <span className="db-proposal-text">{change.after === null ? t('todoNone') : change.after}{change.afterWorkspacePath ? `（${change.afterWorkspacePath}）` : ''}</span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {proposalSuperseded ? null : (
+            <div className="db-proposal-actions">
+              <span className="db-proposal-hint">{t('todoProposalHint')}</span>
+              <button
+                type="button"
+                className="db-btn"
+                data-db="proposal-continue"
+                disabled={proposalBusy}
+                onClick={keepRefining}
+              >{t('todoProposalContinue')}</button>
+              <button
+                type="button"
+                className="db-btn"
+                data-db="proposal-reject"
+                disabled={proposalBusy}
+                onClick={() => { void decideProposal(false) }}
+              >{t('todoProposalReject')}</button>
+              <button
+                type="button"
+                className="db-btn is-primary"
+                data-db="proposal-accept"
+                disabled={proposalBusy}
+                onClick={() => { void decideProposal(true) }}
+              >{t('todoProposalAccept')}</button>
+            </div>
+          )}
         </section>
       ) : null}
+
+      {replyBox}
 
       {queued.length > 0 ? (
         <div className="db-queue" data-db-queue>
@@ -20478,7 +20641,7 @@ function ThreadCard(props: {
             {t('openSession')}
           </button>
         ) : null}
-        {canReply ? <button className="db-btn" onClick={() => setReplying(value => !value)}>{t('continueFrom')}</button> : null}
+        {canReply && !replyOpen ? <button className="db-btn" onClick={keepRefining}>{t('continueFrom')}</button> : null}
         {!refining && (status === 'failed' || status === 'stopped') ? (
           <button className="db-btn" disabled={setupWriting} onClick={() => board.retry(thread)}>{t('retry')}</button>
         ) : null}
@@ -20558,40 +20721,6 @@ function ThreadCard(props: {
         ) : null}
       </div>
 
-      {replying ? (
-        <div className="db-reply" onDragOver={event => event.preventDefault()} onDrop={draft.onDrop}>
-          {/* The box anchors its own candidate menu, which opens above it. */}
-          <div className="db-reply-input">
-            <BoardInput
-              ref={replyInput}
-              initialText={replySeed}
-              placeholder={t('replyPlaceholder')}
-              label={t('replyPlaceholder')}
-              className="db-input db-ta"
-              boxClassName="db-input-box"
-              minHeight={62}
-              find={findLabels(t)}
-              onChange={(value, paragraph) => {
-                setReplyText(value)
-                replyTriggers.scan(paragraph)
-              }}
-              removeQuoteLabel={t('quoteRemove')}
-              onSubmit={() => { void sendReply() }}
-              onEnter={() => replyTriggers.handleEnter()}
-              onKeyDown={event => { replyTriggers.handleKey(event) }}
-              onFiles={files => draft.addFiles(files)}
-              disabled={replySending}
-            />
-            {replyTriggers.menu}
-          </div>
-          <AttachmentTray items={draft.attachments} t={t} onRemove={draft.remove} />
-          <div className="db-actions" style={{ marginTop: 0 }}>
-            <AttachButton t={t} onPick={draft.pick} inputRef={draft.inputRef} onFiles={draft.addFiles} />
-            <button className="db-btn is-primary" disabled={replySending || (replyBody.length === 0 && draft.attachments.length === 0)} onClick={sendReply}>{t('reply')}</button>
-            <button className="db-btn" onClick={() => { setReplying(false); setReplyText(''); replyInput.current?.setText(''); draft.clear() }}>{t('close')}</button>
-          </div>
-        </div>
-      ) : null}
     </article>
   )
 }
@@ -27320,6 +27449,43 @@ function SessionReturnDock(props: any) {
   )
 }
 
+/**
+ * Locate the open native Session in the sidebar's Workspace list.
+ *
+ * This is a slot action in the Session header (right after the agent-preset
+ * chip), so it is available from every Session view regardless of whether the
+ * Session was opened from the dispatch board. The click expands the sidebar and
+ * its collapsed Workspace groups, then scrolls the Session row to the top.
+ */
+function SessionLocateButton(props: any) {
+  const runtime: Runtime | null = props.runtime ?? currentRuntime
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+  const workspaces: readonly SidebarWorkspace[] = typeof props.useWorkspaces === 'function'
+    ? props.useWorkspaces((state: any) => state.items) ?? []
+    : []
+  const locating = React.useRef(false)
+  if (!runtime || sessionId.length === 0) return null
+  const t: Locale = typeof props.t === 'function' ? props.t : runtime.ctx.locale.bind(NS)
+  const locate = (): void => {
+    if (locating.current) return
+    locating.current = true
+    void locateSessionInSidebar(sessionId, {
+      layout: runtime.ctx?.layout,
+      workspaces,
+    }).catch(() => false).finally(() => { locating.current = false })
+  }
+  const label = t('locateSession')
+  return (
+    <button type="button" className="db-session-locate" aria-label={label} title={label} onClick={locate}>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+        <circle cx="12" cy="12" r="5.5" />
+        <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" />
+        <circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      </svg>
+    </button>
+  )
+}
+
 function PanelIcon(props: any) {
   const { size, active } = props
   const runtime: Runtime | null = props.runtime ?? currentRuntime
@@ -27440,6 +27606,16 @@ export function apply(ctx: any): void {
     locale: NS,
     inject: () => ({ runtime }),
   }, Panel)), 'dispatch-board: main panel')
+
+  ctx.effect(() => ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
+    name: 'conversation.session.header.actions',
+    id: 'dispatch-board.locate',
+    // Immediately after the native agent-preset chip (order -10); before any
+    // terminal opener (default order 0) the same header may add.
+    order: -5,
+    locale: NS,
+    inject: () => ({ runtime }),
+  }, SessionLocateButton)), 'dispatch-board: session header locate')
 
   ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
     name: 'conversation.input.dock',

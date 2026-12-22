@@ -1031,7 +1031,20 @@ function interpolate(key, params) {
   const dict = {
     todoRefineBadge: '细化', todoRefineSwitchedLine: '权限已切换：{from} → {to}',
     todoRefineContinue: '继续细化', todoRefine: '细化',
+    todoProposalTitle: '待办 brief 修改提案', todoProposalMeta: '基于 rev {base} · 当前 rev {rev}',
+    todoProposalSummary: '整理出一版修改建议：{fields}，共 {count} 项。尚未写入待办。',
+    todoProposalShowChanges: '展开对比', todoProposalHideChanges: '收起对比',
+    todoProposalBefore: '现在', todoProposalAfter: '改为',
+    todoProposalHint: '只有点「确认修改」才会写入；想继续调整，直接在下面回复即可。',
+    todoProposalContinue: '继续提意见', todoProposalReject: '这版先不用', todoProposalAccept: '确认修改',
+    todoProposalSuperseded: '上一版建议',
+    todoProposalSupersededNote: '你已继续补充意见，这版提案已被后续讨论取代——等模型给出新一版再确认。',
+    replyProposalHint: '提案还没有写入待办。继续提问或说要改哪里，模型会据此再出一版；满意再确认。',
+    replyProposalPlaceholder: '还有哪里要改？直接说，确认前不会写入待办…',
+    todoFieldTitle: '标题', todoFieldGoal: '目标', todoFieldContext: '上下文',
+    todoFieldProhibitions: '禁止项', todoFieldAcceptance: '验收标准',
     viewArena: 'AI狼人杀',
+    locateSession: '在左侧工作区列表中定位',
     panel: '调度台', subtitle: '{workspaces} 个工作区 · {running} 个任务在跑', all: '全部工作区',
     emptyTitle: '还没有派发记录', emptyBody: '在下面输入 # 选会话', composerPlaceholder: '输入 # 选会话',
     noWorkspace: '先选一个工作区', modeNew: '新开', modeContinue: '续接', modeFork: '分叉', handoffOn: '附带交接',
@@ -2791,6 +2804,164 @@ expect(selectsAfter.length === selectsBefore + 1 && selectsAfter.at(-1)[1] === '
 expect(!dockHost.querySelector('.db-return-dock'), 'the return control should clear once back on the board')
 await act(async () => { dockRoot.unmount() })
 dockHost.remove()
+
+// 14b. The Session header locate action expands its sidebar and Workspace path, then scrolls the row.
+const locateRegistration = registrations.get('conversation.session.header.actions')
+expect(Boolean(locateRegistration), 'the Session header should register the locate action')
+expect(locateRegistration.options.id === 'dispatch-board.locate', 'the locate action should use its own slot id')
+const locateHost = document.createElement('div')
+document.body.appendChild(locateHost)
+const locateRoot = ReactDOMClient.createRoot(locateHost)
+const renderLocate = async (sessionId, items) => {
+  await act(async () => {
+    locateRoot.render(React.createElement(locateRegistration.component, {
+      t: (key, params) => interpolate(key, params),
+      runtime: injected.runtime,
+      sessionId,
+      useWorkspaces: selector => selector({ items }),
+    }))
+  })
+  await flush()
+}
+const locateButton = () => locateHost.querySelector('button.db-session-locate')
+
+// Workspace-tree view: a folded root hides the child group, which in turn hides
+// the target group. Locating must open that path without touching a sibling.
+const treeItems = [
+  { workspaceId: 'w-root', path: '/repo', sessionIds: [], createdAt: '', updatedAt: '' },
+  { workspaceId: 'w-mid', path: '/repo/app', sessionIds: [], createdAt: '', updatedAt: '' },
+  { workspaceId: 'w-leaf', path: '/repo/app/web', sessionIds: ['s-tree'], createdAt: '', updatedAt: '' },
+  { workspaceId: 'w-other', path: '/repo/other', sessionIds: [], createdAt: '', updatedAt: '' },
+]
+const treeHost = document.createElement('div')
+const treeList = document.createElement('div')
+treeList.setAttribute('data-sidebar-list-area', '')
+treeHost.appendChild(treeList)
+document.body.appendChild(treeHost)
+const treeTarget = document.createElement('div')
+treeTarget.setAttribute('data-row-key', 'session:s-tree')
+const leafGroup = document.createElement('div')
+leafGroup.setAttribute('data-row-key', 'workspace:w-leaf')
+leafGroup.setAttribute('aria-expanded', 'false')
+leafGroup.addEventListener('click', () => {
+  if (leafGroup.getAttribute('aria-expanded') === 'true') return
+  leafGroup.setAttribute('aria-expanded', 'true')
+  treeList.appendChild(treeTarget)
+})
+const midGroup = document.createElement('div')
+midGroup.setAttribute('data-row-key', 'workspace:w-mid')
+midGroup.setAttribute('aria-expanded', 'false')
+midGroup.addEventListener('click', () => {
+  if (midGroup.getAttribute('aria-expanded') === 'true') return
+  midGroup.setAttribute('aria-expanded', 'true')
+  treeList.appendChild(leafGroup)
+})
+const rootGroup = document.createElement('div')
+rootGroup.setAttribute('data-row-key', 'workspace:w-root')
+rootGroup.setAttribute('aria-expanded', 'false')
+rootGroup.addEventListener('click', () => {
+  if (rootGroup.getAttribute('aria-expanded') === 'true') return
+  rootGroup.setAttribute('aria-expanded', 'true')
+  treeList.appendChild(midGroup)
+})
+const otherGroup = document.createElement('div')
+otherGroup.setAttribute('data-row-key', 'workspace:w-other')
+otherGroup.setAttribute('aria-expanded', 'false')
+let otherGroupClicks = 0
+otherGroup.addEventListener('click', () => { otherGroupClicks += 1 })
+treeList.appendChild(otherGroup)
+treeList.appendChild(rootGroup)
+
+await renderLocate('s-tree', treeItems)
+expect(Boolean(locateButton()), 'the native Session header should show the locate button')
+expect(locateButton().getAttribute('aria-label') === '在左侧工作区列表中定位', 'the locate button should have a localized accessible name')
+const beforeTreeScroll = scrolledIntoView.length
+await click(locateButton())
+await waitFor(() => scrolledIntoView.slice(beforeTreeScroll).some(call => call.element === treeTarget),
+  'the locate action should scroll the revealed Session row')
+const treeScroll = scrolledIntoView.slice(beforeTreeScroll).find(call => call.element === treeTarget)
+expect(treeScroll?.options?.block === 'start', 'locating should ask for the row at the top of the list')
+expect(rootGroup.getAttribute('aria-expanded') === 'true'
+  && midGroup.getAttribute('aria-expanded') === 'true'
+  && leafGroup.getAttribute('aria-expanded') === 'true', 'locating should open every folded group on its Workspace-tree path')
+expect(otherGroupClicks === 0, 'locating must not expand a sibling Workspace')
+treeHost.remove()
+
+// A collapsed sidebar is expanded first; the owning Workspace group then opens
+// as the locate action continues to the row.
+const collapsedState = document.createElement('div')
+collapsedState.setAttribute('data-sidebar-collapsed', '')
+document.body.appendChild(collapsedState)
+const collapsedList = document.createElement('div')
+collapsedList.setAttribute('data-sidebar-list-area', '')
+const collapsedTarget = document.createElement('div')
+collapsedTarget.setAttribute('data-row-key', 'session:s2')
+const collapsedGroup = document.createElement('div')
+collapsedGroup.setAttribute('data-row-key', 'workspace:w1')
+collapsedGroup.setAttribute('aria-expanded', 'false')
+collapsedGroup.addEventListener('click', () => {
+  if (collapsedGroup.getAttribute('aria-expanded') === 'true') return
+  collapsedGroup.setAttribute('aria-expanded', 'true')
+  collapsedList.appendChild(collapsedTarget)
+})
+let sidebarToggles = 0
+const previousToggleSidebar = ctx.layout.toggleSidebar
+ctx.layout.toggleSidebar = () => {
+  sidebarToggles += 1
+  collapsedState.removeAttribute('data-sidebar-collapsed')
+  collapsedList.appendChild(collapsedGroup)
+  collapsedState.appendChild(collapsedList)
+}
+await renderLocate('s2', workspaces)
+const beforeCollapsedScroll = scrolledIntoView.length
+await click(locateButton())
+await waitFor(() => scrolledIntoView.slice(beforeCollapsedScroll).some(call => call.element === collapsedTarget),
+  'locating from the collapsed rail should expand it and scroll the Session row')
+expect(sidebarToggles === 1, 'a collapsed sidebar should be expanded exactly once')
+expect(!collapsedState.hasAttribute('data-sidebar-collapsed'), 'the sidebar collapsed marker should be gone after locating')
+expect(collapsedGroup.getAttribute('aria-expanded') === 'true', 'the owning Workspace should be expanded after locating')
+expect(scrolledIntoView.slice(beforeCollapsedScroll).some(call => call.element === collapsedTarget && call.options?.block === 'start'),
+  'the row revealed from the collapsed rail should scroll to the top')
+ctx.layout.toggleSidebar = previousToggleSidebar
+if (previousToggleSidebar === undefined) delete ctx.layout.toggleSidebar
+collapsedState.remove()
+
+// A Session beyond the mounted batch is reached by its group's own show-more
+// control; the locate action keeps clicking it until the Session row mounts.
+const overflowItems = [
+  { workspaceId: 'w-long', path: '/repo/long', sessionIds: ['s-old'], createdAt: '', updatedAt: '' },
+]
+const overflowHost = document.createElement('div')
+const overflowList = document.createElement('div')
+overflowList.setAttribute('data-sidebar-list-area', '')
+overflowHost.appendChild(overflowList)
+document.body.appendChild(overflowHost)
+const longGroup = document.createElement('div')
+longGroup.setAttribute('data-row-key', 'workspace:w-long')
+longGroup.setAttribute('aria-expanded', 'true')
+overflowList.appendChild(longGroup)
+const oldTarget = document.createElement('div')
+oldTarget.setAttribute('data-row-key', 'session:s-old')
+const showMore = document.createElement('button')
+showMore.setAttribute('data-row-key', 'overflow:w-long')
+showMore.setAttribute('aria-expanded', 'false')
+showMore.textContent = '显示更多（5 个）'
+let showMoreClicks = 0
+showMore.addEventListener('click', () => {
+  showMoreClicks += 1
+  showMore.remove()
+  overflowList.appendChild(oldTarget)
+})
+overflowList.appendChild(showMore)
+await renderLocate('s-old', overflowItems)
+const beforeOverflowScroll = scrolledIntoView.length
+await click(locateButton())
+await waitFor(() => scrolledIntoView.slice(beforeOverflowScroll).some(call => call.element === oldTarget),
+  'locating should reveal a Session hidden behind the group batch')
+expect(showMoreClicks === 1, 'the old Session batch should be opened once through its own show-more control')
+overflowHost.remove()
+await act(async () => { locateRoot.unmount() })
+locateHost.remove()
 
 // 15. The handoff picker searches sessions and picks with Enter.
 await click([...document.querySelectorAll('.db-mode')].find(node => node.textContent === '新开'))
@@ -5239,14 +5410,82 @@ await click(todoAction(todoCard(createdTodo.id), 'todo-refine'))
 await waitFor(() => document.querySelector('[data-db="todo-proposal"]') !== null,
   'the pending brief proposal should render as a confirm card on the refinement card')
 refineCard = document.querySelector(`.db-card[data-thread-id="${refinement.threadId}"]`)
-const proposalCard = refineCard.querySelector('[data-db="todo-proposal"]')
+let proposalCard = refineCard.querySelector('[data-db="todo-proposal"]')
+// The proposal is part of the dialogue: the composer is already open and the
+// full before/after diff is opt-in, so it does not read as a final brief.
+expect(refineCard.querySelector('.db-reply') !== null,
+  'a pending proposal should keep the refinement composer open without clicking 继续')
+expect(refineCard.querySelector('[data-db="proposal-reply-hint"]') !== null,
+  'the open composer should say the proposal is not written yet')
+expect(proposalCard.querySelectorAll('[data-field]').length === 0,
+  'a new proposal should start as a summary, not dump every field')
+expect(proposalCard.querySelector('[data-db="proposal-summary"]').textContent.includes('上下文')
+  && proposalCard.querySelector('[data-db="proposal-summary"]').textContent.includes('验收标准')
+  && proposalCard.querySelector('[data-db="proposal-summary"]').textContent.includes('尚未写入待办'),
+  'the summary should name the changed fields and say nothing is written yet')
+expect(proposalCard.querySelector('[data-db="proposal-continue"]') !== null,
+  'the proposal should offer a direct way back to the composer')
+expect(proposalCard.querySelector('[data-db="proposal-reject"]').textContent === '这版先不用',
+  'dismissing a proposal should say it declines this version, not cancel the conversation')
+expect([...refineCard.querySelectorAll('.db-actions button')].every(node => node.textContent !== '继续'),
+  'the generic 继续 toggle should stay hidden while the composer is open')
+await click(proposalCard.querySelector('[data-db="proposal-continue"]'))
+await click(proposalCard.querySelector('[data-db="proposal-toggle"]'))
+await waitFor(() => proposalCard.querySelectorAll('[data-field]').length === 2,
+  'opening the comparison should reveal both changed fields')
 expect(proposalCard.textContent.includes('错误在 src/auth.ts，最近改动了 token 校验')
   && proposalCard.textContent.includes('错误在 src/auth.ts 的 token 刷新分支'),
-  'the confirm card should show the old value and the proposed value per field')
-expect(proposalCard.querySelectorAll('[data-field]').length === 2, 'the confirm card should list both changed fields')
-expect(proposalCard.textContent.includes('补 token 过期用例'), 'the confirm card should show the proposed acceptance')
+  'the expanded comparison should show the old value and the proposed value per field')
+expect(proposalCard.textContent.includes('补 token 过期用例'), 'the expanded comparison should show the proposed acceptance')
+await click(proposalCard.querySelector('[data-db="proposal-toggle"]'))
+await waitFor(() => proposalCard.querySelectorAll('[data-field]').length === 0,
+  'the comparison should collapse back to the summary')
 expect(boardHost.todos[0].context === '错误在 src/auth.ts，最近改动了 token 校验',
   'a pending proposal must not change the todo before confirmation')
+
+// Replying while the proposal is pending is feedback, not acceptance: the old
+// draft loses its confirm action and the composer stays open for the next one.
+const feedbackBefore = calls.length
+await typeIntoEditor(refineCard.querySelector('.db-reply .db-input'), '验收标准再补一句：覆盖 token 过期用例')
+await click([...refineCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
+await waitFor(() => calls.slice(feedbackBefore).some(([name]) => name === 'prompt'),
+  'replying under a pending proposal should send a follow-up prompt')
+await waitFor(() => refineCard.getAttribute('data-status') === 'done', 'the feedback turn should settle')
+await waitFor(() => proposalCard.getAttribute('data-proposal-superseded') === 'true',
+  'a proposal followed by a newer turn should be marked superseded')
+expect(proposalCard.textContent.includes('已被后续讨论取代'),
+  'the superseded proposal should explain that later discussion replaced it')
+expect(proposalCard.querySelector('[data-db="proposal-accept"]') === null,
+  'a superseded proposal must not offer its outdated confirm action')
+expect(refineCard.querySelector('.db-reply') !== null, 'the composer should stay open after sending feedback')
+expect(boardHost.todos[0].context === '错误在 src/auth.ts，最近改动了 token 校验',
+  'sending feedback must not write the pending proposal')
+
+// The model now submits a fresh proposal based on that feedback. The Host
+// supersedes the previous draft; its fields again start collapsed.
+boardHost.todoProposals[0].status = 'superseded'
+const freshProposalRev = boardHost.todos[0].rev
+boardHost.todoProposals.unshift({
+  v: 1, id: 'proposal-smoke-2', todoId: createdTodo.id, refinementId: refinement.id,
+  sessionId: refinement.sessionId, baseRev: freshProposalRev, createdAt: Date.now(), updatedAt: Date.now(),
+  status: 'pending',
+  changes: [
+    { field: 'context', before: boardHost.todos[0].context, after: '错误在 src/auth.ts 的 token 刷新分支' },
+    { field: 'acceptance', before: boardHost.todos[0].acceptance, after: 'npm test 全绿，登录回归通过，补 token 过期用例' },
+  ],
+})
+await click(document.querySelector('[data-db="view-todo"]'))
+await waitFor(() => todoCard(createdTodo.id) !== null, 'the todo view should reload the fresh proposal')
+await click(todoAction(todoCard(createdTodo.id), 'todo-refine'))
+await waitFor(() => document.querySelector('[data-db="todo-proposal"]')?.getAttribute('data-proposal-id') === 'proposal-smoke-2',
+  'the fresh proposal should replace the superseded draft')
+refineCard = document.querySelector(`.db-card[data-thread-id="${refinement.threadId}"]`)
+proposalCard = refineCard.querySelector('[data-db="todo-proposal"]')
+expect(proposalCard.querySelectorAll('[data-field]').length === 0,
+  'the fresh proposal should start collapsed again')
+await click(proposalCard.querySelector('[data-db="proposal-toggle"]'))
+await waitFor(() => proposalCard.querySelectorAll('[data-field]').length === 2,
+  'the fresh proposal should list both changed fields when opened')
 await click(proposalCard.querySelector('[data-db="proposal-accept"]'))
 await waitFor(() => boardHost.todos[0].context === '错误在 src/auth.ts 的 token 刷新分支',
   'confirming the proposal should write the todo brief through the Host')
@@ -5256,12 +5495,13 @@ expect(boardHost.todoProposals[0].status === 'accepted', 'the accepted proposal 
 await waitFor(() => document.querySelector('[data-db="todo-proposal"]') === null,
   'the confirm card should disappear after it is accepted')
 refineCard = document.querySelector(`.db-card[data-thread-id="${refinement.threadId}"]`)
+expect(refineCard.querySelector('.db-reply') !== null,
+  'the composer should stay open after confirming so refinement can continue')
 
 // Saying exactly “实施” in the refinement card is an application command: it
 // switches the live Session to the todo policy and starts one same-thread run.
 expect(document.querySelector('[data-db="refine-implement"]').disabled === false,
   '开始实施 should be available once the refinement turn settles')
-await click([...refineCard.querySelectorAll('.db-actions button')].find(node => node.textContent === '继续'))
 await typeIntoEditor(refineCard.querySelector('.db-reply .db-input'), '实施')
 const commandsBeforeImplement = calls.length
 await click([...refineCard.querySelectorAll('.db-reply .db-actions button')].find(node => node.textContent === '发送'))
