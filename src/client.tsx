@@ -8231,8 +8231,8 @@ class Board {
    * filed; the card leaves the feed and the folder appears above it.
    * @param thread - terminal ledger entry to archive.
    */
-  async file(thread: Thread): Promise<void> {
-    if (thread.filed) return
+  async file(thread: Thread): Promise<boolean> {
+    if (thread.filed) return true
     if (thread.sessionId !== undefined) {
       // Filing is terminal in the UI, so confirm the Session's live state first
       // instead of archiving a card whose Session just started another turn.
@@ -8247,7 +8247,7 @@ class Board {
     }
     if (!this.canFile(thread)) {
       this.notify(this.t('fileBlocked'))
-      return
+      return false
     }
     thread.filed = true
     thread.filedAt = Date.now()
@@ -8255,6 +8255,7 @@ class Board {
     this.clearDraft(`reply:${thread.id}`)
     this.emit()
     this.save()
+    return true
   }
 
   /**
@@ -20200,7 +20201,17 @@ function ThreadCard(props: {
     }
     setFiling(true)
     // Let the card play its hide animation before the feed drops it.
-    window.setTimeout(() => board.file(thread), 200)
+    window.setTimeout(() => {
+      void board.file(thread).then(
+        filed => { if (!filed) setFiling(false) },
+        error => {
+          // A rejected file left the card unfiled; bring it back instead of
+          // leaving an invisible `.is-filing` box in the feed.
+          setFiling(false)
+          board.notify(errorMessage(error))
+        },
+      )
+    }, 200)
   }
 
   /**

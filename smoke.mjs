@@ -7130,6 +7130,89 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   await flush()
   await waitFor(() => cardByTitle('重载恢复卡')?.getAttribute('data-status') === 'done'
     && cardByTitle('重载恢复卡').textContent.includes('重载后补回的回复'), 'idle reconciliation to recover a late ending', 5000)
+
+  // M13. A context-only next-step queue item does not block filing a finished
+  //      card; the live ensure sees it but the card still files normally.
+  let fileContextQueue = false
+  let fileRaceState = false
+  const realSmokeState = ctx.remote.session.state
+  ctx.remote.session.state = async (request) => {
+    const response = await realSmokeState(request)
+    if (response?.ok !== true || response.value === undefined) return response
+    if (fileContextQueue && request.sessionId === 's-mirror-file-context') {
+      return {
+        ...response,
+        value: {
+          ...response.value,
+          active: true,
+          running: false,
+          queue: [{
+            id: 'ctx-file-only',
+            placement: 'context',
+            source: { kind: 'plugin:openviking-memory' },
+            content: [{ type: 'text', text: '<openviking-context />' }],
+          }],
+        },
+      }
+    }
+    if (fileRaceState && request.sessionId === 's-mirror-file-race') {
+      return { ...response, value: { ...response.value, active: true, running: true, queue: null } }
+    }
+    return response
+  }
+  seedTurnLog('s-mirror-file-context', 1, 'rpc-file-context', '已完成待收纳', '已经完成')
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-file-context', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '上下文队列待收纳卡',
+      mode: 'continue', sessionId: 's-mirror-file-context', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{
+        id: 'mirror-file-context:1', task: '已完成待收纳', status: 'done', createdAt: Date.now() - 60_000,
+        startedAt: Date.now() - 60_000, endedAt: Date.now() - 50_000, report: '已经完成',
+        requestId: 'rpc-file-context', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board',
+      }],
+    }],
+  })
+  expect(cardByTitle('上下文队列待收纳卡')?.getAttribute('data-status') === 'done',
+    'context-queue fixture should start as a completed card')
+  // The idle mirror last read cursor/state before the context arrived; the
+  // context is only discovered by the live ensure that filing triggers.
+  fileContextQueue = true
+  await click(cardByTitle('上下文队列待收纳卡').querySelector('.db-file-btn'))
+  await waitFor(() => hostThreads().some(thread => thread.id === 'mirror-file-context' && thread.filed === true),
+    'context-only next-step queue should not block filing a finished card', 2000)
+  expect(!text().includes('任务还没结束'), 'context-only queue must not show the blocked-filing toast')
+  expect(!cardByTitle('上下文队列待收纳卡'), 'the filed card should leave the feed')
+  fileContextQueue = false
+
+  // M14. If the live ensure does find unfinished work after the optimistic
+  //      exit animation started, filing is refused and the card is restored
+  //      instead of remaining an invisible layout box.
+  seedTurnLog('s-mirror-file-race', 1, 'rpc-file-race', '收纳竞态任务', '竞态回复')
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-file-race', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '收纳失败回滚卡',
+      mode: 'continue', sessionId: 's-mirror-file-race', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      turns: [{
+        id: 'mirror-file-race:1', task: '收纳竞态任务', status: 'done', createdAt: Date.now() - 60_000,
+        startedAt: Date.now() - 60_000, endedAt: Date.now() - 50_000, report: '竞态回复',
+        requestId: 'rpc-file-race', agentTurn: 1, promptSeq: 1, endReason: 'completed', origin: 'board',
+      }],
+    }],
+  })
+  const raceCard = cardByTitle('收纳失败回滚卡')
+  expect(raceCard?.getAttribute('data-status') === 'done', 'rollback fixture should start as a completed card')
+  fileRaceState = true
+  await click(raceCard.querySelector('.db-file-btn'))
+  await waitFor(() => text().includes('任务还没结束'), 'a live state change should still refuse the filing')
+  await waitFor(() => !cardByTitle('收纳失败回滚卡')?.classList.contains('is-filing'),
+    'a refused filing must restore the card instead of leaving a hidden occupied slot')
+  expect(Boolean(cardByTitle('收纳失败回滚卡')), 'the refused card should remain in the feed')
+  expect(!hostThreads().some(thread => thread.id === 'mirror-file-race' && thread.filed === true),
+    'a refused filing must not mark the card as filed')
+  fileRaceState = false
+  ctx.remote.session.state = realSmokeState
 }
 
 console.log(JSON.stringify({

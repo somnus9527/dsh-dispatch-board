@@ -203,12 +203,19 @@ function normalizeState(raw: any): AuthorityState {
   const value = unwrapRemote(raw) ?? {}
   const queue = Array.isArray(value.queue) ? value.queue : null
   const pendingInput = Array.isArray(value.pendingInput) ? value.pendingInput : []
+  // DSH's next-step inbox includes automatic context injections alongside
+  // queued prompts and steering messages. A context item is not work waiting
+  // for the Session, so it must not keep a finished card queued forever.
+  // States from older DSH versions may omit placement; keep counting those.
+  const queueLength = queue === null
+    ? 0
+    : queue.filter(item => item?.placement !== 'context').length
   return {
     cursor: typeof value.cursor === 'number' && Number.isFinite(value.cursor) ? Math.trunc(value.cursor) : -1,
     active: value.active === true,
     running: value.running === true,
     queue,
-    queueLength: queue === null ? 0 : queue.length,
+    queueLength,
     pendingInput,
   }
 }

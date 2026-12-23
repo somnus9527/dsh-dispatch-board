@@ -391,6 +391,35 @@ test('idle authority releases follow, and status change reopens it for an extern
   mirror.dispose()
 })
 
+test('context-only next-step queue does not keep a finished Session queued', async () => {
+  const remote = makeRemote([start(0, 1), user(1, 'rpc-1', '已完成任务'), assistant(2, 1, '完成'), end(3, 1)])
+  remote.setRunning(false)
+  remote.setQueue([
+    { id: 'ctx-1', placement: 'context', content: [{ type: 'text', text: '<context>' }] },
+  ])
+  const thread = makeThread('s1', [
+    { id: 't1', task: '已完成任务', status: 'done', createdAt: at, requestId: 'rpc-1', agentTurn: 1, promptSeq: 1, report: '完成', endReason: 'completed', origin: 'board' },
+  ], { sync: { cursor: 3, startSeq: 0 } })
+  const { mirror } = makeMirror(remote, thread, { options: { pageSize: 50 } })
+  await mirror.reconcileSession('s1')
+  const authority = mirror.authority('s1')
+  assert.equal(authority.known, true)
+  assert.equal(authority.running, false)
+  assert.equal(authority.queueLength, 0, 'automatic context injection is not pending work')
+  assert.equal(remote.followCalls.length, 0, 'a context-only queue must leave an idle card released')
+
+  // A real queued prompt (and a legacy item without placement) still counts,
+  // so a Session that actually has work pending remains protected.
+  remote.setQueue([
+    { id: 'ctx-2', placement: 'context', content: [] },
+    { id: 'q-1', placement: 'queued', content: [] },
+    { id: 'legacy-1', content: [] },
+  ])
+  await mirror.reconcileSession('s1')
+  assert.equal(mirror.authority('s1').queueLength, 2)
+  mirror.dispose()
+})
+
 test('dispose aborts the stream and ignores late reconciliation results', async () => {
   const remote = makeRemote()
   remote.setRunning(true)
