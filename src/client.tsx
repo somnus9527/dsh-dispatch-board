@@ -16674,12 +16674,16 @@ function ControlPicker(props: {
 
   // A closed popup forgets where it was: on the next open the first frame must
   // not paint at the previous trigger's position before the re-measure.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) return
     setPosition(undefined)
   }, [open])
 
-  useEffect(() => {
+  // Measure before paint. Deferring the first measure to an animation frame
+  // left the portaled popup `visibility: hidden` while the parent's focus
+  // effect tried to focus its search field, so the browser silently ignored
+  // that focus and the field stayed unfocused until clicked.
+  useLayoutEffect(() => {
     if (!open) return
     const triggerRect = (): DOMRect | null => root.current?.getBoundingClientRect() ?? null
     const measure = (): void => {
@@ -16695,14 +16699,10 @@ function ControlPicker(props: {
     }
     // The trigger can move under the popup without a scroll or resize event:
     // the composer grows as the user types, and the panel scrolls its feed.
-    let initial: number | null = window.requestAnimationFrame(() => {
-      initial = null
-      measure()
-    })
+    measure()
     window.addEventListener('scroll', measure, true)
     window.addEventListener('resize', measure)
     return () => {
-      if (initial !== null) window.cancelAnimationFrame(initial)
       window.removeEventListener('scroll', measure, true)
       window.removeEventListener('resize', measure)
     }
@@ -16769,6 +16769,91 @@ function ControlPicker(props: {
         document.body,
       ) : null}
     </span>
+  )
+}
+
+/**
+ * Scroll a picker list so its checked option is visible inside the list.
+ *
+ * `block: 'nearest'` leaves the option where it already is when it fits, and
+ * otherwise scrolls just enough to bring it into view; the popup is fixed, so
+ * no page scroll is involved. No checked row (a query or an unknown value hides
+ * every option) means there is nothing to locate.
+ * @param list - the scroll container holding the options.
+ */
+function revealSelectedOption(list: HTMLElement | null): void {
+  if (list === null) return
+  const selected = list.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')
+  if (selected === null) return
+  selected.scrollIntoView?.({ block: 'nearest' })
+}
+
+/**
+ * Search field shared by the searchable picker popups.
+ *
+ * The DOM input is uncontrolled and reports through `onInput`, so React never
+ * writes a `value` back over an IME composition that is still in progress.
+ * Programmatic resets (`''` on open, the clear button, a restored draft) still
+ * reach the DOM through the layout effect, and `onChange` is kept as the
+ * synthetic-event path so scripted edits behave like typing.
+ */
+function PickerSearchField(props: {
+  value: string
+  onChange: (value: string) => void
+  placeholder: string
+  /** Accessible name of the clear button. */
+  clearLabel: string
+  /** The picker's own search ref, so its open/focus effects target this input. */
+  inputRef?: { current: HTMLInputElement | null }
+}) {
+  const { value, onChange, placeholder, clearLabel, inputRef } = props
+  const input = useRef<HTMLInputElement | null>(null)
+  const assignRef = useCallback((node: HTMLInputElement | null) => {
+    input.current = node
+    if (inputRef !== undefined) inputRef.current = node
+  }, [inputRef])
+
+  useLayoutEffect(() => {
+    const node = input.current
+    if (node !== null && node.value !== value) node.value = value
+  }, [value])
+
+  const report = (event: React.FormEvent<HTMLInputElement>): void => {
+    onChange(event.target.value)
+  }
+
+  const clear = (): void => {
+    const node = input.current
+    onChange('')
+    node?.focus()
+  }
+
+  return (
+    <div className="db-popup-search">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
+        <circle cx="11" cy="11" r="6.5" />
+        <path d="m16 16 4.5 4.5" />
+      </svg>
+      <input
+        ref={assignRef}
+        defaultValue={value}
+        placeholder={placeholder}
+        aria-label={placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        onInput={report}
+        onChange={report}
+      />
+      {value.length > 0 ? (
+        <button
+          type="button"
+          aria-label={clearLabel}
+          // Keep focus in the field while the pointer presses clear.
+          onMouseDown={event => { event.preventDefault() }}
+          onClick={clear}
+        >×</button>
+      ) : null}
+    </div>
   )
 }
 
@@ -16924,6 +17009,8 @@ function DispatchPickers(props: {
   const [pane, setPane] = useState<'model' | 'effort'>('model')
   const [query, setQuery] = useState('')
   const search = useRef<HTMLInputElement | null>(null)
+  /** The model pane's scroll container, used to reveal the checked route. */
+  const modelList = useRef<HTMLDivElement | null>(null)
 
   const currentValue = current === null ? '' : `${current.provider}/${current.model}`
   // An explicit pick wins, then the target's recorded route, then the default.
@@ -16947,6 +17034,8 @@ function DispatchPickers(props: {
     permissions?.find(item => item.value === permissionId)?.name)
   const panes: ('model' | 'effort')[] = reasoning ? ['model', 'effort'] : ['model']
   const active = panes.includes(pane) ? pane : 'model'
+  const pillsOpen = open === 'model' || open === 'effort'
+  const modelPaneActive = pillsOpen && active === 'model'
 
   const groups = useMemo(() => {
     const ranked = rankModels(models ?? [], query)
@@ -16961,11 +17050,30 @@ function DispatchPickers(props: {
 
   useEffect(() => { setQuery('') }, [open])
 
+  // Opening the catalog (or switching back to its tab) lands on the route in
+  // use, even when the selected row sits below the first screen of a long
+  // catalog. Filtering is a separate user action and never re-triggers this.
+  useLayoutEffect(() => {
+    if (!modelPaneActive) return
+    revealSelectedOption(modelList.current)
+  }, [modelPaneActive])
+
+  /**
+   * Apply a search edit. A changed result set starts at its best match rather
+   * than inheriting the list's previous scroll offset.
+   * @param next - the field's new text.
+   */
+  const changeQuery = (next: string): void => {
+    setQuery(next)
+    if (modelList.current !== null) modelList.current.scrollTop = 0
+  }
+
   // `/model` and `/permission` open the pill a click would; the nonce makes a
   // repeated request reopen a popup the user closed.
   useEffect(() => {
     if (request === null) return
     if (request.kind === 'model') setPane('model')
+    setQuery('')
     setOpen(request.kind)
   }, [request?.nonce])
 
@@ -16975,7 +17083,10 @@ function DispatchPickers(props: {
   useEffect(() => {
     if (open !== 'model' && open !== 'effort') return
     if (active !== 'model') return
-    search.current?.focus()
+    // The popup is portaled and positioned from a layout effect; wait for the
+    // frame that paints it visible, because a hidden node cannot take focus.
+    const frame = window.requestAnimationFrame(() => { search.current?.focus() })
+    return () => { window.cancelAnimationFrame(frame) }
   }, [open, active])
 
   if ((models?.length ?? 0) === 0 && (permissions?.length ?? 0) === 0) return null
@@ -17044,6 +17155,9 @@ function DispatchPickers(props: {
   /** Open or close the model pill; opening always starts on the catalog. */
   const openModelPill = (next: boolean): void => {
     if (next) setPane('model')
+    // Start every opening from an empty query so the checked route is present
+    // to locate on the very first frame, not only after an effect resets it.
+    setQuery('')
     setOpen(next ? 'model' : '')
   }
 
@@ -17069,23 +17183,14 @@ function DispatchPickers(props: {
    */
   const modelPane = (close: () => void) => (
     <>
-      <div className="db-popup-search">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
-          <circle cx="11" cy="11" r="6.5" />
-          <path d="m16 16 4.5 4.5" />
-        </svg>
-        <input
-          ref={search}
-          value={query}
-          placeholder={t('modelSearch')}
-          aria-label={t('modelSearch')}
-          onChange={event => setQuery(event.target.value)}
-        />
-        {query.length > 0 ? (
-          <button type="button" aria-label={t('searchClear')} onClick={() => { setQuery(''); search.current?.focus() }}>×</button>
-        ) : null}
-      </div>
-      <div className="db-popup-list">
+      <PickerSearchField
+        value={query}
+        onChange={changeQuery}
+        placeholder={t('modelSearch')}
+        clearLabel={t('searchClear')}
+        inputRef={search}
+      />
+      <div className="db-popup-list" ref={modelList}>
         {groups.length === 0 ? <div className="db-popup-empty">{t('modelSearchEmpty')}</div> : null}
         {groups.map(group => (
           <div key={group.provider}>
@@ -25831,12 +25936,35 @@ function TodoDialog(props: {
   const [modelQuery, setModelQuery] = useState('')
   const workspaceSearchRef = useRef<HTMLInputElement | null>(null)
   const modelSearchRef = useRef<HTMLInputElement | null>(null)
+  /** The model field's scroll container, used to reveal its checked option. */
+  const modelListRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => { goalRef.current?.focus() }, [])
   useEffect(() => {
-    if (openPicker === 'workspace') workspaceSearchRef.current?.focus()
-    else if (openPicker === 'model') modelSearchRef.current?.focus()
+    if (openPicker !== 'workspace' && openPicker !== 'model') return
+    // A picker popup becomes focusable on the frame it is placed and painted.
+    const frame = window.requestAnimationFrame(() => {
+      if (openPicker === 'workspace') workspaceSearchRef.current?.focus()
+      else modelSearchRef.current?.focus()
+    })
+    return () => { window.cancelAnimationFrame(frame) }
   }, [openPicker])
+  // Opening the model field lands on its current value, including the
+  // "default" row or an option below the first screen of a long catalog.
+  useLayoutEffect(() => {
+    if (openPicker !== 'model') return
+    revealSelectedOption(modelListRef.current)
+  }, [openPicker])
+
+  /**
+   * Apply a model search edit. A new result set starts at its best match
+   * instead of keeping the scroll offset of the previous list.
+   * @param next - the field's new text.
+   */
+  const changeModelQuery = (next: string): void => {
+    setModelQuery(next)
+    if (modelListRef.current !== null) modelListRef.current.scrollTop = 0
+  }
 
   const currentModel = models?.find(item => item.value === model)
   const modelOptions = models ?? []
@@ -26224,23 +26352,14 @@ function TodoDialog(props: {
             >
               {close => (
                 <>
-                  <div className="db-popup-search">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden>
-                      <circle cx="11" cy="11" r="6.5" />
-                      <path d="m16 16 4.5 4.5" />
-                    </svg>
-                    <input
-                      ref={modelSearchRef}
-                      value={modelQuery}
-                      placeholder={t('modelSearch')}
-                      aria-label={t('modelSearch')}
-                      onChange={event => setModelQuery(event.target.value)}
-                    />
-                    {modelQuery.length > 0 ? (
-                      <button type="button" aria-label={t('searchClear')} onClick={() => { setModelQuery(''); modelSearchRef.current?.focus() }}>×</button>
-                    ) : null}
-                  </div>
-                  <div className="db-popup-list">
+                  <PickerSearchField
+                    value={modelQuery}
+                    onChange={changeModelQuery}
+                    placeholder={t('modelSearch')}
+                    clearLabel={t('searchClear')}
+                    inputRef={modelSearchRef}
+                  />
+                  <div className="db-popup-list" ref={modelListRef}>
                     {!modelHasOptions ? <div className="db-popup-empty">{t('modelSearchEmpty')}</div> : null}
                     {defaultModelMatches ? (
                       <PickerOption

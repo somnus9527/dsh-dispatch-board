@@ -3090,6 +3090,31 @@ expect(proTitle()?.lastElementChild?.classList.contains('db-model-badge') === tr
 const gptRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('GPT-6'))
 expect(Boolean(gptRow) && gptRow.querySelector('.db-model-badge') === null,
   'a model without a badge should render no badge')
+// Opening the catalog reveals the route in use before the user searches.
+const checkedModelReveal = scrolledIntoView.findLast(entry =>
+  entry.element?.getAttribute('role') === 'option'
+  && entry.element.getAttribute('aria-selected') === 'true'
+  && entry.options?.block === 'nearest')
+expect(checkedModelReveal?.element.textContent.includes('DeepSeek V4.1 Flash') === true,
+  `opening the model catalog should scroll the checked model into view, saw ${checkedModelReveal?.element.textContent}`)
+// Search works again after a query is cleared, whether by the field or by the
+// clear button; the result list restarts at its best match.
+const modelSearch = popup().querySelector('.db-popup-search input')
+const modelRowsNow = () => [...popup().querySelectorAll('[role="option"]')]
+await typeInto(modelSearch, 'gpt')
+expect(modelRowsNow().length === 1 && modelRowsNow()[0].textContent.includes('GPT-6'),
+  'a model query should narrow the rows to its matches')
+await typeInto(modelSearch, '')
+expect(modelRowsNow().length === 3, 'clearing the model query should restore the catalog')
+await typeInto(modelSearch, 'flash')
+expect(modelRowsNow().length === 1 && modelRowsNow()[0].textContent.includes('DeepSeek V4.1 Flash'),
+  'retyping after clearing the model query should filter again')
+await click(popup().querySelector('.db-popup-search button'))
+expect(modelRowsNow().length === 3, 'the clear button should restore the full model catalog')
+await typeInto(modelSearch, 'pro')
+expect(modelRowsNow().length === 1 && modelRowsNow()[0].textContent.includes('DeepSeek V4.1 Pro'),
+  'typing after the clear button should filter the catalog again')
+await typeInto(modelSearch, '')
 // Picking another model advances the same popup to that model's effort list,
 // with the model's own default checked, instead of closing and reopening.
 await click(proRow())
@@ -5274,12 +5299,25 @@ expect(todoPickerTrigger('workspace')?.textContent.includes('前端骨架') === 
 await click(todoPickerTrigger('model'))
 expect(todoPopup()?.getAttribute('aria-label') === 'todoFieldModel', 'the model picker should carry its listbox name')
 expect(Boolean(todoPopup()?.querySelector('.db-popup-search input')), 'the model picker should expose fuzzy search')
+const todoModelReveal = scrolledIntoView.findLast(entry =>
+  entry.element?.getAttribute('role') === 'option'
+  && entry.element.getAttribute('aria-selected') === 'true'
+  && entry.options?.block === 'nearest')
+expect(todoModelReveal?.element.textContent.includes('todoDefault') === true,
+  `opening the todo model picker should scroll its checked option into view, saw ${todoModelReveal?.element.textContent}`)
 await typeInto(todoPopup().querySelector('.db-popup-search input'), 'v4pro')
 await flush()
 const modelRows = [...todoPopup().querySelectorAll('[role="option"]')]
 expect(modelRows.length === 1 && modelRows[0].getAttribute('data-value') === 'deepseek/deepseek-v4.1-pro',
   'an in-order model query like v4pro should find the Pro route')
-await click(modelRows[0])
+await typeInto(todoPopup().querySelector('.db-popup-search input'), '')
+expect([...todoPopup().querySelectorAll('[role="option"]')].length > 1,
+  'clearing the todo model query should restore the catalog')
+await typeInto(todoPopup().querySelector('.db-popup-search input'), 'v4pro')
+const retypedModelRows = [...todoPopup().querySelectorAll('[role="option"]')]
+expect(retypedModelRows.length === 1 && retypedModelRows[0].getAttribute('data-value') === 'deepseek/deepseek-v4.1-pro',
+  'retyping after clearing the todo model query should filter again')
+await click(retypedModelRows[0])
 expect(!todoPopup(), 'picking the model should close the popup')
 expect(todoPickerTrigger('model')?.textContent.includes('DeepSeek V4.1 Pro') === true,
   'the model trigger should show the picked model')
