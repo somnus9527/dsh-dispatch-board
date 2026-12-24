@@ -594,9 +594,10 @@ class BrowserController implements Browser, BrowserActions {
   /**
    * Bring guests in line with the store.
    *
-   * Runs on every store change and on every placement, so it must be
-   * idempotent: an existing guest is reused, visibility is assigned, and a
-   * change it makes itself does not re-enter it.
+   * Only the visible browser's active tab owns a guest. Every other tab is a
+   * durable URL record whose guest is acquired again on activation; hiding
+   * the carrier releases all of them. Runs on every store change and every
+   * placement, so it must be idempotent and must not re-enter itself.
    */
   private reconcile(): void {
     if (this.reconciling || this.disposed) return
@@ -605,30 +606,53 @@ class BrowserController implements Browser, BrowserActions {
       const carrier = this.carrier
       if (carrier === undefined) return
       let state = this.store.get()
-      // A closed tab's lease is released whether or not the browser is on
-      // screen: hiding the carrier must never strand a guest.
-      for (const [id, guest] of [...this.guests]) {
-        if (state.tabSet.tabs.some(tab => tab.id === id)) continue
-        this.guests.delete(id)
-        void guest.dispose()
-      }
-      if (!state.open) {
-        carrier.place(null)
-        return
-      }
-      if (state.tabSet.tabs.length === 0) {
+      if (state.open && state.tabSet.tabs.length === 0) {
         this.store.addTab(this.workspace, '')
         state = this.store.get()
       }
       this.applyPlacement()
-      // A hidden carrier has no box to attach into; the guests arrive on the
-      // next placement, which is also what brings the container back.
-      if (!carrier.visible) return
-      for (const tab of state.tabSet.tabs) this.ensureGuest(tab)
-      for (const tab of state.tabSet.tabs) this.guests.get(tab.id)?.setVisible(tab.id === state.tabSet.activeId)
+      // A hidden carrier or a view switched to a Session has no usable box.
+      // Keeping its webContents would pin a renderer and every timer and
+      // document it owns for the rest of the process lifetime.
+      const liveId = state.open && carrier.visible ? state.tabSet.activeId : ''
+      for (const id of [...this.guests.keys()]) {
+        if (id !== liveId) this.releaseGuest(id)
+      }
+      if (liveId.length === 0) return
+      const active = this.store.get().tabSet.tabs.find(tab => tab.id === liveId)
+      if (active !== undefined) this.ensureGuest(active)?.setVisible(true)
     } finally {
       this.reconciling = false
     }
+  }
+
+  /**
+   * Release one tab's guest while retaining the tab for a later resume.
+   *
+   * The pending record keeps its committed URL, title and zoom so activating
+   * the tab, reopening the browser or returning to the board can attach a
+   * fresh guest to the same address without persisting page memory.
+   * @param id - the tab whose live guest should be dropped.
+   */
+  private releaseGuest(id: string): void {
+    const guest = this.guests.get(id)
+    if (guest === undefined) return
+    this.guests.delete(id)
+    if (this.annotateTab === id) {
+      this.stopPolling()
+      this.annotateTab = ''
+      this.resetAnnotation()
+    }
+    if (this.store.get().tabSet.tabs.some(tab => tab.id === id)) {
+      this.store.patchTab(id, {
+        phase: 'pending',
+        loading: false,
+        error: '',
+        canGoBack: false,
+        canGoForward: false,
+      })
+    }
+    void guest.dispose()
   }
 
   /**

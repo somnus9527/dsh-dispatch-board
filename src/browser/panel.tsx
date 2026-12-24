@@ -3,8 +3,8 @@
  *
  * The panel never renders the pages or the toolbar — it only reserves space, and
  * the container on `<body>` follows this element's viewport box. Unmounting the
- * panel removes the placeholder, which reports `null` and hides the container
- * without detaching anything.
+ * panel removes the placeholder, which reports `null`; a hidden container then
+ * releases its guests while a floating one keeps its active page alive.
  */
 import * as React from 'react'
 import type { BrowserState, Rect } from './store.ts'
@@ -27,6 +27,42 @@ export interface SlotHost {
  */
 export function useBrowserState(source: { subscribe: (listener: () => void) => () => void; get: () => BrowserState }): BrowserState {
   return useSyncExternalStore(source.subscribe, source.get)
+}
+
+/**
+ * Subscribe only to whether the board needs a docked browser column.
+ *
+ * A guest emits loading, title, history and navigation updates while it works.
+ * Those belong to the toolbar and page host, not to the whole dispatch panel:
+ * subscribing the panel to the full state re-renders every workspace and task
+ * card on each guest event. A boolean snapshot stays equal until the split
+ * layout itself changes.
+ * @param source - the browser's stable store pair.
+ * @returns whether the split placeholder should be mounted.
+ */
+export function useBrowserSplit(source: { subscribe: (listener: () => void) => () => void; get: () => BrowserState }): boolean {
+  return useSyncExternalStore(source.subscribe, () => wantsSplit(source.get()))
+}
+
+/**
+ * Subscribe only to the header trigger's open highlight.
+ * @param source - the browser's stable store pair.
+ * @returns whether the browser is open.
+ */
+export function useBrowserOpen(source: { subscribe: (listener: () => void) => () => void; get: () => BrowserState }): boolean {
+  return useSyncExternalStore(source.subscribe, () => source.get().open)
+}
+
+/**
+ * Subscribe to the docked width alone.
+ * @param source - the browser's stable store pair.
+ * @returns `undefined` while not docked, otherwise the stored width or `null`.
+ */
+export function useBrowserDockWidth(source: { subscribe: (listener: () => void) => () => void; get: () => BrowserState }): number | null | undefined {
+  return useSyncExternalStore(source.subscribe, () => {
+    const state = source.get()
+    return wantsSplit(state) ? state.splitWidth : undefined
+  })
 }
 
 /**
@@ -66,6 +102,23 @@ export function BrowserSlot(props: { host: SlotHost; label: string; width: numbe
       style={width === null ? undefined : { flexBasis: `${width}px` }}
     />
   )
+}
+
+/**
+ * Small subscriber for the docked slot's width and placeholder.
+ *
+ * It lives below the panel and reads only the docked width, so neither a guest
+ * event nor an unrelated browser state change re-renders the panel above it.
+ * @param props - browser store host and accessible label.
+ * @returns the placeholder when the browser is docked and open.
+ */
+export function BrowserDock(props: {
+  host: { subscribe: (listener: () => void) => () => void; get: () => BrowserState } & SlotHost
+  label: string
+}): React.ReactElement | null {
+  const width = useBrowserDockWidth(props.host)
+  if (width === undefined) return null
+  return <BrowserSlot host={props.host} label={props.label} width={width} />
 }
 
 /**

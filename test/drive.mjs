@@ -89,7 +89,7 @@ document.createElement = (name, ...rest) => {
   if (String(name).toLowerCase() !== 'webview') return element
   let url = 'about:blank'
   Object.assign(element, {
-    loadURL: async (next) => { url = next },
+    loadURL: async (next) => { url = next; stats.loaded.push(next) },
     getURL: () => url,
     getTitle: () => 'Guest page',
     canGoBack: () => false,
@@ -108,7 +108,7 @@ document.createElement = (name, ...rest) => {
   return element
 }
 
-const stats = { reloads: 0, zooms: [], acquired: [], released: [] }
+const stats = { reloads: 0, zooms: [], acquired: [], released: [], loaded: [] }
 window.dshDesktop = {
   browser: {
     acquire: async () => {
@@ -395,39 +395,125 @@ check('with no open reply box the composer takes it, without a screenshot line',
 
 unregisterComposer()
 
-// -- close, and leases -----------------------------------------------------
+// -- lazy guests: only the visible active tab owns a renderer --------------
+
+const beforeLazy = browser.get().tabSet.tabs
+const firstTab = beforeLazy[0]
+const secondTab = beforeLazy[1]
+expect(firstTab !== undefined && secondTab !== undefined, 'two tabs before the switch')
+const acquiredBeforeSwitch = stats.acquired.length
+document.querySelectorAll('.dbb-tab')[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+await tick(80)
+check('activating a tab releases the previously active guest', () => {
+  expect(browser.get().tabSet.activeId === firstTab.id, 'the first tab is active')
+  expect(document.querySelectorAll('webview').length === 0, 'a blank tab has no guest', document.querySelectorAll('webview').length)
+  expect(browser.get().tabSet.tabs.find(tab => tab.id === secondTab.id)?.phase === 'pending', 'the background tab is pending')
+  expect(stats.released.includes(stats.acquired.at(-1)) === true, 'the previous lease was released', stats.released)
+  expect(browser.get().tabSet.tabs.find(tab => tab.id === secondTab.id)?.url === 'https://news.ycombinator.com/', 'the saved address survived')
+})
+
+await type(document.querySelector('.dbb-address'), 'localhost:5174/workspace')
+document.querySelector('.dbb-address').form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+await tick(60)
+const localGuest = document.querySelector('webview')
+check('navigating a pending tab attaches one fresh guest', () => {
+  expect(localGuest !== null, 'a new guest')
+  expect(stats.acquired.length === acquiredBeforeSwitch + 1, 'one new lease', stats.acquired)
+  expect(browser.get().tabSet.tabs.find(tab => tab.id === firstTab.id)?.url === 'http://localhost:5174/workspace', 'the local address is stored')
+})
+localGuest.dispatchEvent(new window.Event('dom-ready'))
+await tick(50)
+check('the resumed guest loads its address after the bootstrap document', () => {
+  expect(stats.loaded.at(-1) === 'http://localhost:5174/workspace', 'the local page was loaded', stats.loaded)
+})
+
+document.querySelectorAll('.dbb-tab')[1].dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+await tick(60)
+const resumedGuest = document.querySelector('webview')
+check('switching back destroys the other guest and rebuilds the saved page', () => {
+  expect(browser.get().tabSet.activeId === secondTab.id, 'the second tab is active')
+  expect(document.querySelectorAll('webview').length === 1, 'exactly one guest', document.querySelectorAll('webview').length)
+  expect(resumedGuest !== null && resumedGuest !== localGuest, 'a new webview element')
+  expect(resumedGuest.getAttribute('src').startsWith('about:blank#') === true, 'a fresh lease bootstrap')
+  expect(stats.acquired.length === acquiredBeforeSwitch + 2, 'another lease issued', stats.acquired)
+  expect(stats.released.length === acquiredBeforeSwitch + 1, 'the local guest lease released', stats.released)
+  expect(browser.get().tabSet.tabs.find(tab => tab.id === firstTab.id)?.phase === 'pending', 'the first tab went dormant')
+})
+resumedGuest.dispatchEvent(new window.Event('dom-ready'))
+await tick(50)
+check('the rebuilt guest reloads the saved address', () => {
+  expect(stats.loaded.at(-1) === 'https://news.ycombinator.com/', 'the saved address was loaded', stats.loaded.at(-1))
+})
+
+// -- hide, reopen, and close ----------------------------------------------
 
 await click(button('browserHide'))
-check('closing hides the carrier and keeps the page alive', () => {
+check('hiding the browser releases every guest but keeps tab metadata', () => {
   expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === false, 'hidden carrier')
   expect(browser.get().open === false, 'the store says closed')
-  expect(document.querySelectorAll('webview').length >= 1, 'the guest is still attached')
+  expect(document.querySelectorAll('webview').length === 0, 'no guest remains attached', document.querySelectorAll('webview').length)
+  expect(stats.released.length === stats.acquired.length, 'every acquired lease was released', { acquired: stats.acquired.length, released: stats.released.length })
+  expect(browser.get().tabSet.tabs.every(tab => tab.phase === 'pending' && tab.url.length > 0), 'both URL records survive')
 })
 
 browser.open('split')
 await tick(80)
-check('reopening brings the same page back', () => {
+check('reopening restores only the active page into a fresh guest', () => {
   expect(browser.get().open === true, 'the browser is open again', browser.get().open)
-  expect(browser.get().tabSet.tabs.some(tab => tab.url.length > 0) === true, 'the page tab survived')
+  expect(browser.get().tabSet.tabs.length === 2, 'both tab records survived')
+  expect(browser.get().tabSet.tabs.every(tab => tab.url.length > 0), 'both addresses survived')
+  expect(document.querySelectorAll('webview').length === 1, 'only the active tab has a renderer', document.querySelectorAll('webview').length)
+  expect(stats.acquired.length === stats.released.length + 1, 'one fresh lease is live', { acquired: stats.acquired.length, released: stats.released.length })
 })
 
-// The tab with a page holds the lease; the blank tab never had one.
-const blank = browser.get().tabSet.tabs.find(tab => tab.url.length === 0)
-expect(blank !== undefined, 'a spare blank tab')
-browser.closeTab(blank.id)
+// A floating browser stays on screen in a Session, so its active guest must
+// survive the board's unmount. Returning it to the docked form with no slot
+// releases that guest, and mounting the slot again restores it from its URL.
+browser.setMode('float')
 await tick(60)
-check('closing a spare tab keeps the browser open', () => {
+browser.place(null)
+await tick(60)
+check('a visible floating browser keeps only its active guest across panel unmount', () => {
+  expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === true, 'the floating carrier stays visible')
+  expect(document.querySelectorAll('webview').length === 1, 'its active guest stays alive', document.querySelectorAll('webview').length)
+  expect(stats.acquired.length === stats.released.length + 1, 'no additional lease was taken', { acquired: stats.acquired.length, released: stats.released.length })
+})
+
+browser.setMode('split')
+await tick(80)
+check('leaving a docked browser releases its last guest', () => {
+  expect(browser.get().mode === 'split', 'the docked form is selected')
+  expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === false, 'the carrier is hidden')
+  expect(document.querySelectorAll('webview').length === 0, 'no guest remains attached', document.querySelectorAll('webview').length)
+  expect(stats.released.length === stats.acquired.length, 'the active lease was released', { acquired: stats.acquired.length, released: stats.released.length })
+  expect(browser.get().tabSet.tabs.every(tab => tab.phase === 'pending' && tab.url.length > 0), 'both URL records survive the panel leaving')
+})
+
+browser.place({ left: 20, top: 20, width: 460, height: 320 })
+await tick(80)
+check('returning to the board reattaches only the active saved page', () => {
+  expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === true, 'the docked carrier is visible again')
+  expect(document.querySelectorAll('webview').length === 1, 'one guest is restored', document.querySelectorAll('webview').length)
+  expect(stats.acquired.length === stats.released.length + 1, 'one fresh lease is live', { acquired: stats.acquired.length, released: stats.released.length })
+})
+
+// Closing a dormant tab needs no guest teardown and leaves the live one alone.
+browser.closeTab(firstTab.id)
+await tick(60)
+check('closing a dormant tab keeps the browser and its active guest', () => {
   expect(browser.get().open === true, 'still open', browser.get().open)
   expect(browser.get().tabSet.tabs.length === 1, 'one tab left', browser.get().tabSet.tabs.length)
+  expect(document.querySelectorAll('webview').length === 1, 'the active guest stays attached')
 })
 
-// The page tab is the last one now, so its close takes the whole browser with it.
+// The active tab is the last one now, so its close takes the whole browser with it.
 await click(document.querySelector('.dbb-tab-close'))
 check('closing the last tab closes the browser with it', () => {
   expect(browser.get().open === false, 'the browser closed', browser.get().open)
   expect(browser.get().tabSet.tabs.length === 0, 'no blank tab was recreated', browser.get().tabSet.tabs.length)
   expect(document.querySelector('.dbb-frame')?.classList.contains('is-visible') === false, 'the carrier is hidden')
-  expect(stats.released.includes(stats.acquired[0]) === true, 'the page lease was released', stats.released)
+  expect(document.querySelectorAll('webview').length === 0, 'no guest remains in the DOM')
+  expect(stats.released.length === stats.acquired.length, 'no lease was stranded', { acquired: stats.acquired.length, released: stats.released.length })
 })
 
 browser.dispose()

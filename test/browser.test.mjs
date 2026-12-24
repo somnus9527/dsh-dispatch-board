@@ -267,3 +267,23 @@ test('toolbar handlers never pass an unbound action', async () => {
   const controller = await readFile(`${here}../src/browser/index.ts`, 'utf8')
   assert.match(controller, /private readonly toolbar: BrowserActions = \{/)
 })
+
+test('the panel subscribes only to split occupancy, not every browser update', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { fileURLToPath } = await import('node:url')
+  const here = fileURLToPath(new URL('.', import.meta.url))
+  const client = await readFile(`${here}../src/client.tsx`, 'utf8')
+  // Guest loading, title and history events go to the carrier's own roots.
+  // The task panel may only wake when the docked column appears or disappears.
+  assert.doesNotMatch(client, /\buseBrowserState\s*\(/)
+  assert.doesNotMatch(client, /\bwantsSplit\s*\(/)
+  assert.doesNotMatch(client, /\bbrowserState\b/)
+  assert.match(client, /useBrowserSplit\(runtime\.browser\)/)
+  assert.match(client, /useBrowserOpen\(runtime\.browser\)/)
+  assert.match(client, /<BrowserDock host=\{runtime\.browser\}/)
+  const panel = await readFile(`${here}../src/browser/panel.tsx`, 'utf8')
+  assert.match(panel, /useSyncExternalStore\(source\.subscribe, \(\) => wantsSplit\(source\.get\(\)\)\)/)
+  assert.match(panel, /useSyncExternalStore\(source\.subscribe, \(\) => source\.get\(\)\.open\)/)
+  assert.match(panel, /useBrowserDockWidth\(props\.host\)/)
+  assert.match(panel, /export function BrowserDock\(/)
+})

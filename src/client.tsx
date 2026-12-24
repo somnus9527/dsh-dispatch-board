@@ -22,7 +22,7 @@ import { BoardInput } from './editor.tsx'
 import type { BoardInputHandle, DraftFindLabels, InlineChip } from './editor.tsx'
 import { createBrowser, browserStyles } from './browser/index.ts'
 import type { Browser } from './browser/index.ts'
-import { BrowserSlot, leaseWorkspace, useBrowserState, wantsSplit } from './browser/panel.tsx'
+import { BrowserDock, leaseWorkspace, useBrowserOpen, useBrowserSplit } from './browser/panel.tsx'
 import { CODE_BLOCKS, findRanges, paintMatches, revealRange } from './find.ts'
 import { pickActiveTurn } from './turn-rail.ts'
 import { locateSessionInSidebar } from './session-locate.ts'
@@ -26644,9 +26644,11 @@ function Panel(props: any) {
   /** Last folder group seen, kept so the dialog can animate out after it empties. */
   const folderSnapshot = useRef<FolderGroup | undefined>(undefined)
   const closeSettings = useCallback(() => setSettingsOpen(false), [])
-  // The browser lives outside this tree, so the panel subscribes to it to know
-  // whether to reserve the split column.
-  const browserState = useBrowserState(runtime.browser)
+  // The browser lives outside this tree. Subscribe only to the layout bit:
+  // loading, titles, URLs and history updates stay inside the carrier and the
+  // dock wrapper instead of re-rendering every card in this panel.
+  const browserSplit = useBrowserSplit(runtime.browser)
+  const browserOpen = useBrowserOpen(runtime.browser)
 
   useEffect(() => {
     board.enterBoard()
@@ -27208,7 +27210,7 @@ function Panel(props: any) {
             </div>
             <div className="db-head-actions">
               <button
-                className={`db-btn${browserState.open ? ' is-primary' : ''}`}
+                className={`db-btn${browserOpen ? ' is-primary' : ''}`}
                 data-db="browser-trigger"
                 disabled={!runtime.browser.available()}
                 title={runtime.browser.available() ? t('browserOpenHint') : t('browserUnsupported')}
@@ -27544,9 +27546,7 @@ function Panel(props: any) {
             />
           ) : null}
         </div>
-        {wantsSplit(browserState) ? (
-          <BrowserSlot host={runtime.browser} label={t('browser')} width={browserState.splitWidth} />
-        ) : null}
+        {browserSplit ? <BrowserDock host={runtime.browser} label={t('browser')} /> : null}
       </div>
     </div>
   )

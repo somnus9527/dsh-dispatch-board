@@ -349,10 +349,12 @@ export class Guest {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
-    await this.detach()
+    // The controller keeps the tab's URL and title for a later resume. A
+    // disposed guest must not write its empty state back over that record.
+    await this.detach(false)
   }
 
-  private async detach(): Promise<void> {
+  private async detach(notify = true): Promise<void> {
     const element = this.element
     const lease = this.state.lease
     this.element = undefined
@@ -366,7 +368,11 @@ export class Guest {
         this.log(`release failed: ${messageOf(error)}`)
       })
     }
-    this.patch({ phase: 'closed', lease: '', loading: false, title: '' })
+    if (notify) {
+      this.patch({ phase: 'closed', lease: '', loading: false, title: '' })
+    } else {
+      this.state = { ...this.state, phase: 'closed', lease: '', loading: false, error: '', title: '', url: '' }
+    }
   }
 
   private bind(element: WebviewElement, bridge: DesktopBrowserBridge, lease: string): void {
@@ -466,6 +472,7 @@ export class Guest {
   }
 
   private patch(change: Partial<GuestState>): void {
+    if (this.disposed) return
     let changed = false
     const next: GuestState = { ...this.state }
     for (const key of Object.keys(change) as Array<keyof GuestState>) {
