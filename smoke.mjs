@@ -1241,6 +1241,8 @@ const boardHost = {
   workspaceGit: initialWorkspaceGit(),
   /** One entry per `/workspace-git` read: whether it asked the Host to skip its cache. */
   workspaceGitReads: [],
+  /** Full ledger snapshots read through `/state`; polls must not keep loading them. */
+  stateReads: 0,
   /** Durable todo records and their implementation runs. */
   todos: [],
   todoRuns: [],
@@ -1347,6 +1349,7 @@ function resetBoardHost() {
   boardHost.arena.ratings.length = 0
   boardHost.workspaceGit = initialWorkspaceGit()
   boardHost.workspaceGitReads.length = 0
+  boardHost.stateReads = 0
   boardHost.global = { rev: 0 }
   boardHost.afterAtomic = null
   boardHost.conflicts = 0
@@ -1394,7 +1397,10 @@ const boardFetch = async (input, init = {}) => {
     boardHost.workspaceGitReads.push(url.searchParams.get('fresh') === '1')
     return boardHostReply({ ok: true, api: 1, workspaces: boardHost.workspaceGit })
   }
-  if (route === 'state' || route === 'export') return boardHostReply(boardHostState())
+  if (route === 'state' || route === 'export') {
+    boardHost.stateReads += 1
+    return boardHostReply(boardHostState())
+  }
   if (route === 'import' && method === 'POST') {
     if (boardHost.importedAt) return boardHostReply({ ok: false, error: 'already-imported' }, 409)
     for (const thread of body.threads) boardHost.threads.set(thread.id, thread)
@@ -7251,6 +7257,50 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
     'a refused filing must not mark the card as filed')
   fileRaceState = false
   ctx.remote.session.state = realSmokeState
+
+  // M15. Stale todo rows must not turn every background todo poll into a full
+  //      ledger reload. Two historical runs point at cards that no longer
+  //      exist and one refinement is still marked active, so the dispatch view
+  //      polls `/todos` every three seconds. Each old poll then fetched and
+  //      applied `/state` over in-flight live writes and raised the bogus
+  //      "another window changed the ledger" toast.
+  {
+    const pollView = await mountAt({
+      ...baseSeed,
+      threads: [{
+        id: 'mirror-poll-live', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '正常执行卡',
+        mode: 'continue', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000, turns: [],
+      }],
+    })
+    const pollBoard = pollView.injected.runtime.board
+    await act(async () => { pollBoard.setView('dispatch') })
+    await flush()
+    boardHost.todoRefinements.push({
+      v: 1, id: 'stale-active-refinement', todoId: 'todo-stale-refine', status: 'active',
+      createdAt: 1, updatedAt: 1, baseRev: 0, prompt: '', brief: { title: '旧细化', goal: '旧细化' },
+    })
+    boardHost.todoRuns.push(
+      {
+        v: 1, id: 'stale-manual-run', todoId: 'todo-stale-manual', trigger: 'manual', launch: 'direct',
+        createdAt: 1, status: 'succeeded', threadId: 'long-gone-thread', brief: { title: '旧任务', goal: '旧任务' }, prompt: '旧任务',
+      },
+      {
+        v: 1, id: 'stale-auto-run', todoId: 'todo-stale-auto', trigger: 'schedule', launch: 'direct',
+        createdAt: 1, status: 'succeeded', threadId: 'todo-thread-gone', brief: { title: '旧自动任务', goal: '旧自动任务' }, prompt: '旧自动任务',
+      },
+    )
+    const readsBefore = boardHost.stateReads
+    for (let index = 0; index < 5; index += 1) {
+      await act(async () => { await pollBoard.loadTodos() })
+      await flush()
+    }
+    await waitFor(() => boardHost.stateReads > readsBefore, 'the new automatic run should be pulled once', 2000)
+    await act(async () => { await pause(3400) })
+    await flush()
+    expect(boardHost.stateReads === readsBefore + 1,
+      `historical run rows and active-refinement polling must not reload the ledger again, saw ${boardHost.stateReads - readsBefore} /state reads`)
+    expect(!text().includes('另一个窗口也改了账本'), 'idle polling must not claim another window changed the ledger')
+  }
 }
 
 console.log(JSON.stringify({

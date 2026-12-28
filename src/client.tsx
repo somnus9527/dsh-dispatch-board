@@ -4355,6 +4355,8 @@ class Board {
   private todoRev = 0
   /** Latest todo snapshot request; an older reply never overwrites a newer one. */
   private todoRequestSeq = 0
+  /** Host-written automatic runs whose missing card was already pulled into this panel. */
+  private readonly pulledAutoRuns = new Set<string>()
   private todoReconcileTimer: number | null = null
   private todoReconciling = false
   private todoReconcilePending = false
@@ -5354,14 +5356,22 @@ class Board {
    * card and its first turn are already durable. Older Hosts without this
    * route answer 404 and the normal ledger write still covers the change.
    */
-  private async persistTurnAtomically(thread: Thread, turn: Turn): Promise<void> {
-    if (this.storageMode !== 'host' || this.disposed) return
-    const reply = await this.ledgerRequest('turns/append', {
-      rev: this.ledgerRev,
-      thread: this.ledgerThreadRow(thread),
-      turns: [this.ledgerTurnRow(thread, turn)],
-    }, 1_500)
-    if (reply?.ok === true && typeof reply.rev === 'number') this.ledgerRev = reply.rev
+  private persistTurnAtomically(thread: Thread, turn: Turn): Promise<void> {
+    // This route also advances the ledger revision Host-side. Queue it on the
+    // same chain as full-row writes: otherwise a debounced /write can leave
+    // with the previous rev while the append is still in flight, and the
+    // panel's own two requests meet as a bogus "another window" conflict.
+    const append = this.writeChain.then(async () => {
+      if (this.storageMode !== 'host' || this.disposed) return
+      const reply = await this.ledgerRequest('turns/append', {
+        rev: this.ledgerRev,
+        thread: this.ledgerThreadRow(thread),
+        turns: [this.ledgerTurnRow(thread, turn)],
+      }, 1_500)
+      if (reply?.ok === true && typeof reply.rev === 'number') this.ledgerRev = reply.rev
+    })
+    this.writeChain = append.then(() => undefined, () => undefined)
+    return append
   }
 
   /** Re-assert captured local pending/dirty turns on the Host during a conflict. */
@@ -5788,20 +5798,31 @@ class Board {
     this.todoRev += 1
     this.emit()
     // A Host-created automatic run writes its task-card rows directly. Pull
-    // the ledger replacement once when its thread is not in this panel yet so
-    // "view process" can focus the card instead of only opening the Session.
-    const missingRunThreads = this.todoRuns
-      .map(run => run.threadId)
-      .filter((threadId): threadId is string => typeof threadId === 'string' && !this.threads.some(thread => thread.id === threadId))
-    if (missingRunThreads.length > 0) {
-      // Only runs that show up after the ledger is already loaded count as new
-      // dispatches. At startup the same list contains every earlier run, and
-      // revealing those would break a saved empty filter on every reload.
-      const ledgerWasReady = this.storageMode === 'host'
+    // the ledger once for a new automatic run whose card is not in this panel
+    // yet, so "view process" can focus it.
+    //
+    // This must stay a one-shot event. Todo lists are polled every few seconds
+    // while a refinement is live, and old runs keep pointing at cards that
+    // were since deleted. Treating every such miss as a new dispatch reloaded
+    // the whole snapshot on each poll; applying it over in-flight local writes
+    // reset ledgerRev and made ordinary task streams toast a bogus conflict.
+    const catchUp = this.storageMode === 'host'
+      ? this.todoRuns.filter(run => (run.trigger === 'schedule' || run.trigger === 'retry')
+        && typeof run.threadId === 'string' && run.threadId.length > 0
+        && !this.threads.some(thread => thread.id === run.threadId)
+        && !this.pulledAutoRuns.has(run.id))
+      : []
+    if (catchUp.length > 0) {
+      const missingRunThreads = catchUp.map(run => run.threadId as string)
+      for (const run of catchUp) this.pulledAutoRuns.add(run.id)
       void this.fetchLedgerState().then((state) => {
         if (this.disposed || state === null) return
+        // Only adopt a snapshot that actually carries the new Host card. A run
+        // deleted before this read must not roll local live state back.
+        const arrived = missingRunThreads.some(threadId =>
+          Array.isArray(state.threads) && state.threads.some((row: any) => row?.id === threadId))
+        if (!arrived) return
         this.applyLedgerState(state)
-        if (!ledgerWasReady) return
         // An automatic todo run is a dispatch too, even though the Host wrote
         // its card rows directly. Reveal the workspace(s) it landed in and
         // clear the header filters, exactly as a manual dispatch would.
