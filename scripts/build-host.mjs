@@ -20,6 +20,7 @@ export const HOST_MODULES = [
   { source: 'src/todo.ts', output: 'host/todo.js' },
   { source: 'src/todo-auto.ts', output: 'host/todo-auto.js' },
   { source: 'src/arena.ts', output: 'host/arena.js' },
+  { source: 'src/checkup.ts', output: 'host/checkup.js' },
 ]
 
 /** Render every Host helper from its TypeScript source. */

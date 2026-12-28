@@ -34,6 +34,8 @@ import { SessionMirror } from './session-mirror.ts'
 import { projectStatusOverlay, turnIsActive } from './session-projection.ts'
 import type { DisplayStatus, ProjectionApplyResult, StatusOverlay, ThreadSync, TurnOrigin } from './session-projection.ts'
 import { ArenaView } from './arena-view.tsx'
+import { CheckupView, CHECKUP_COPY_EN, CHECKUP_COPY_ZH } from './checkup-view.tsx'
+import { CHECKUP_CSS } from './checkup-styles.ts'
 import {
   WORKSPACE_TAG_MAX_WIDTH,
   WORKSPACE_TAG_MIN_WIDTH,
@@ -532,7 +534,7 @@ interface BoardUi {
 }
 
 /** The two top-level views of the board panel. */
-type BoardView = 'dispatch' | 'todo' | 'arena'
+type BoardView = 'dispatch' | 'todo' | 'arena' | 'checkup'
 
 /** How the todo list last loaded from the Host. */
 type TodoStorageState = 'idle' | 'loading' | 'ready' | 'unavailable'
@@ -1703,6 +1705,7 @@ const ZH: Dict = {
   viewDispatch: '派单',
   viewTodo: '待办',
   viewArena: 'AI狼人杀',
+  viewCheckup: '降智测试',
   arenaNew: '开一局',
   todoTitle: '待办',
   todoRefresh: '刷新',
@@ -2518,6 +2521,7 @@ const EN: Dict = {
   viewDispatch: 'Dispatch',
   viewTodo: 'Todos',
   viewArena: 'AI Werewolf',
+  viewCheckup: 'Model Check',
   arenaNew: 'New game',
   todoTitle: 'Todos',
   todoRefresh: 'Refresh',
@@ -2736,7 +2740,8 @@ const EN: Dict = {
 }
 
 const DICTS: Record<string, Dict> = {
-  en: EN, zh: ZH, ja: EN, es: EN, fr: EN, de: EN, ru: EN, pt: EN,
+  en: { ...EN, ...CHECKUP_COPY_EN }, zh: { ...ZH, ...CHECKUP_COPY_ZH },
+  ja: { ...EN, ...CHECKUP_COPY_EN }, es: { ...EN, ...CHECKUP_COPY_EN }, fr: { ...EN, ...CHECKUP_COPY_EN }, de: { ...EN, ...CHECKUP_COPY_EN }, ru: { ...EN, ...CHECKUP_COPY_EN }, pt: { ...EN, ...CHECKUP_COPY_EN },
 }
 
 // ---------------------------------------------------------------------------
@@ -4363,7 +4368,7 @@ class Board {
   /** Back-off while a run patch write fails, so the loop cannot spin. */
   private todoReconcileBlockedUntil = 0
   private settings: Settings = { ...DEFAULT_SETTINGS }
-  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [], feedLayout: 'list', view: 'dispatch' }
+  private ui: BoardUi = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [], feedLayout: 'list', view: 'checkup' }
   /** Bumped whenever a dispatch resets the view's search/status filter. */
   private taskFilterNonce = 0
   /** Unsent input per composer; in-memory, so a panel switch keeps it. */
@@ -5069,7 +5074,7 @@ class Board {
     } catch {
       this.threads = []
       this.settings = { ...DEFAULT_SETTINGS }
-      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [], feedLayout: 'list', view: 'dispatch' }
+      this.ui = { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [], feedLayout: 'list', view: 'checkup' }
     }
     this.snapshot = {
       threads: this.threads.slice(),
@@ -5546,7 +5551,9 @@ class Board {
         ? { workspaceTagOrder: normalizeWorkspaceFilterIds(patch.workspaceTagOrder) }
         : {}),
       feedLayout: patch?.feedLayout === 'grid' ? 'grid' : 'list',
-      view: patch?.view === 'todo' ? 'todo' : (patch?.view === 'arena' ? 'arena' : 'dispatch'),
+      // A fresh install (or a ledger written before this view existed) lands on the checkup workbench.
+      // An explicit saved choice of another tab is always preserved.
+      view: patch?.view === 'todo' ? 'todo' : patch?.view === 'arena' ? 'arena' : patch?.view === 'dispatch' ? 'dispatch' : 'checkup',
       ...(typeof patch?.liveHeight === 'number'
         ? { liveHeight: clampNumber(patch.liveHeight, MIN_LIVE_HEIGHT, MAX_LIVE_HEIGHT, DEFAULT_LIVE_HEIGHT) }
         : {}),
@@ -6809,6 +6816,20 @@ class Board {
     return this.remoteOf('desktopFiles', this.ctx)
   }
 
+  /**
+   * Whether the connected client exposes the dsh 0.4 workspace-environment
+   * face. Its `workspaceFiles` RPCs take a `WorkspaceLocation` and absolute
+   * paths; older clients keep the direct `(sessionId, path, ...)` shape.
+   * The UI workspace service gained the `environments` observable in 0.4.
+   */
+  private workspaceFilesUseLocations(): boolean {
+    try {
+      return typeof this.ctx.workspaces?.environments?.getSnapshot === 'function'
+    } catch {
+      return false
+    }
+  }
+
   /** Model routes the dispatch pickers offer, in provider order. */
   getModels(): ModelChoice[] | null {
     return this.models
@@ -7067,10 +7088,16 @@ class Board {
     // this one.
     const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx)
     if (!files || typeof files.stat !== 'function') throw new Error('workspace-files-unavailable')
+    const cwd = this.sessionCwd(sessionId)
+    const locations = this.workspaceFilesUseLocations()
+    const candidates = locations ? absoluteFilePathCandidates(path, cwd) : filePathCandidates(path, cwd)
+    if (candidates.length === 0) throw new Error('workspace-file-no-absolute-path')
     let failure: unknown
-    for (const candidate of filePathCandidates(path, this.sessionCwd(sessionId))) {
+    for (const candidate of candidates) {
       try {
-        return await this.call(() => files.stat(sessionId, candidate, signal))
+        return await this.call(() => locations
+          ? files.stat(sessionId, { path: candidate }, signal)
+          : files.stat(sessionId, candidate, signal))
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
         failure = error
@@ -7090,10 +7117,16 @@ class Board {
   async workspaceFilePage(sessionId: string, path: string, offset: number, signal?: AbortSignal): Promise<any> {
     const files = this.remoteOf('workspaceFiles') ?? this.remoteOf('workspaceFiles', this.ctx)
     if (!files || typeof files.read !== 'function') throw new Error('workspace-files-unavailable')
+    const cwd = this.sessionCwd(sessionId)
+    const locations = this.workspaceFilesUseLocations()
+    const candidates = locations ? absoluteFilePathCandidates(path, cwd) : filePathCandidates(path, cwd)
+    if (candidates.length === 0) throw new Error('workspace-file-no-absolute-path')
     let failure: unknown
-    for (const candidate of filePathCandidates(path, this.sessionCwd(sessionId))) {
+    for (const candidate of candidates) {
       try {
-        return await this.call(() => files.read(sessionId, candidate, { offset }, signal))
+        return await this.call(() => locations
+          ? files.read(sessionId, { path: candidate }, { offset }, signal)
+          : files.read(sessionId, candidate, { offset }, signal))
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
         failure = error
@@ -15694,7 +15727,7 @@ const CSS = `
  */
 /** Every rule this plugin installs: the board's own sheet plus the browser's. */
 function styleText(): string {
-  return `${CSS}\n${browserStyles}`
+  return `${CSS}\n${browserStyles}\n${CHECKUP_CSS}`
 }
 
 function installStyles(): void {
@@ -16051,6 +16084,39 @@ function filePathCandidates(path: string, cwd?: string): string[] {
     for (const value of [...candidates]) add(value.replace(new RegExp(`^(?:\\./)?${base.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/`, 'u'), ''))
   }
   return candidates
+}
+
+/** Whether a path is absolute in POSIX, Windows drive, or UNC form. */
+function isAbsoluteWorkspacePath(value: string): boolean {
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/u.test(value) || value.startsWith('\\\\')
+}
+
+/**
+ * Absolute spellings to try with the dsh 0.4 `workspaceFiles` RPCs.
+ *
+ * The RPC rejects relative locations, while answers often cite a path relative
+ * to the workspace and sometimes spell that same relative path with a leading
+ * slash. A relative candidate is therefore resolved against the Session's
+ * cwd; a candidate that already is absolute is kept as written (and the list
+ * from {@link filePathCandidates} also carries its workspace-relative form).
+ * @param path - authored path.
+ * @param cwd - absolute Session working directory, when known.
+ * @returns unique absolute paths, in the same retry order as the legacy list.
+ */
+function absoluteFilePathCandidates(path: string, cwd?: string): string[] {
+  const root = typeof cwd === 'string' ? cwd.replace(/[\\/]+$/u, '') : ''
+  const windows = typeof cwd === 'string' && (/^[A-Za-z]:[\\/]/u.test(cwd) || cwd.startsWith('\\\\'))
+  const separator = windows ? '\\' : '/'
+  const result: string[] = []
+  for (const candidate of filePathCandidates(path, cwd)) {
+    let absolute = candidate
+    if (!isAbsoluteWorkspacePath(candidate)) {
+      if (root.length === 0) continue
+      absolute = `${root}${separator}${candidate.replace(/^[\\/]+/u, '')}`
+    }
+    if (!result.includes(absolute)) result.push(absolute)
+  }
+  return result
 }
 
 /**
@@ -27274,6 +27340,14 @@ function Panel(props: any) {
               data-db="view-arena"
               onClick={() => board.setView('arena')}
             >{t('viewArena')}</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ui.view === 'checkup'}
+              className={`db-viewtab${ui.view === 'checkup' ? ' is-active' : ''}`}
+              data-db="view-checkup"
+              onClick={() => board.setView('checkup')}
+            >{t('viewCheckup')}</button>
           </div>
 
           <div className="db-dispatch-pane" hidden={ui.view !== 'dispatch'}>
@@ -27462,6 +27536,14 @@ function Panel(props: any) {
             <ArenaView
               t={t}
               snapshot={snapshot}
+            />
+          ) : null}
+
+          {ui.view === 'checkup' ? (
+            <CheckupView
+              t={t}
+              models={snapshot.models ?? null}
+              modelDefault={snapshot.modelDefault ?? null}
             />
           ) : null}
 

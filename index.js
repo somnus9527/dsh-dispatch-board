@@ -43,6 +43,11 @@ import {
   parseArenaReply, parseArenaReviewPost, ARENA_RULE_SEEDS, summarizeArenaRatings, arenaRulesVersionOf,
 } from './host/arena.js'
 import { createWorkspaceGitReader } from './host/workspace-git.js'
+import { CHECKUP_ARTIFACTS_DIR } from './host/checkup.js'
+import { createCheckupStore, CheckupError } from './host/checkup-store.js'
+import { createCheckupSandbox } from './host/checkup-sandbox.js'
+import { createCheckupEngine } from './host/checkup-runner.js'
+import { createCheckupWebProxy } from './host/checkup-web.js'
 
 export const name = 'dsh-dispatch-board'
 export const inject = ['connection']
@@ -1803,6 +1808,30 @@ function resolveWorkspaceRow(rows, value) {
   throw new Error(`工作区「${needle}」有 ${matches.length} 个同名候选，请改用 id 或路径：${matches.map(row => `${row.title} [${row.workspaceId}] ${row.path}`).join('；')}`)
 }
 
+/**
+ * Main directory of one workspace record.
+ *
+ * dsh 0.4 moved the directory off `Workspace.path` into the default
+ * environment; older releases expose it directly on the record.
+ * @param registry - workspace registry that owns the record.
+ * @param item - workspace record returned by `registry.list()`.
+ * @returns the absolute main directory, or '' when the record cannot name one.
+ */
+function workspaceMainDirectory(registry, item) {
+  if (item === null || item === undefined) return ''
+  const environmentId = item.defaultEnvironmentId
+  if (typeof environmentId === 'string' && environmentId.length > 0
+    && typeof registry?.environments?.mainDirectory === 'function') {
+    try {
+      const directory = registry.environments.mainDirectory(environmentId)
+      if (typeof directory === 'string') return directory
+    } catch {
+      // Fall through to the pre-0.4 record shape.
+    }
+  }
+  return typeof item.path === 'string' ? item.path : ''
+}
+
 /** Read the registered workspaces, tolerating a missing registry. */
 async function readWorkspaceRows(ctx) {
   try {
@@ -1824,7 +1853,7 @@ async function readWorkspaceRows(ctx) {
       rows.push({
         workspaceId,
         title: typeof item?.title === 'string' ? item.title : '',
-        path: typeof item?.path === 'string' ? item.path : '',
+        path: workspaceMainDirectory(registry, item),
         sessionIds: sessionIds.filter(id => typeof id === 'string'),
       })
     }
@@ -1838,6 +1867,14 @@ async function readWorkspaceRows(ctx) {
 function sessionWorkspaceRow(rows, ctx, exec) {
   const session = exec?.agent?.session
   if (session === undefined || session === null) return undefined
+  const sessionId = session.id
+  // Since dsh 0.4 a workspace accounts its sessions explicitly, and several
+  // workspaces may share a main directory. Membership therefore wins over the
+  // session's cwd; cwd remains a fallback only for older registries.
+  if (typeof sessionId === 'string' && sessionId.length > 0) {
+    const bySession = rows.find(row => row.sessionIds.includes(sessionId))
+    if (bySession !== undefined) return bySession
+  }
   let cwd = typeof session.header?.cwd === 'string' ? session.header.cwd : undefined
   if (cwd === undefined) {
     try {
@@ -1853,11 +1890,6 @@ function sessionWorkspaceRow(rows, ctx, exec) {
   if (typeof cwd === 'string' && cwd.length > 0) {
     const byPath = rows.find(row => row.path === cwd)
     if (byPath !== undefined) return byPath
-  }
-  const sessionId = session.id
-  if (typeof sessionId === 'string' && sessionId.length > 0) {
-    const bySession = rows.find(row => row.sessionIds.includes(sessionId))
-    if (bySession !== undefined) return bySession
   }
   return undefined
 }
@@ -2277,15 +2309,30 @@ function installWritableRootGrants(ctx, open) {
       grants.delete(session)
     }
 
-    /** The registered workspace whose main directory is this Session's directory. */
+    /** Main directory of one record, through its environment on dsh 0.4. */
+    const directoryOf = (item) => workspaceMainDirectory(registry, item)
+
+    /**
+     * The registered workspace that accounts this Session, by id.
+     *
+     * dsh 0.4 stopped deciding membership by cwd and allows several workspaces
+     * to share one main directory, so the directory is only an older-release
+     * fallback when no workspace accounts the Session.
+     */
     const mainPathOf = (session) => {
       const list = registry.list()
       const cwd = session?.header?.cwd
-      const byPath = cwd === undefined ? undefined : list.find((item) => item.path === cwd)
-      if (byPath !== undefined) return byPath.path
+      if (typeof session?.id === 'string') {
+        const owner = list.find((item) => item.sessionIds?.includes(session.id))
+        const directory = directoryOf(owner)
+        if (directory.length > 0) return directory
+      }
+      const byPath = cwd === undefined ? undefined : list.find((item) => directoryOf(item) === cwd)
+      const directory = directoryOf(byPath)
+      if (directory.length > 0) return directory
       // A Session whose Workspace was already removed from the registry still
       // keeps the directory it was opened in; grants are keyed by that path.
-      return list.find((item) => item.sessionIds?.includes(session.id))?.path ?? cwd
+      return cwd
     }
 
     /** Register the writable entries a Session's workspace attaches, once. */
@@ -3483,6 +3530,38 @@ export function apply(ctx, config = {}) {
   const arenaPostgame = new Map()
   /** gameId -> partial stream text shown as the current step while it generates. */
   const arenaLive = new Map()
+  let checkupStore
+  let checkupEngine
+  const checkupSandbox = createCheckupSandbox({ log: (message) => hostLog(ctx, `checkup sandbox: ${message}`) })
+  const checkupWeb = createCheckupWebProxy()
+
+  /** The checkup ledger/engine over the same database; null before storage is open. */
+  const checkup = () => {
+    const opened = open()
+    if (opened === null) return null
+    if (checkupEngine === undefined) {
+      try {
+        checkupStore = createCheckupStore(opened.db, join(dirname(ledgerPath(ctx)), CHECKUP_ARTIFACTS_DIR))
+        checkupEngine = createCheckupEngine({
+          store: checkupStore,
+          getLlm: () => arenaRuntime?.llm ?? null,
+          getAttachments: () => checkupAttachments,
+          sandbox: checkupSandbox,
+          webProxy: checkupWeb,
+          log: (message) => hostLog(ctx, `checkup: ${message}`),
+        })
+      } catch (error) {
+        hostLog(ctx, `checkup setup failed: ${error?.message ?? error}`)
+        return null
+      }
+    }
+    return checkupEngine
+  }
+  let checkupAttachments = null
+  ctx.inject(['attachments'], (attachmentScope) => {
+    checkupAttachments = attachmentScope.attachments ?? attachmentScope.get?.('attachments') ?? null
+    attachmentScope.effect(() => () => { checkupAttachments = null }, 'dispatch-board: checkup attachments')
+  })
 
   /** Open once per process; a failure leaves the routes answering 503. */
   const open = () => {
@@ -3508,6 +3587,9 @@ export function apply(ctx, config = {}) {
     arenaLive.clear()
     arenaRuntime = null
     arenaStore = undefined
+    try { checkupEngine?.shutdown() } catch { /* best effort */ }
+    checkupEngine = undefined
+    checkupStore = undefined
     try {
       ledger?.db.close()
     } catch {
@@ -5389,6 +5471,87 @@ export function apply(ctx, config = {}) {
     }), 'dispatch-board: dispatch-todo skill')
     hostLog(ctx, 'skills: dispatch-todo registered')
   })
+
+  // ── 降智测试 / checkup ─────────────────────────────────────────────────
+  // A separate route surface and ledger tables. Models are never run as DSH
+  // Agent Sessions: the Host owns ctx.llm.stream, its bounded tool loop and
+  // every Docker sandbox. See docs/checkup-checklist.md.
+  const readCheckupBody = async (request) => {
+    let body
+    try { body = await readJson(request) } catch { throw new CheckupError('bad-json', 'request body must be valid JSON', 400) }
+    if (!isRecord(body)) throw new CheckupError('bad-body', 'request body must be a JSON object', 400)
+    return body
+  }
+  const checkupReply = async (work) => {
+    try {
+      const result = await work()
+      // Artifact downloads are already complete HTTP responses (PNG bytes or
+      // inert source text). Keep the Response intact: spreading it into the
+      // JSON envelope yields an empty object and silently drops the bytes.
+      if (result instanceof Response) return result
+      return json({ ok: true, api: API_VERSION, ...result })
+    }
+    catch (error) {
+      if (error instanceof CheckupError) {
+        hostLog(ctx, `checkup request rejected: ${error.code}: ${error.message}`)
+        return json({ ok: false, api: API_VERSION, error: error.code, detail: error.message }, error.status)
+      }
+      throw error
+    }
+  }
+  route('/checkup', ['GET', 'POST'], async (request) => checkupReply(async () => {
+    const engine = checkup()
+    if (engine === null || checkupStore === undefined) throw new CheckupError('storage-unavailable', 'checkup ledger is unavailable', 503)
+    const url = new URL(request.url, 'http://dsh.local')
+    if (request.method === 'GET') {
+      const artifactId = url.searchParams.get('artifact')
+      if (artifactId !== null) {
+        const artifact = checkupStore.readArtifact(artifactId)
+        if (artifact === undefined) throw new CheckupError('artifact-not-found', '该产物不存在', 404)
+        if (artifact.missing === true) throw new CheckupError('artifact-missing', '该产物的文件不在磁盘上', 404)
+        // Raw model output is never served as active markup: SVG/HTML/JS always
+        // come back as plain text with a sandboxing CSP. PNG screenshots keep
+        // their image type for the <img> viewer.
+        const rawMime = String(artifact.mime ?? '')
+        const contentType = rawMime.startsWith('image/png') ? 'image/png'
+          : rawMime.startsWith('image/gif') ? 'image/gif'
+          : rawMime.startsWith('application/json') ? 'application/json; charset=utf-8'
+          : 'text/plain; charset=utf-8'
+        return new Response(artifact.data, { status: 200, headers: {
+          'content-type': contentType, 'cache-control': 'private, max-age=31536000, immutable',
+          'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox",
+        } })
+      }
+      const runId = url.searchParams.get('runId')
+      if (runId !== null && runId.length > 0) return engine.getRunDetail(runId, Number(url.searchParams.get('after') ?? '0') || 0)
+      const state = await engine.getState({ limit: Number(url.searchParams.get('limit') ?? '12') || 12, offset: Number(url.searchParams.get('offset') ?? '0') || 0 })
+      return state
+    }
+    const body = await readCheckupBody(request)
+    switch (body.op) {
+      case 'save-config': return { config: await engine.saveConfig(body.patch ?? {}, body.expectedRev) }
+      case 'save-question': return { question: await engine.saveQuestion(body) }
+      case 'duplicate-question': return { question: await engine.duplicateQuestion(body) }
+      case 'delete-question': return await engine.deleteQuestion(body)
+      case 'start': return await engine.start(body)
+      case 'stop': return await engine.stop(body.runId)
+      case 'retry': return await engine.retry(body.runId, body)
+      case 'review': return { review: await engine.review(body) }
+      case 'reaudit': return await engine.reaudit(body)
+      default: throw new CheckupError('bad-op', 'op must be save-config, save-question, duplicate-question, delete-question, start, stop, retry, review, or reaudit', 400)
+    }
+  }))
+
+  // Startup recovery is lazy on requests but also kicked once here so an
+  // in-flight attempt from a crashed Host becomes interrupted even if the
+  // panel is never opened again. Docker orphan cleanup runs in the engine.
+  const kickCheckupRecovery = setTimeout(() => {
+    try {
+      const engine = checkup()
+      if (engine !== null) engine.ready().catch((error) => hostLog(ctx, `checkup recovery failed: ${error?.message ?? error}`))
+    } catch (error) { hostLog(ctx, `checkup recovery kick failed: ${error?.message ?? error}`) }
+  }, 0)
+  kickCheckupRecovery.unref?.()
 
   // Manual backup: the panel saves the response as a JSON file.
   route('/export', ['GET'], async (_request, opened) => json({

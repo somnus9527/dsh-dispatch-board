@@ -37,6 +37,7 @@ function harness(options = {}) {
   }
   const registry = {
     list: () => options.workspaces ?? WORKSPACES,
+    ...(options.environments === undefined ? {} : { environments: options.environments }),
   }
   const services = {
     workspaceRegistry: registry,
@@ -168,6 +169,31 @@ test('add defaults to the calling session workspace and records its source', asy
   assert.equal(todo.workspacePath, '/ws/one')
   assert.deepEqual(todo.source, { kind: 'session', sessionId: 's1', workspaceId: 'w1' })
   assert.equal(todo.policy.report.enabled, true)
+})
+
+test('0.4 workspace records resolve todo paths by membership and default environment', async () => {
+  const h = harness({
+    workspaces: [
+      { id: 'w-other', title: '另一个工作区', defaultEnvironmentId: 'env-other', sessionIds: ['s-other'] },
+      { id: 'w-owner', title: '所属工作区', defaultEnvironmentId: 'env-owner', sessionIds: ['s-owner'] },
+    ],
+    environments: {
+      mainDirectory(id) {
+        if (id === 'env-other') return '/ws/shared'
+        if (id === 'env-owner') return '/ws/owner'
+        throw new Error(`unknown environment ${id}`)
+      },
+    },
+  })
+  const fromSession = await h.invoke(
+    { action: 'add', goal: '按会话归属补选工作区' },
+    { sessionId: 's-owner', cwd: '/ws/shared' },
+  )
+  assert.equal(fromSession.workspaceId, 'w-owner')
+  assert.equal((await h.call('/todos')).body.todos[0].workspacePath, '/ws/owner')
+  const byPath = await h.invoke({ action: 'add', goal: '按新路径选工作区', workspace: '/ws/owner' }, { source: false })
+  assert.equal(byPath.workspaceId, 'w-owner')
+  assert.equal((await h.call('/todos')).body.todos[1].workspacePath, '/ws/owner')
 })
 
 test('add without an agent leaves source, workspace, and readiness empty', async () => {

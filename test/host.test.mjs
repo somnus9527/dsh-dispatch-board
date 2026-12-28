@@ -10,11 +10,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const { apply } = await import(pathToFileURL(join(import.meta.dirname, '..', 'index.js')).href)
+const { createCheckupStore } = await import(pathToFileURL(join(import.meta.dirname, '..', 'host', 'checkup-store.js')).href)
 
 /** One harness: routes, services, and the events the plugin subscribed to. */
 function harness(options = {}) {
@@ -26,6 +28,7 @@ function harness(options = {}) {
 
   const registry = {
     list: () => options.workspaces ?? [],
+    ...(options.environments === undefined ? {} : { environments: options.environments }),
   }
   const sandboxPolicy = options.sandboxPolicy ?? {
     registerWritableRoot(session, directory) {
@@ -106,16 +109,21 @@ function harness(options = {}) {
 
   apply(viewFor(['connection', 'sandboxPolicy', 'workspaceRegistry']), options.config)
 
-  /** Call one registered route the way the gateway does. */
-  const call = async (path, { method = 'GET', body } = {}) => {
-    const candidates = routes.get(`/api/dispatch-board${path}`) ?? []
+  /** Dispatch one registered route and return the untouched Response. */
+  const raw = async (path, { method = 'GET', body } = {}) => {
+    const candidates = routes.get(`/api/dispatch-board${path.split('?')[0]}`) ?? []
     const route = candidates.find(candidate => candidate.methods.includes(method))
     assert.ok(route, `route ${method} ${path} should be registered`)
     const request = new Request(`http://localhost/api/dispatch-board${path}`, {
       method,
       ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }),
     })
-    const response = await route.fetch(request)
+    return route.fetch(request)
+  }
+
+  /** Call one registered JSON route the way the gateway does. */
+  const call = async (path, options) => {
+    const response = await raw(path, options)
     return { status: response.status, body: await response.json() }
   }
 
@@ -124,7 +132,7 @@ function harness(options = {}) {
     for (const listener of events.get(name) ?? []) listener(payload)
   }
 
-  return { home, routes, call, emit, grants, authProvider: () => authProvider }
+  return { home, routes, raw, call, emit, grants, authProvider: () => authProvider }
 }
 
 /** Create one absolute directory under a fresh temp root. */
@@ -139,6 +147,7 @@ test('apply registers every ledger route exactly once', async () => {
   const paths = [...h.routes.keys()].sort()
   assert.deepEqual(paths, [
     '/api/dispatch-board/arena',
+    '/api/dispatch-board/checkup',
     '/api/dispatch-board/export',
     '/api/dispatch-board/health',
     '/api/dispatch-board/import',
@@ -588,4 +597,123 @@ test('changing the list re-registers a live Session', async () => {
   })
   assert.equal(h.grants[0].disposed, true, 'the old registration is replaced')
   assert.deepEqual(h.grants.slice(1).map(grant => grant.directory), [first, second])
+})
+
+test('0.4 workspace records resolve their main directory through the default environment', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dispatch-board-git-env-'))
+  const repo = directory(root, 'repo')
+  execFileSync('git', ['init', '-b', 'main', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Dispatch Board Test'])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  execFileSync('git', ['-C', repo, 'add', 'a.txt'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'first commit'], { stdio: 'ignore' })
+  const lookedUp = []
+  const h = harness({
+    workspaces: [{ id: 'w-env', title: 'repo', defaultEnvironmentId: 'env-repo', sessionIds: [] }],
+    environments: {
+      mainDirectory(id) {
+        lookedUp.push(id)
+        assert.equal(id, 'env-repo')
+        return repo
+      },
+    },
+  })
+  const reply = await h.call('/workspace-git')
+  assert.equal(reply.status, 200)
+  assert.equal(reply.body.workspaces['w-env'].state, 'git')
+  assert.equal(reply.body.workspaces['w-env'].branch, 'main')
+  assert.ok(lookedUp.length > 0, 'the main directory must come from environments.mainDirectory')
+})
+
+test('0.4 writable-root grants follow workspace membership and its default environment', async () => {
+  const h = harness()
+  const otherMain = directory(h.home, 'other-main')
+  const ownerMain = directory(h.home, 'owner-main')
+  const otherRoot = directory(h.home, 'other-root')
+  const ownerRoot = directory(h.home, 'owner-root')
+  const environments = {
+    mainDirectory(id) {
+      if (id === 'env-other') return otherMain
+      if (id === 'env-owner') return ownerMain
+      throw new Error(`unknown environment ${id}`)
+    },
+  }
+  const scoped = harness({
+    workspaces: [
+      { id: 'w-other', title: 'other', defaultEnvironmentId: 'env-other', sessionIds: ['s-other'] },
+      { id: 'w-owner', title: 'owner', defaultEnvironmentId: 'env-owner', sessionIds: ['s-owner'] },
+    ],
+    environments,
+  })
+  await scoped.call('/roots', { method: 'POST', body: { path: otherMain, roots: [{ path: otherRoot, mode: 'rw' }] } })
+  await scoped.call('/roots', { method: 'POST', body: { path: ownerMain, roots: [{ path: ownerRoot, mode: 'rw' }] } })
+  // A Session accounted by w-owner may work in a directory that happens to be
+  // another workspace's main directory. In 0.4 membership, not cwd, decides.
+  const session = { id: 's-owner', header: { cwd: otherMain } }
+  scoped.emit('agent/created', { agent: { session } })
+  assert.deepEqual(scoped.grants.map(grant => grant.directory), [ownerRoot])
+  scoped.emit('agent/disposed', { agent: { session } })
+  assert.equal(scoped.grants[0].disposed, true)
+})
+
+test('checkup artifact routes return raw PNG/GIF bytes and inert source text without a JSON envelope', async () => {
+  const h = harness()
+  const state = await h.call('/checkup?limit=1')
+  assert.equal(state.status, 200)
+  assert.equal(state.body.ok, true)
+
+  // Seed through the real artifact store so the response is exercised against
+  // the same ledger schema, MIME records and files the engine writes.
+  const db = new DatabaseSync(join(h.home, 'storages', 'dispatch-board.db'))
+  const store = createCheckupStore(db, join(h.home, 'storages', 'checkup-artifacts'))
+  const runId = 'run-artifact-route-test'
+  const attemptId = 'attempt-artifact-route-test'
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const screenshot = store.writeArtifact({
+    runId, attemptId, kind: 'pelican-screenshot', ext: 'png', mime: 'image/png', data: png, name: '鹈鹕渲染静帧（证据）',
+  })
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+  const animation = store.writeArtifact({
+    runId, attemptId, kind: 'pelican-animation', ext: 'gif', mime: 'image/gif', data: gif, name: '鹈鹕实际播放动画',
+  })
+  const svgSource = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+  const original = store.writeArtifact({
+    runId, attemptId, kind: 'pelican-original-svg', ext: 'svg', mime: 'image/svg+xml', data: svgSource, name: '原始 SVG',
+  })
+  const request = store.writeArtifact({
+    runId, attemptId, kind: 'round-1-request', ext: 'json', mime: 'application/json', data: '{"temperature":0}', name: '第 1 轮确切请求',
+  })
+  db.close()
+
+  const image = await h.raw(`/checkup?artifact=${screenshot.id}`)
+  assert.equal(image.status, 200)
+  assert.equal(image.headers.get('content-type'), 'image/png')
+  assert.equal(image.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(image.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+  assert.equal(image.headers.get('cache-control'), 'private, max-age=31536000, immutable')
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), png, 'the PNG bytes reach the caller unchanged')
+
+  const motion = await h.raw(`/checkup?artifact=${animation.id}`)
+  assert.equal(motion.status, 200)
+  assert.equal(motion.headers.get('content-type'), 'image/gif', 'the recorded animation is a real image response, not active SVG')
+  assert.equal(motion.headers.get('x-content-type-options'), 'nosniff')
+  assert.deepEqual(Buffer.from(await motion.arrayBuffer()), gif, 'the GIF bytes reach the caller unchanged')
+
+  const text = await h.raw(`/checkup?artifact=${original.id}`)
+  assert.equal(text.status, 200)
+  assert.equal(text.headers.get('content-type'), 'text/plain; charset=utf-8', 'SVG is evidence source, never an active image document')
+  assert.equal(text.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(await text.text(), svgSource)
+
+  const round = await h.raw(`/checkup?artifact=${request.id}`)
+  assert.equal(round.status, 200)
+  assert.equal(round.headers.get('content-type'), 'application/json; charset=utf-8')
+  assert.equal(await round.text(), '{"temperature":0}')
+
+  const missing = await h.raw('/checkup?artifact=no-such-artifact')
+  assert.equal(missing.status, 404)
+  assert.deepEqual(await missing.json(), {
+    ok: false, api: 1, error: 'artifact-not-found', detail: '该产物不存在',
+  })
 })

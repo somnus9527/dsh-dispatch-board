@@ -109,6 +109,12 @@ window.HTMLElement.prototype.scrollTo = function scrollTo(options) {
 }
 window.localStorage.removeItem('dsh.dispatch-board.v1')
 
+// The default run models the 0.3 client's positional workspaceFiles RPCs.
+// DSH_SMOKE_WORKSPACE_FILES_V2=1 models 0.4: the workspace face advertises
+// environments and every file RPC takes a WorkspaceLocation with an absolute
+// path. The same bundle must pass both runs.
+const workspaceFilesV2 = process.env.DSH_SMOKE_WORKSPACE_FILES_V2 === '1'
+
 const now = Date.now()
 const batchSessions = Array.from({ length: 25 }, (_, index) => {
   const label = String(index + 1).padStart(2, '0')
@@ -132,6 +138,7 @@ const sessions = {
     ...Object.fromEntries(batchSessions.map(session => [session.id, session])),
     s1: {
       id: 's1', title: '支付重构', displayTitle: '支付重构', running: false, blank: false, updatedAt: now - 60_000,
+      ...(workspaceFilesV2 ? { cwd: '/repo/web-architecture-skeleton' } : {}),
       projectionValues: {
         contextPressure: { pressureTokens: 120_000, contextWindow: 200_000 },
         sessionListMetadata: { blank: false, lastPromptAt: now - 90_000 },
@@ -457,8 +464,22 @@ function absoluteWorkspacePath(path) {
   return path.startsWith('/') ? path : `/repo/web-architecture-skeleton/${path}`
 }
 const workspaceFiles = {
-  async stat(sessionId, path) {
+  async stat(sessionId, pathOrLocation) {
+    const path = workspaceFilesV2
+      ? (pathOrLocation && typeof pathOrLocation === 'object' && typeof pathOrLocation.path === 'string'
+        ? pathOrLocation.path
+        : (() => { throw new Error('0.4 workspaceFiles.stat expects a WorkspaceLocation object') })())
+      : pathOrLocation
     workspaceFilesCalls.push(['stat', sessionId, path])
+    if (workspaceFilesV2) {
+      // A real Host accepts any absolute path inside the workspace; only a
+      // path outside its authorized roots is not found. The map only names
+      // the fixtures whose text this double knows.
+      if (typeof path !== 'string' || !path.startsWith('/repo/web-architecture-skeleton/')) {
+        return { ok: false, error: { code: 'workspace-file/not-found', message: `no entry at "${path}"` } }
+      }
+      return { ok: true, value: { absolutePath: path, version: 'v1', bytes: 96 } }
+    }
     // This double knows no real absolute file, exactly like a workspace-relative
     // path the answer spelled with a leading slash: the viewer must retry it
     // from the workspace root.
@@ -468,12 +489,20 @@ const workspaceFiles = {
     const absolutePath = absoluteWorkspacePath(path)
     return { ok: true, value: { absolutePath, version: 'v1', bytes: 96 } }
   },
-  async read(sessionId, path, range) {
+  async read(sessionId, pathOrLocation, range) {
+    const path = workspaceFilesV2
+      ? (pathOrLocation && typeof pathOrLocation === 'object' && typeof pathOrLocation.path === 'string'
+        ? pathOrLocation.path
+        : (() => { throw new Error('0.4 workspaceFiles.read expects a WorkspaceLocation object') })())
+      : pathOrLocation
     workspaceFilesCalls.push(['read', sessionId, path, range])
-    if (path.startsWith('/')) {
+    if (workspaceFilesV2 && (typeof path !== 'string' || !path.startsWith('/repo/web-architecture-skeleton/'))) {
       return { ok: false, error: { code: 'workspace-file/not-found', message: `no entry at "${path}"` } }
     }
-    const absolutePath = absoluteWorkspacePath(path)
+    if (path.startsWith('/')) {
+      if (!workspaceFilesV2) return { ok: false, error: { code: 'workspace-file/not-found', message: `no entry at "${path}"` } }
+    }
+    const absolutePath = workspaceFilesV2 ? path : absoluteWorkspacePath(path)
     const lines = workspaceFileLines.get(absolutePath) ?? []
     const offset = range?.offset ?? 1
     const page = lines.slice(offset - 1, offset + 1)
@@ -554,6 +583,9 @@ const ctx = {
     },
   },
   workspaces: {
+    ...(workspaceFilesV2 ? {
+      environments: { getSnapshot: () => [], subscribe: () => () => {} },
+    } : {}),
     list: { getSnapshot: () => ({ items: workspaces }), subscribe: () => () => {} },
     async create(input) {
       const existing = workspaces.find(item => item.path === input.path)
@@ -1029,6 +1061,9 @@ const registrations = new Map()
 function interpolate(key, params) {
   if (/^(agent|permission)\./.test(key)) return ctx.locale.zh[key]
   const dict = {
+    'cu.parallel': '同时测试的模型数',
+    'cu.parallelHint': '仅限制参测模型：同时最多跑几个，其余排队。审计不并发——全部模型跑完后，由同一个审计模型一次审完。',
+    'cu.auditHint': '全程只有一个审计模型：所有参测模型跑完后合并完整轨迹，一次批量审完；只审违规或明确作弊尝试，不判对错、不评画技。',
     todoRefineBadge: '细化', todoRefineSwitchedLine: '权限已切换：{from} → {to}',
     todoRefineContinue: '继续细化', todoRefine: '细化',
     todoProposalTitle: '待办 brief 修改提案', todoProposalMeta: '基于 rev {base} · 当前 rev {rev}',
@@ -1214,7 +1249,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
   v: 1,
   threads: seeded,
   settings: {},
-  ui: { workspaceCollapsed: false, selectedWorkspaceId: null },
+  ui: { workspaceCollapsed: false, selectedWorkspaceId: null, view: 'dispatch' },
 }))
 
 // -- Host ledger stand-in ----------------------------------------------------
@@ -1366,6 +1401,7 @@ const boardHostReply = (body, status = 200) => ({
   status,
   json: async () => body,
 })
+const checkupHost = { config: { rev: 0, defaultParallel: 3, attemptBudgetMs: 600000, selectedModels: [], selectedQuestionIds: ['builtin-pelican'], auditModel: null } }
 const boardFetch = async (input, init = {}) => {
   const url = new URL(typeof input === 'string' ? input : input.url, window.document.baseURI)
   if (url.pathname === '/api/qq-interactions/state') {
@@ -1385,6 +1421,11 @@ const boardFetch = async (input, init = {}) => {
   const route = url.pathname.slice(prefix.length)
   const method = String(init.method ?? 'GET').toUpperCase()
   const body = typeof init.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : undefined
+  if (route === 'checkup') {
+    if (method === 'GET') return boardHostReply({ ok: true, config: checkupHost.config, questions: [], runs: [], runCount: 0, activeRunId: null, runtime: { llm: false, attachments: false, sandbox: { available: false, docker: false, image: false, detail: 'smoke fixture' } }, versions: { snapshot: 1, rules: 'checkup-rules-v1', toolSchema: 'checkup-tools-v1', presets: 'presets-v1', sandboxImage: 'dsh-checkup-sandbox:1.0.2' }, limits: { defaultParallel: 3, maxParallel: 8, maxModels: 16, defaultBudgetMs: 600000, minBudgetMs: 60000, maxBudgetMs: 3600000, commandTimeoutMs: 30000, outputLimitBytes: 49152, maxRounds: 28 } })
+    if (method === 'POST' && body?.op === 'save-config') { checkupHost.config = { ...checkupHost.config, ...body.patch, rev: checkupHost.config.rev + 1 }; return boardHostReply({ ok: true, config: checkupHost.config }) }
+    return boardHostReply({ ok: false, error: 'unsupported' }, 400)
+  }
   if (route === 'health') return boardHostReply({ ok: true, api: 1 })
   if (route === 'roots' && method === 'GET') {
     return boardHostReply({ ok: true, api: 1, supported: true, roots: boardHost.roots })
@@ -3875,7 +3916,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
     attachments: [{ kind: 'file', name: 'old.txt', bytes: 3 }],
   }],
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, view: 'dispatch' },
 }))
 disposeCtxEffects()
 exported.apply(ctx)
@@ -3940,7 +3981,7 @@ window.localStorage.setItem('dsh.dispatch-board.v1', JSON.stringify({
     }],
   }],
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: ['w1'] },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: ['w1'], view: 'dispatch' },
 }))
 disposeCtxEffects()
 exported.apply(ctx)
@@ -3994,7 +4035,7 @@ const reseed = async (payload) => {
 }
 const LEDGER_SHELL = {
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: ['w1', 'w2', 'w3'] },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: ['w1', 'w2', 'w3'], view: 'dispatch' },
 }
 
 // A v3 card left `running` by the old watcher carries no prompt identity, so no
@@ -4765,10 +4806,19 @@ expect((activeTab()?.textContent ?? '').includes('内容'), `a link that names a
 expect(scrolledTo.length > 0, 'a named line should position the content view')
 expect(viewer().querySelector('.db-modal-titles span').textContent === '/repo/web-architecture-skeleton/src/pay/callback.ts',
   `the viewer should show the resolved path, saw ${viewer().querySelector('.db-modal-titles span').textContent}`)
-expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === '/src/pay/callback.ts'),
-  'the viewer should first ask for the path as written')
-expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === 'src/pay/callback.ts'),
-  'a path the Host does not find must be retried from the workspace root')
+if (workspaceFilesV2) {
+  expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === '/src/pay/callback.ts'),
+    '0.4: the viewer should first retry with the written absolute path')
+  expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === '/repo/web-architecture-skeleton/src/pay/callback.ts'),
+    '0.4: a path the Host does not find must be retried as an absolute path under the workspace root')
+  expect(workspaceFilesCalls.every(([, , path]) => typeof path === 'string' && path.startsWith('/')),
+    '0.4: every workspaceFiles location must be absolute')
+} else {
+  expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === '/src/pay/callback.ts'),
+    'the viewer should first ask for the path as written')
+  expect(workspaceFilesCalls.some(([kind, , path]) => kind === 'stat' && path === 'src/pay/callback.ts'),
+    'a path the Host does not find must be retried from the workspace root')
+}
 // The turn's own change is one tab away, positioned at its first changed line.
 const diffTab = () => [...viewer().querySelectorAll('.db-view-tab')].find(node => node.textContent.includes('本轮改动'))
 expect(Boolean(diffTab()), 'a text file should offer its turn change')
@@ -6061,7 +6111,7 @@ const wfCase = await reseed({
     wfThread('wf-filed-w4', 'w4', '已收纳异常卡', 'failed', { filed: true, filedAt: wfStamp }),
   ],
   settings: { defaultMode: 'new', suggestNewAbove: 75, maxHandoffChars: 3000 },
-  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [] },
+  ui: { workspaceCollapsed: false, filedCollapsed: false, selectedWorkspaceId: null, workspaceFilterIds: [], view: 'dispatch' },
 })
 const wfHost = wfCase.host
 const wfCards = () => [...wfHost.querySelectorAll('.db-card')]
@@ -6386,7 +6436,39 @@ expect(/\.db-turn-rail-toggle svg\s*\{[^}]*width:\s*16px[^}]*height:\s*16px/.tes
 
 // ── 养蛊: the third top-level view, per-seat provider choice, god view ─────
 expect([...document.querySelectorAll('.db-viewtab')].map(node => node.getAttribute('data-db')).join('|')
-  === 'view-dispatch|view-todo|view-arena', 'the arena tab should sit after the todo tab')
+  === 'view-dispatch|view-todo|view-arena|view-checkup', 'the next test tab should sit after the arena/todo tabs')
+// ── 降智测试: fourth top-level tab, own light workbench, lazy state fetch ──
+await click(document.querySelector('[data-db="view-checkup"]'))
+await waitFor(() => document.querySelector('.cu-title') !== null, 'the checkup view should mount on demand')
+expect(document.querySelector('.cu-title')?.textContent.trim().length > 0 && document.querySelector('.cu-root') !== null,
+  'the fourth tab should open the checkup workbench')
+expect(/\.cu-root,\s*\.cu-root \*\s*\{[^}]*--dsw-alias-bg-layer-1:\s*var\(--dsw-static-neutral-bluish-00\)\s*!important/.test(wfStyleText)
+  && /\.cu-root,\s*\.cu-root \*\s*\{[^}]*--dsw-alias-bg-overlay:\s*var\(--dsw-static-neutral-bluish-00\)\s*!important/.test(wfStyleText),
+  'light workbench tokens must be re-asserted on every checkup node over wallpaper-glass dialog/popover remaps')
+expect(/\.cu-start-wrap\s*\{[^}]*padding-top:\s*calc\(var\(--cu-fs-xs\)\s*\*\s*1\.55 \+ 5px\)/.test(wfStyleText)
+  && /\.cu-start-wrap\s*>\s*\.cu-btn\s*\{[^}]*min-height:\s*44px/.test(wfStyleText),
+  'the start button must share the model trigger label offset and 44px height instead of floating at the label line')
+expect(document.querySelector('#cu-parallel-select')?.closest('.cu-field')?.querySelector('.cu-field-label')?.textContent === '同时测试的模型数',
+  'the concurrency control is named for tested models, not the single audit model')
+expect(document.querySelector('#cu-audit-select')?.closest('.cu-field')?.querySelector('.cu-field-hint')?.textContent.includes('一次批量审完') === true,
+  'audit help should say all models are reviewed together once, without concurrent audits')
+await waitFor(() => document.querySelector('.cu-empty') !== null, 'an empty checkup history should explain how to start')
+expect(document.querySelector('.cu-start-wrap button.is-primary')?.disabled === true,
+  'with no enabled questions and no docker/llm runtime, starting stays disabled')
+expect(document.querySelector('.cu-runtime')?.querySelectorAll('.cu-dot.is-bad').length >= 1
+  && document.querySelector('.cu-root .cu-warning') !== null,
+  'an unavailable Docker runtime must be stated, not hidden')
+await waitFor(() => checkupHost.config.auditModel !== null,
+  'the first visit should bootstrap a separate default audit model through save-config')
+expect(checkupHost.config.selectedModels?.length === 0,
+  'tested models must start empty for a fresh visit; the user adds each one by hand')
+expect(document.querySelectorAll('.cu-root select').length === 0,
+  'every dropdown in the checkup workbench should use the standard searchable picker, never a native select')
+expect(document.querySelectorAll('.cu-add-model-btn').length === 1 && document.querySelector('.cu-model-entries') === null,
+  'an empty tested-model group should show its fixed add button and no pre-filled entries')
+expect(document.querySelector('.cu-question-add') !== null && /\.cu-question-add\s*\{[^}]*padding:\s*0 0 16px/.test(wfStyleText),
+  'the new-question button should keep breathing room above the divider below it')
+expect(wfBoard.getUi().view === 'checkup', 'the selected top-level view should persist as checkup')
 await click(document.querySelector('[data-db="view-arena"]'))
 await waitFor(() => document.querySelector('[data-db="arena-view"]') !== null, 'the arena view should mount')
 await waitFor(() => document.querySelector('[data-db="arena-view"] .db-arena-empty') !== null,
@@ -7303,6 +7385,18 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   }
 }
 
+// A fresh install / a legacy ledger that never saved a view now opens on the
+// promoted checkup workbench. A previously saved explicit view is preserved
+// above (every legacy fixture in this smoke run names `view: 'dispatch'`).
+{
+  let beforeFresh = null
+  await act(async () => {
+    beforeFresh = wfBoard.getUi()
+    wfBoard.applyLedgerState({ ...boardHostState(), global: { ...(boardHost.global ?? {}), ui: { ...beforeFresh, view: undefined } } })
+  })
+  await flush()
+  expect(wfBoard.getUi().view === 'checkup', 'without a saved view the board should land on checkup')
+}
 console.log(JSON.stringify({
   ok: true,
   calls: calls.map(([name]) => name),
