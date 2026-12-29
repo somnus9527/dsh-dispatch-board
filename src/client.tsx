@@ -31,6 +31,7 @@ import { answerFromBlocks, recoverTurnOutcome } from './turn-recovery.ts'
 import type { RecoveredOutcome } from './turn-recovery.ts'
 import { goalRoundOf, pickGoalTurn, settleTurnOutcome } from './turn-reconcile.ts'
 import { SessionMirror } from './session-mirror.ts'
+import { ReconcileQueue } from './reconcile-queue.ts'
 import { projectStatusOverlay, turnIsActive } from './session-projection.ts'
 import type { DisplayStatus, ProjectionApplyResult, StatusOverlay, ThreadSync, TurnOrigin } from './session-projection.ts'
 import { ArenaView } from './arena-view.tsx'
@@ -161,6 +162,9 @@ const STORE_KEY = 'dsh.dispatch-board.v1'
 /** Bumped when a stored panel choice should not survive the upgrade. */
 const STORE_VERSION = 4
 const MAX_THREADS = 160
+/** Background log reconciliation yields to hot sessions and never fans out unboundedly. */
+const COLD_RECONCILE_CONCURRENCY = 2
+const COLD_RECONCILE_GAP_MS = 40
 /**
  * Turns kept per card.
  *
@@ -368,6 +372,10 @@ interface Turn {
   requestId?: string
   /** Agent turn number this prompt opened, when the event stream carried it. */
   agentTurn?: number
+  /** Display-only head start from `turn/start`, pending confirmation by our user/message. */
+  provisionalAgentTurn?: number
+  /** The provisional start was disproved; this prompt still waits for its real turn. */
+  provisionalRejected?: boolean
   /** Log position of this turn's own `user/message`, when the stream carried it. */
   promptSeq?: number
   /** Files this turn changed, as the Host recorded them. */
@@ -3973,9 +3981,26 @@ function ledgerRows(threads: readonly Thread[]): { threads: any[]; turns: any[] 
   for (const thread of threads) {
     const { turns, syncView, ...rest } = thread
     threadRows.push(rest)
-    turns.forEach((turn, order) => turnRows.push({ ...turn, threadId: thread.id, order }))
+    turns.forEach((turn, order) => turnRows.push({ ...ledgerSafeTurn(turn), threadId: thread.id, order }))
   }
   return { threads: threadRows, turns: turnRows }
+}
+
+/**
+ * Strip the provisional start head start from a turn before it is persisted.
+ *
+ * Until the Session's own `user/message` confirms the request id, the durable
+ * ledger must still describe the prompt as queued: a reload in that window
+ * must not inherit a claimed agent turn that was never confirmed.
+ * @param turn - in-memory turn, possibly carrying a provisional claim.
+ * @returns a row-safe copy without transient claim fields.
+ */
+function ledgerSafeTurn(turn: Turn): any {
+  const { provisionalAgentTurn, provisionalRejected: _rejected, ...safe } = turn
+  if (provisionalAgentTurn !== undefined && turn.agentTurn === undefined) {
+    return { ...safe, status: 'queued' }
+  }
+  return safe
 }
 
 /**
@@ -4321,6 +4346,8 @@ class Board {
   private readonly watches = new Map<string, { cancelled: boolean; abort: AbortController }>()
   /** Per-Session authoritative mirror; one instance per Board. */
   private readonly mirror: SessionMirror
+  /** Deferred reconciliation for idle historical Sessions; hot Sessions bypass it. */
+  private readonly coldReconciles: ReconcileQueue
   /** Periodic lightweight state sample while sessions are known working. */
   private mirrorPollTimer: number | null = null
   /** Listener removers for visibility/online reconciliation triggers. */
@@ -4348,6 +4375,8 @@ class Board {
   private readonly agentTurns = new Map<string, number>()
   /** Live process rows of running turns, keyed by `threadId:turnId`; never persisted. */
   private readonly processes = new Map<string, TurnProcess>()
+  /** Active turns whose transient process feed has already been rebuilt this mount. */
+  private readonly processReplayed = new Set<string>()
   /** Text blocks of active turns by log sequence, folded into the answer at the end. */
   private readonly answerText = new Map<string, Map<number, string>>()
   /** Bumped on every live-process change so `emit` repaints the feed. */
@@ -4483,6 +4512,11 @@ class Board {
       getStatus: sessionId => this.sessionStatusOf(sessionId),
       onApplyEvent: (sessionId, thread, event, result, info) => this.onMirrorEvent(sessionId, thread as Thread, event, result, info),
       onPatch: (sessionId, thread, info) => this.onMirrorPatch(sessionId, thread as Thread | undefined, info),
+      needsProcessReplay: (_sessionId, thread, turn) => turnIsActive(turn)
+        && !this.processReplayed.has(this.liveKey(thread as Thread, turn as Turn)),
+      onProcessReplay: (sessionId, thread, turn, events) => {
+        this.onProcessReplay(sessionId, thread as Thread, turn as Turn, events)
+      },
       createId: () => newId(),
       labels: () => ({
         turnFailedLabel: this.ctx.locale.bind(NS)('turnFailed'),
@@ -4492,6 +4526,11 @@ class Board {
         goalTaskFallback: this.t('syncing'),
         systemTaskFallback: this.t('syncing'),
       }),
+    })
+    this.coldReconciles = new ReconcileQueue({
+      run: sessionId => this.mirror.ensure(sessionId),
+      concurrency: COLD_RECONCILE_CONCURRENCY,
+      gapMs: COLD_RECONCILE_GAP_MS,
     })
     this.loadLegacy()
   }
@@ -4609,6 +4648,52 @@ class Board {
     } finally {
       if (silent) this.suppressEmits -= 1
     }
+  }
+
+  /**
+   * Rebuild one running turn's display-only feed after a fresh mount.
+   *
+   * A panel reload loses the in-memory rows while the durable cursor is
+   * already past the turn's earlier events.  The mirror replays those events
+   * without touching the projection; fold them through the same handlers as
+   * live updates so ids, answer blocks and later live events stay consistent.
+   * @param sessionId - Session whose active turn is being restored.
+   * @param thread - owning card.
+   * @param turn - active projected turn.
+   * @param events - durable events from the turn's prompt through the cursor.
+   */
+  private onProcessReplay(_sessionId: string, thread: Thread, turn: Turn, events: readonly any[]): void {
+    if (this.disposed) return
+    const key = this.liveKey(thread, turn)
+    if (this.processReplayed.has(key)) return
+    this.suppressEmits += 1
+    try {
+      // Replace any partially reconstructed state with one ordered replay.
+      this.processes.delete(key)
+      this.answerText.delete(key)
+      for (const event of events) {
+        if (!event || typeof event.type !== 'string') continue
+        if (event.type === 'user/message') {
+          // Mirror live classification: the turn's own prompt, steers and goal
+          // messages are not injected context rows.
+          const source = event.data?.source
+          const kind = typeof source?.kind === 'string' ? source.kind : ''
+          const rpcId = typeof source?.rpcId === 'string' ? source.rpcId : undefined
+          if (kind !== 'user' && kind !== 'goal' && rpcId === undefined) this.foldContextRow(thread, event)
+        } else if (event.type === 'assistant/message') {
+          this.foldAssistantMessage(thread, event)
+        } else if (event.type === 'tool/call') {
+          this.foldToolCall(thread, event)
+        } else if (event.type === 'tool/result') {
+          this.foldToolResult(thread, event)
+        }
+      }
+    } finally {
+      this.suppressEmits -= 1
+    }
+    this.processReplayed.add(key)
+    this.liveRev += 1
+    this.emit()
   }
 
   /** Mirror patch callback: persist cursor/projection, refresh overlay and UI. */
@@ -5388,7 +5473,7 @@ class Board {
   /** The durable Turn row with its thread routing/order fields. */
   private ledgerTurnRow(thread: Thread, turn: Turn): any {
     const index = thread.turns.indexOf(turn)
-    return { ...turn, threadId: thread.id, order: index >= 0 ? index : thread.turns.length }
+    return { ...ledgerSafeTurn(turn), threadId: thread.id, order: index >= 0 ? index : thread.turns.length }
   }
 
   /**
@@ -6428,11 +6513,33 @@ class Board {
   /** Trigger a reconcile for every card bound to a Session. */
   private reconcileAllBound(): void {
     if (this.disposed) return
-    const sessions = new Set<string>()
+    const hot: string[] = []
+    const cold: string[] = []
+    const seen = new Set<string>()
     for (const thread of this.threads) {
-      if (typeof thread.sessionId === 'string' && thread.sessionId.length > 0) sessions.add(thread.sessionId)
+      const sessionId = thread.sessionId
+      if (typeof sessionId !== 'string' || sessionId.length === 0 || seen.has(sessionId)) continue
+      seen.add(sessionId)
+      const owner = this.ownerFor(sessionId) ?? thread
+      const status = this.sessionStatusOf(sessionId)
+      const urgent = status?.running === true
+        || status?.pending === true
+        || this.mirror.isRunning(sessionId)
+        || this.pendingOf(sessionId) !== undefined
+        || hasActiveTurn(owner)
+        || owner.pendingKey !== undefined
+        || owner.turns.some(turn => turn.stopRequestedAt !== undefined)
+      if (urgent) hot.push(sessionId)
+      else cold.push(sessionId)
     }
-    for (const sessionId of sessions) void this.mirror.ensure(sessionId)
+    // Running, waiting and locally active Sessions start immediately.  The
+    // long tail of finished history is read in bounded background batches so
+    // a growing ledger can never delay a fresh dispatch's first projection.
+    for (const sessionId of hot) {
+      this.coldReconciles.cancel(sessionId)
+      void this.mirror.ensure(sessionId)
+    }
+    this.coldReconciles.enqueue(cold)
   }
 
   /**
@@ -6470,7 +6577,10 @@ class Board {
           sessions.add(thread.sessionId)
         }
       }
-      for (const sessionId of sessions) void this.mirror.ensure(sessionId)
+      for (const sessionId of sessions) {
+        this.coldReconciles.cancel(sessionId)
+        void this.mirror.ensure(sessionId)
+      }
     }, 12_000)
     this.mirrorListeners.push(() => {
       if (this.mirrorPollTimer !== null) window.clearInterval(this.mirrorPollTimer)
@@ -6523,7 +6633,16 @@ class Board {
         this.reconcileSessionContinues()
         this.reconcileIdleTurns()
         for (const sessionId of changed) {
-          if (this.threads.some(thread => thread.sessionId === sessionId)) void this.mirror.ensure(sessionId)
+          if (!this.threads.some(thread => thread.sessionId === sessionId)) continue
+          const status = next.get(sessionId)
+          const urgent = status?.running === true
+            || status?.pending !== undefined
+            || this.mirror.isRunning(sessionId)
+            || this.pendingOf(sessionId) !== undefined
+          if (urgent) {
+            this.coldReconciles.cancel(sessionId)
+            void this.mirror.ensure(sessionId)
+          } else this.coldReconciles.enqueue([sessionId])
         }
         this.emit()
       }
@@ -7527,6 +7646,7 @@ class Board {
       window.clearInterval(this.mirrorPollTimer)
       this.mirrorPollTimer = null
     }
+    this.coldReconciles.dispose()
     try { this.mirror.dispose() } catch { /* ignore */ }
     if (this.pendingUnsubscribe) {
       try {
@@ -7549,6 +7669,7 @@ class Board {
     this.idleTimers.clear()
     this.bootActiveTurns.clear()
     this.recoveringTurns.clear()
+    this.processReplayed.clear()
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
     if (this.todoReconcileTimer !== null) window.clearTimeout(this.todoReconcileTimer)
     this.todoReconcileTimer = null
@@ -7614,7 +7735,6 @@ class Board {
     // one whose Session stopped while the page was away settles here.
     this.reconcileSessionContinues()
     this.refreshAllSyncViews()
-    this.reconcileAllBound()
     this.emit()
     this.save()
   }
@@ -9372,6 +9492,7 @@ class Board {
     // The per-Session mirror, not hasActiveTurn(thread), decides whether the
     // Session stream stays open (an already finished card can receive an
     // external prompt at any time).
+    this.coldReconciles.cancel(thread.sessionId)
     void this.mirror.ensure(thread.sessionId)
     if (hasQueuedTurn(thread)) this.ensureQueuePoll(thread)
   }
@@ -9812,6 +9933,7 @@ class Board {
     const key = this.liveKey(thread, turn)
     if (this.processes.delete(key)) this.liveRev += 1
     this.answerText.delete(key)
+    this.processReplayed.delete(key)
   }
 
   /**

@@ -93,6 +93,14 @@ export interface SessionMirrorOptions {
   ) => void
   onPatch?: (sessionId: string, thread: MirrorThread | undefined, info: MirrorPatchInfo) => void
   onError?: (sessionId: string, error: unknown) => void
+  /**
+   * Whether one active turn still needs its transient process feed rebuilt.
+   * The feed is in-memory UI state, so a fresh panel starts without it even
+   * though the durable cursor has already passed this turn's earlier events.
+   */
+  needsProcessReplay?: (sessionId: string, thread: MirrorThread, turn: ProjectionTurn) => boolean
+  /** Receives this active turn's durable events, oldest first, for display-only folding. */
+  onProcessReplay?: (sessionId: string, thread: MirrorThread, turn: ProjectionTurn, events: readonly any[]) => void
   clock?: MirrorClock
   createId?: () => string
   labels?: () => Partial<ProjectionContext>
@@ -165,6 +173,7 @@ const DEFAULT_FOLLOW_RETRY_BASE_MS = 500
 const DEFAULT_FOLLOW_RETRY_MAX_MS = 10_000
 const DEFAULT_STATE_RETRY_BASE_MS = 1_000
 const DEFAULT_STATE_RETRY_MAX_MS = 15_000
+const DEFAULT_PROCESS_REPLAY_PAGES = 24
 
 const defaultClock: MirrorClock = {
   now: () => Date.now(),
@@ -516,6 +525,13 @@ export class SessionMirror {
       thread.sync.running = rec.state.running === true
       thread.sync.pending = rec.state.pendingInput.length > 0 || this.statusOf(sessionId)?.pending === true
     }
+    // The process feed is presentation-only transient state.  A freshly
+    // mounted panel has none for a turn that was already running when its
+    // durable cursor was saved, so rebuild it from that turn's prompt before
+    // the live stream starts.  This never moves the projection cursor or
+    // re-applies events to the turns above.
+    await this.replayProcessFeeds(rec, thread, generation)
+    if (!this.alive(rec, generation)) return
     this.notifyPatch(rec, thread, {
       projectionChanged: info.projectionChanged,
       cursorChanged: info.cursorChanged,
@@ -526,6 +542,73 @@ export class SessionMirror {
     })
     if (this.needsFollow(rec, thread)) this.startFollow(rec)
     else this.releaseFollow(rec)
+  }
+
+  /**
+   * Rebuild in-memory process rows for active turns that lack them.
+   *
+   * Reads the durable log from each turn's prompt through the cursor already
+   * folded into the projection.  The callback only feeds presentation state;
+   * failures leave the turn eligible for the next reconciliation.
+   */
+  private async replayProcessFeeds(rec: SessionRecord, thread: MirrorThread, generation: number): Promise<void> {
+    const needs = this.options.needsProcessReplay
+    const replay = this.options.onProcessReplay
+    if (needs === undefined || replay === undefined) return
+    for (const turn of [...thread.turns]) {
+      if (!turnIsActive(turn) || typeof turn.promptSeq !== 'number') continue
+      let wanted = false
+      try {
+        wanted = needs(rec.sessionId, thread, turn)
+      } catch {
+        wanted = false
+      }
+      if (!wanted) continue
+      const through = thread.sync?.cursor
+      let events: any[] = []
+      if (typeof through === 'number' && through >= turn.promptSeq) {
+        try {
+          events = await this.fetchProcessEvents(rec, turn.promptSeq, through, generation)
+        } catch {
+          // Presentation recovery is best effort; leave it pending for retry.
+          continue
+        }
+        if (!this.alive(rec, generation)) return
+      }
+      try {
+        replay(rec.sessionId, thread, turn, events)
+      } catch {
+        // A broken presentation callback must never break synchronization.
+      }
+    }
+  }
+
+  /** Read every durable event in `[fromSeq, throughSeq]`, oldest first. */
+  private async fetchProcessEvents(
+    rec: SessionRecord,
+    fromSeq: number,
+    throughSeq: number,
+    generation: number,
+  ): Promise<any[]> {
+    const pageSize = this.options.pageSize ?? DEFAULT_PAGE_SIZE
+    const maxPages = this.options.bootstrapPages ?? DEFAULT_PROCESS_REPLAY_PAGES
+    const pages: any[][] = []
+    let beforeSeq: number | undefined
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      const page = await this.fetchEvents(rec, {
+        throughSeq,
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        maxMessages: pageSize,
+      })
+      if (!this.alive(rec, generation)) return []
+      pages.push(page.events)
+      if (page.events.length === 0 || page.hasMore !== true) break
+      const earliest = page.events[0]?.seq
+      if (typeof earliest !== 'number' || earliest <= fromSeq) break
+      beforeSeq = earliest
+    }
+    return sortUniqueEvents(pages.flat())
+      .filter(event => typeof event.seq === 'number' && event.seq >= fromSeq && event.seq <= throughSeq)
   }
 
   private bindOwner(rec: SessionRecord, thread: MirrorThread): void {

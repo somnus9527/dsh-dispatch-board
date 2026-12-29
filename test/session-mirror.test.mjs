@@ -273,6 +273,51 @@ test('live follow snapshot duplicate is ignored, and turn/end refreshes authorit
   mirror.dispose()
 })
 
+test('fresh mount replays an active turn from its prompt without moving the durable cursor', async () => {
+  const toolCall = ev('tool/call', 4, { turn: 1, callId: 'call-1', name: 'bash', arguments: '{"command":"pwd"}' })
+  const toolResult = ev('tool/result', 5, {
+    turn: 1, callId: 'call-1', message: { toolCallId: 'call-1', isError: false }, meta: {},
+  })
+  const log = [
+    start(0, 1),
+    user(1, 'rpc-1', '长任务'),
+    assistant(2, 1, '先检查目录'),
+    ev('context/injected', 3, { hint: 'not a turn event' }),
+    toolCall,
+    toolResult,
+  ]
+  const remote = makeRemote(log)
+  remote.setRunning(true)
+  const thread = makeThread('s-active', [
+    { id: 't1', task: '长任务', status: 'running', createdAt: at, requestId: 'rpc-1', agentTurn: 1, promptSeq: 1, origin: 'board' },
+  ], { sync: { cursor: 5, startSeq: 0 } })
+  const replays = []
+  let replayed = false
+  const { mirror } = makeMirror(remote, thread, {
+    options: {
+      pageSize: 2,
+      needsProcessReplay: (_id, _thread, turn) => turn.id === 't1' && !replayed,
+      onProcessReplay: (_id, _thread, turn, events) => {
+        replayed = true
+        replays.push({ turnId: turn.id, seqs: events.map(event => event.seq) })
+      },
+    },
+  })
+  await mirror.reconcileSession('s-active')
+  assert.equal(thread.sync.cursor, 5, 'process replay must not rewind or advance the projection cursor')
+  assert.equal(thread.turns[0].status, 'running')
+  assert.deepEqual(replays, [{ turnId: 't1', seqs: [1, 2, 3, 4, 5] }],
+    'events from promptSeq through the cursor arrive once, oldest first, across pages')
+  assert.ok(remote.eventsCalls.every(call => call.throughSeq === 5))
+  assert.ok(remote.eventsCalls.some(call => call.beforeSeq !== undefined), 'the replay paginates backwards')
+
+  // The board marks the turn hydrated in its callback, so later polls do not replay it again.
+  await mirror.reconcileSession('s-active')
+  assert.equal(replays.length, 1)
+  assert.equal(thread.turns.length, 1, 'display replay never re-applies events to the projection')
+  mirror.dispose()
+})
+
 test('stream drop does not mark a running turn failed and reconnect catches up the durable log', async () => {
   const log = [start(0, 1), user(1, 'rpc-1', '长任务')]
   const remote = makeRemote(log)

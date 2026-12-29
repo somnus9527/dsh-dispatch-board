@@ -50,6 +50,14 @@ export interface ProjectionTurn {
   error?: string
   requestId?: string
   agentTurn?: number
+  /**
+   * Turn number announced by `turn/start` for a queued local prompt, before
+   * its own `user/message` confirms the request id.  Display-only head start:
+   * a mismatching message rolls the turn back to queued.
+   */
+  provisionalAgentTurn?: number
+  /** The provisional start was disproved; the local prompt still waits for its real turn. */
+  provisionalRejected?: boolean
   promptSeq?: number
   endReason?: string
   stopRequestedAt?: number
@@ -364,10 +372,17 @@ export function classifyUserMessage(
     }
     return { action: 'new-goal', goal, sourceKind: kind }
   }
+  const provisional = declared === undefined
+    ? undefined
+    : turns.find(turn => turn.provisionalAgentTurn === declared
+      && turn.provisionalRejected !== true
+      && turn.agentTurn === undefined
+      && turn.status === 'running')
   const current = declared === undefined
     ? undefined
     : turns.find(turn => turn.agentTurn === declared && turnIsActive(turn))
     ?? turns.find(turn => turn.agentTurn === declared)
+    ?? provisional
   const currentActive = current !== undefined
     && (turnIsActive(current) || (currentTurnOpen && declared === currentAgentTurn && current.agentTurn === declared))
   if (isPureContextKind(kind)) {
@@ -445,6 +460,14 @@ function bindTurn(
     set('goalRound', goal.round)
   }
   if (turn.status === 'queued') set('status', 'running')
+  if (turn.provisionalAgentTurn !== undefined) {
+    delete turn.provisionalAgentTurn
+    changed = true
+  }
+  if (turn.provisionalRejected === true) {
+    delete turn.provisionalRejected
+    changed = true
+  }
   const time = eventTime(event, ctx)
   if (turn.startedAt === undefined) set('startedAt', time)
   return { changed, turnId: turn.id }
@@ -461,7 +484,8 @@ function ensureAgentTurn(
     const existing = state.turns.find(turn => turn.agentTurn === agentTurn)
     if (existing !== undefined) return { turn: existing, changed: false, created: false, bound: false }
   }
-  const unpinned = state.turns.filter(turn => turn.agentTurn === undefined && turnIsActive(turn))
+  const unpinned = state.turns.filter(turn => turn.agentTurn === undefined && turnIsActive(turn)
+    && turn.provisionalAgentTurn === undefined)
   if (unpinned.length === 1 && agentTurn !== undefined) {
     const turn = unpinned[0] as ProjectionTurn
     turn.agentTurn = agentTurn
@@ -539,6 +563,21 @@ export function applySessionEvent(
         next.currentTurnOpen = true
         changed = true
       }
+      // A freshly announced agent turn can be the prompt this panel just
+      // queued.  Claim it provisionally only when the local candidate is
+      // unambiguous; the later user/message with our rpcId confirms it, while
+      // any other message rolls the claim back without touching the turn.
+      const candidates = next.turns.filter(turn => turn.status === 'queued'
+        && turn.agentTurn === undefined
+        && typeof turn.requestId === 'string'
+        && (turn.provisionalAgentTurn === undefined || turn.provisionalRejected === true))
+      if (candidates.length === 1) {
+        const local = candidates[0] as ProjectionTurn
+        local.provisionalAgentTurn = turnNumber
+        delete local.provisionalRejected
+        local.status = 'running'
+        changed = true
+      }
       if (changed) return { ...base, changed: true }
     }
     return base
@@ -548,6 +587,23 @@ export function applySessionEvent(
     const source = sourceOf(event)
     const kind = sourceKindOf(source)
     const rpcId = rpcIdOf(source)
+    // `turn/start` has no request identity.  If the first substantive message
+    // in the provisionally claimed turn belongs to another request, the claim
+    // was wrong: put the local turn back in the queue before classifying the
+    // event, so the newcomer cannot be folded into it as a steer.
+    if (!isPureContextKind(kind)) {
+      const claimed = effectiveAgentTurn(event, next)
+      if (claimed !== undefined) {
+        const provisional = next.turns.find(turn => turn.provisionalAgentTurn === claimed
+          && turn.provisionalRejected !== true && turn.agentTurn === undefined)
+        const userPrompt = kind === 'user' || kind === 'goal' || rpcId !== undefined
+        if (provisional !== undefined && userPrompt && (rpcId === undefined || rpcId !== provisional.requestId)) {
+          provisional.status = 'queued'
+          provisional.provisionalRejected = true
+          base.changed = true
+        }
+      }
+    }
     const goal = goalRoundOf(event)
     const classification = classifyUserMessage(event, next.turns, effectiveAgentTurn(event, next), next.currentTurnOpen === true)
     const result: ProjectionApplyResult = { ...base, classification }
@@ -558,10 +614,13 @@ export function applySessionEvent(
       if (classification.goal !== undefined || goal !== undefined) {
         // fallthrough to bind with goal identity
       }
-      const bound = bindTurn(next, turn, event, ctx, goal ?? classification.goal, rpcId, effectiveAgentTurn(event, next))
+      const bound = bindTurn(
+        next, turn, event, ctx, goal ?? classification.goal, rpcId,
+        effectiveAgentTurn(event, next) ?? turn.provisionalAgentTurn,
+      )
       return {
         ...result,
-        changed: bound.changed,
+        changed: base.changed === true || bound.changed,
         turnId: bound.turnId,
         ...(bound.removedTurnIds === undefined ? {} : { removedTurnIds: bound.removedTurnIds }),
         ...(bound.steered === true ? { steered: true } : {}),
@@ -730,7 +789,8 @@ export function applySessionEvent(
       const existing = next.turns.find(turn => turn.agentTurn === agentTurn)
       if (existing !== undefined) turnId = existing.id
       else {
-        const unpinned = next.turns.filter(turn => turn.agentTurn === undefined && turnIsActive(turn))
+        const unpinned = next.turns.filter(turn => turn.agentTurn === undefined && turnIsActive(turn)
+          && turn.provisionalAgentTurn === undefined)
         if (unpinned.length === 1) {
           const turn = unpinned[0] as ProjectionTurn
           turn.agentTurn = agentTurn
@@ -747,13 +807,25 @@ export function applySessionEvent(
     let turn: ProjectionTurn | undefined
     let matchedBy = ''
     if (typeof turnNumber === 'number') {
+      // An unconfirmed claim cannot be settled by this ending.  Keep the
+      // local prompt queued and let the ending belong to its real owner.
+      const provisional = next.turns.find(candidate => candidate.provisionalAgentTurn === turnNumber
+        && candidate.provisionalRejected !== true && candidate.agentTurn === undefined)
+      if (provisional !== undefined) {
+        provisional.status = 'queued'
+        provisional.provisionalRejected = true
+        base.changed = true
+      }
+    }
+    if (typeof turnNumber === 'number') {
       turn = next.turns.find(candidate => candidate.agentTurn === turnNumber)
       if (turn !== undefined) matchedBy = 'agentTurn'
     }
     if (turn === undefined) {
       // An opening window can cut the turn/start; attach the ending to the one
       // open unpinned turn when that is unambiguous, never to another turn.
-      const unpinned = next.turns.filter(candidate => candidate.agentTurn === undefined && turnIsActive(candidate))
+      const unpinned = next.turns.filter(candidate => candidate.agentTurn === undefined && turnIsActive(candidate)
+        && candidate.provisionalAgentTurn === undefined)
       if (unpinned.length === 1) {
         turn = unpinned[0]
         if (typeof turnNumber === 'number') turn.agentTurn = turnNumber

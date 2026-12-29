@@ -52,6 +52,113 @@ test('turn/start records the current agent turn and does not create a turn alone
   assert.equal(res.cursor, 0)
 })
 
+test('turn/start provisionally claims the sole queued local prompt while awaiting its message', () => {
+  const local = {
+    id: 'local', task: '派单', status: 'queued', createdAt: at, startedAt: at,
+    requestId: 'rpc-local', origin: 'board',
+  }
+  const started = applySessionEvent({ turns: [local] }, turnStart(0, 4))
+  assert.equal(started.state.turns.length, 1)
+  assert.equal(started.state.turns[0].status, 'running')
+  assert.equal(started.state.turns[0].provisionalAgentTurn, 4)
+  assert.equal(started.state.turns[0].agentTurn, undefined, 'not authoritative until the message confirms')
+  assert.equal(started.state.turns[0].provisionalRejected, undefined)
+  const overlay = projectStatusOverlay(started.state, { known: true, running: true })
+  assert.equal(overlay.runningPlaceholder, false, 'the provisional local turn clears the syncing placeholder')
+
+  const followed = run(started.state, [userMsg(1, 'user', 'rpc-local', '派单')])
+  assert.equal(followed.state.turns.length, 1, 'the matching message binds rather than creating a second turn')
+  assert.equal(followed.state.turns[0].status, 'running')
+  assert.equal(followed.state.turns[0].agentTurn, 4)
+  assert.equal(followed.state.turns[0].provisionalAgentTurn, undefined)
+  assert.equal(followed.state.turns[0].provisionalRejected, undefined)
+  assert.equal(followed.state.turns[0].promptSeq, 1)
+})
+
+test('turn/start does not guess when more than one local prompt is queued', () => {
+  const turns = [
+    { id: 'a', task: 'a', status: 'queued', createdAt: at, requestId: 'rpc-a', origin: 'board' },
+    { id: 'b', task: 'b', status: 'queued', createdAt: at + 1, requestId: 'rpc-b', origin: 'board' },
+  ]
+  const res = applySessionEvent({ turns }, turnStart(0, 2))
+  assert.equal(res.state.turns.every(turn => turn.status === 'queued'), true)
+  assert.equal(res.state.turns.every(turn => turn.provisionalAgentTurn === undefined), true)
+  assert.equal(projectStatusOverlay(res.state, { known: true, running: true }).runningPlaceholder, true)
+})
+
+test('an external user message disproves the provisional claim without corrupting either turn', () => {
+  const local = {
+    id: 'local', task: '本地派单', status: 'queued', createdAt: at,
+    requestId: 'rpc-local', origin: 'board',
+  }
+  const started = applySessionEvent({ turns: [local] }, turnStart(0, 4))
+  const external = applySessionEvent(started.state, userMsg(1, 'user', 'rpc-other', '外部先发的消息'))
+  assert.equal(external.state.turns.length, 2)
+  const mine = external.state.turns.find(turn => turn.id === 'local')
+  const theirs = external.state.turns.find(turn => turn.id !== 'local')
+  assert.equal(mine.status, 'queued')
+  assert.equal(mine.provisionalAgentTurn, 4)
+  assert.equal(mine.provisionalRejected, true)
+  assert.equal(mine.requestId, 'rpc-local')
+  assert.equal(theirs.status, 'running')
+  assert.equal(theirs.requestId, 'rpc-other')
+  assert.equal(theirs.agentTurn, 4)
+  assert.equal(theirs.origin, 'user')
+
+  // The local prompt really starts in the next agent turn; the new start
+  // reclaims it and its own message confirms the identity.
+  const nextStart = applySessionEvent(external.state, turnStart(2, 5))
+  const reclaimed = nextStart.state.turns.find(turn => turn.id === 'local')
+  assert.equal(reclaimed.status, 'running')
+  assert.equal(reclaimed.provisionalAgentTurn, 5)
+  assert.equal(reclaimed.provisionalRejected, undefined)
+  const confirmed = applySessionEvent({ ...nextStart.state, currentTurnOpen: false, currentAgentTurn: undefined }, userMsg(3, 'user', 'rpc-local', '本地派单'))
+  const settledMine = confirmed.state.turns.find(turn => turn.id === 'local')
+  assert.equal(settledMine.agentTurn, 5)
+  assert.equal(settledMine.promptSeq, 3)
+  assert.equal(settledMine.provisionalAgentTurn, undefined)
+})
+
+test('turn/end does not settle an unconfirmed local claim and belongs to the real external turn', () => {
+  const local = {
+    id: 'local', task: '本地派单', status: 'queued', createdAt: at,
+    requestId: 'rpc-local', origin: 'board',
+  }
+  const started = applySessionEvent({ turns: [local] }, turnStart(0, 6))
+  const ended = applySessionEvent(started.state, turnEnd(1, 6))
+  const mine = ended.state.turns.find(turn => turn.id === 'local')
+  assert.equal(mine.status, 'queued')
+  assert.equal(mine.provisionalRejected, true)
+  assert.equal(ended.settledTurnId === 'local', false)
+  const other = ended.state.turns.find(turn => turn.id !== 'local')
+  assert.equal(other.status, 'done')
+  assert.equal(other.agentTurn, 6)
+  assert.equal(other.sourceKind, 'turn-end-without-start')
+})
+
+test('injected context after turn/start leaves the provisional claim waiting for the user message', () => {
+  const local = {
+    id: 'local', task: '派单', status: 'queued', createdAt: at,
+    requestId: 'rpc-local', origin: 'board',
+  }
+  const started = applySessionEvent({ turns: [local] }, turnStart(0, 2))
+  const ctx = applySessionEvent(started.state, userMsg(1, 'time-context', undefined, '当前时间'))
+  assert.equal(ctx.state.turns.length, 1)
+  assert.equal(ctx.state.turns[0].status, 'running')
+  assert.equal(ctx.state.turns[0].provisionalAgentTurn, 2)
+  assert.equal(ctx.state.turns[0].provisionalRejected, undefined)
+  // A non-pure source kind is still injected context while the announced turn
+  // is open; it must neither create a system turn nor reject the local claim.
+  const agentCtx = applySessionEvent(ctx.state, userMsg(2, 'agent', undefined, '项目约定'))
+  assert.equal(agentCtx.state.turns.length, 1)
+  assert.equal(agentCtx.classification?.action, 'context')
+  assert.equal(agentCtx.state.turns[0].provisionalAgentTurn, 2)
+  assert.equal(agentCtx.state.turns[0].provisionalRejected, undefined)
+  const confirmed = applySessionEvent(agentCtx.state, userMsg(3, 'user', 'rpc-local', '派单'))
+  assert.equal(confirmed.state.turns[0].provisionalAgentTurn, undefined)
+  assert.equal(confirmed.state.turns[0].promptSeq, 3)
+})
+
 test('unknown user rpcId outside a turn opens an origin=user turn with full identity', () => {
   const event = userMsg(4, 'user', 'rpc-ext-1', '外部输入的任务')
   const res = applySessionEvent({ turns: [], currentAgentTurn: 2 }, event)

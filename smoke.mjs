@@ -7272,6 +7272,65 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   await waitFor(() => cardByTitle('重载恢复卡')?.getAttribute('data-status') === 'done'
     && cardByTitle('重载恢复卡').textContent.includes('重载后补回的回复'), 'idle reconciliation to recover a late ending', 5000)
 
+  // M12b. A reload can leave the durable cursor already past a running turn's
+  //      earlier process events. Rebuild those rows from the log without
+  //      moving the cursor, then continue folding live events without duplicates.
+  pushRawEvent('s-mirror-rehydrate', 'turn/start', { turn: 1 }, Date.now() - 5000)
+  pushRawEvent('s-mirror-rehydrate', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-rehydrate' }, content: [{ type: 'text', text: '重载前的过程任务' }],
+  }, Date.now() - 4900)
+  pushRawEvent('s-mirror-rehydrate', 'assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'reasoning', text: '先检查工作区状态' }] },
+  }, Date.now() - 4800)
+  pushRawEvent('s-mirror-rehydrate', 'tool/call', {
+    turn: 1, step: 2, callId: 'call-rehydrate-1', name: 'bash',
+    arguments: JSON.stringify({ command: 'git status', description: '检查工作区' }),
+  }, Date.now() - 4700)
+  pushRawEvent('s-mirror-rehydrate', 'tool/result', {
+    turn: 1, step: 2, message: { role: 'tool', isError: false, toolCallId: 'call-rehydrate-1', content: [{ type: 'text', text: 'clean' }] },
+  }, Date.now() - 4600)
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-rehydrate', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '重载过程恢复卡',
+      mode: 'continue', sessionId: 's-mirror-rehydrate', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      sync: { cursor: 4, startSeq: 0 },
+      turns: [{
+        id: 'mirror-rehydrate:1', task: '重载前的过程任务', status: 'running',
+        createdAt: Date.now() - 60_000, startedAt: Date.now() - 60_000, requestId: 'rpc-rehydrate',
+        agentTurn: 1, promptSeq: 1, origin: 'board',
+      }],
+    }],
+  })
+  await flush()
+  const rehydratedCard = () => cardByTitle('重载过程恢复卡')
+  await waitFor(() => rehydratedCard()?.getAttribute('data-status') === 'running'
+    && rehydratedCard().querySelector('.db-live') !== null, 'the active turn and its rebuilt process feed to appear', 5000)
+  await waitFor(() => rehydratedCard().querySelector('.db-live')?.textContent.includes('检查工作区'),
+    'the pre-reload tool row to be reconstructed from durable events', 5000)
+  const rehydratedFeed = rehydratedCard().querySelector('.db-live')
+  expect(rehydratedFeed.querySelectorAll('.db-live-row').length >= 2,
+    'both the earlier reasoning row and the settled tool row should be restored')
+  expect(rehydratedFeed.querySelectorAll('.db-live-row.is-ok').length >= 2,
+    'restored tool rows should retain their settled state')
+  expect(hostThreads().find(row => row.id === 'mirror-rehydrate')?.sync?.cursor === 4,
+    'rebuilding the process feed must not move the durable projection cursor')
+  pushEvent('s-mirror-rehydrate', 'tool/call', {
+    turn: 1, step: 3, callId: 'call-rehydrate-2', name: 'read',
+    arguments: JSON.stringify({ path: 'src/app.ts' }),
+  })
+  await flush()
+  await waitFor(() => rehydratedCard().querySelector('.db-live')?.textContent.includes('src/app.ts'),
+    'live events after reload should append to the rebuilt feed')
+  expect([...rehydratedCard().querySelectorAll('.db-live-row')]
+    .filter(row => row.textContent.includes('运行命令') && row.textContent.includes('检查工作区')).length === 1,
+  'the rebuilt feed and live snapshot must not duplicate a restored tool row')
+  pushEvent('s-mirror-rehydrate', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  publishStatus('s-mirror-rehydrate', undefined, false)
+  await flush()
+  await waitFor(() => rehydratedCard()?.getAttribute('data-status') === 'done',
+    'the rebuilt running turn should still settle normally', 5000)
+
   // M13. A context-only next-step queue item does not block filing a finished
   //      card; the live ensure sees it but the card still files normally.
   let fileContextQueue = false
