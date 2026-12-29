@@ -12323,16 +12323,28 @@ const CSS = `
   max-height: calc(100% - 10px);
   border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, var(--dsw-alias-border-l1));
   border-radius: var(--dsw-radius-md);
-  background: linear-gradient(
+  /* Opaque underlay on purpose: glass/wallpaper themes may make the alias
+     background layers translucent, which lets covered process rows bleed
+     through this overlay. Static neutral tokens are solid RGB. */
+  background-color: var(--dsw-static-neutral-bluish-00, rgb(255, 255, 255));
+  background-image: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, var(--dsw-alias-bg-layer-1)),
-    color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--dsw-alias-bg-layer-1))
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, var(--dsw-static-neutral-bluish-00, rgb(255, 255, 255))),
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--dsw-static-neutral-bluish-00, rgb(255, 255, 255)))
   );
   overflow: hidden;
   box-shadow: 0 2px 8px rgba(0, 0, 0, .18);
   color: var(--dsw-alias-label-secondary);
   font-size: 11.5px;
   line-height: 1.55;
+}
+body[data-ds-dark-theme] .db-live-preview {
+  background-color: var(--dsw-static-neutral-bluish-900, rgb(27, 27, 28));
+  background-image: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, var(--dsw-static-neutral-bluish-900, rgb(27, 27, 28))),
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--dsw-static-neutral-bluish-900, rgb(27, 27, 28)))
+  );
 }
 .db-live-preview-head {
   flex: 0 0 auto;
