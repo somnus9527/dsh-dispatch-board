@@ -1117,6 +1117,8 @@ function interpolate(key, params) {
     running: '运行中', queued: '排队中', done: '已完成', failed: '失败', stopped: '已停止', needsInput: '需要你确认',
     syncing: '同步中', statusUnknown: '状态未知', settlingTurns: '收尾同步中',
     runningSyncing: '运行中 · 正在同步轮次…', historyIncomplete: '历史记录不完整，部分轮次未能取回',
+    livePreview: '实时预览', livePreviewReasoning: '思考', livePreviewText: '输出',
+    livePreviewCollapse: '收起实时预览', livePreviewExpand: '展开实时预览',
     syncInterrupted: '同步中断，最后同步于 {time}', sessionUnavailable: '会话不可用',
     promptUnconfirmed: '发送结果未确认：{message}；已核对会话队列与日志，确认未送达，请重试',
     sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
@@ -7400,6 +7402,20 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   'reasoning and answer text should render as separate preview channels')
   expect(sessionLog('s-stream-preview').length === 2,
     'assistant-stream frames are process-local and must not append durable Session events')
+  await click(streamPreviewNode().querySelector('.db-live-preview-head'))
+  await flush()
+  expect(streamPreviewNode()?.getAttribute('data-collapsed') === 'true'
+    && streamPreviewNode()?.querySelector('.db-live-preview-body') === null
+    && streamPreviewNode()?.textContent.includes('实时预览') === true
+    && streamPreviewNode()?.textContent.includes('先定位同步链路') === false,
+  'collapsing the live preview should hide its body while keeping the tinted header as the reopen affordance')
+  await waitFor(() => hostGlobal().ui?.livePreviewCollapsed === true,
+    'the collapsed preference to persist in the panel UI state', 3000)
+  await click(streamPreviewNode().querySelector('.db-live-preview-head'))
+  await flush()
+  expect(streamPreviewNode()?.getAttribute('data-collapsed') === 'false'
+    && streamPreviewNode()?.querySelector('.db-live-preview-body')?.textContent.includes('先定位同步链路，再看流式帧') === true,
+  'clicking the header again should expand the live preview at its latest content')
 
   // The durable commit clears the preview before the matching end frame.
   pushEvent('s-stream-preview', 'assistant/message', {

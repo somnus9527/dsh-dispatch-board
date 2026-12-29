@@ -539,6 +539,8 @@ interface BoardUi {
   feedLayout: FeedLayout
   /** Process viewport height the user last dragged to; absent until they drag. */
   liveHeight?: number
+  /** Whether the transient live-preview body is folded away; the header stays reachable. */
+  livePreviewCollapsed?: boolean
   /** File viewer geometry the user last dragged to; absent until they drag. */
   viewer?: ViewerPrefs
   /** Whether the board shows the dispatch feed or the todo list. */
@@ -1326,6 +1328,8 @@ const ZH: Dict = {
   livePreview: '实时预览',
   livePreviewReasoning: '思考',
   livePreviewText: '输出',
+  livePreviewCollapse: '收起实时预览',
+  livePreviewExpand: '展开实时预览',
   needsInputHint: '会话在等你处理，点「打开会话」',
   pendingContext: '上文',
   noOutput: '（本轮完成，没有文本输出）',
@@ -2155,6 +2159,8 @@ const EN: Dict = {
   livePreview: 'Live preview',
   livePreviewReasoning: 'Reasoning',
   livePreviewText: 'Output',
+  livePreviewCollapse: 'Collapse live preview',
+  livePreviewExpand: 'Expand live preview',
   needsInputHint: 'The session is waiting for you; open it to answer',
   pendingContext: 'Context',
   noOutput: '(this turn finished with no text output)',
@@ -5816,6 +5822,7 @@ class Board {
       ...(typeof patch?.liveHeight === 'number'
         ? { liveHeight: clampNumber(patch.liveHeight, MIN_LIVE_HEIGHT, MAX_LIVE_HEIGHT, DEFAULT_LIVE_HEIGHT) }
         : {}),
+      ...(patch?.livePreviewCollapsed === true ? { livePreviewCollapsed: true } : {}),
       ...(patch?.viewer && typeof patch.viewer === 'object' ? { viewer: normalizeViewerPrefs(patch.viewer) } : {}),
     }
   }
@@ -5841,7 +5848,7 @@ class Board {
     // A board publication is only worth re-rendering when something a surface
     // reads changed; identical state must not churn the feed. Settings are part
     // of that state: the settings popover reads them through the same snapshot.
-    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.ui.workspaceFilterIds.join(',')}|${this.ui.workspaceTagWidth ?? ''}|${this.ui.workspaceTagOrder?.join(',') ?? ''}|${this.taskFilterNonce}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelCatalogRev}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${JSON.stringify(this.workspaceGit)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
+    const signature = `${this.liveRev}|${this.focus?.threadId ?? ''}/${this.focus?.nonce ?? 0}|${this.replyFold}|${this.repliesFolded ? 1 : 0}|${this.unread}|${this.lastError ?? ''}|${this.storageNotice ?? ''}|${this.toast?.id ?? ''}|${this.returnSessionId ?? ''}|${this.ui.workspaceCollapsed ? 1 : 0}|${this.ui.filedCollapsed ? 1 : 0}|${this.ui.livePreviewCollapsed ? 1 : 0}|${this.ui.feedLayout}|${this.ui.view}|${this.ui.selectedWorkspaceId ?? ''}|${this.ui.workspaceFilterIds.join(',')}|${this.ui.workspaceTagWidth ?? ''}|${this.ui.workspaceTagOrder?.join(',') ?? ''}|${this.taskFilterNonce}|${this.settings.defaultMode}|${this.settings.suggestNewAbove}|${this.settings.maxHandoffChars}|${JSON.stringify(this.settings.openers)}|${this.models?.length ?? -1}|${this.modelCatalogRev}|${this.modelDefault === null ? '' : `${this.modelDefault.provider}/${this.modelDefault.model}/${this.modelDefault.reasoningEffort ?? ''}`}|${this.permissions?.length ?? -1}|${this.permissionDefault}|${this.agents?.length ?? -1}|${this.rootsSupported ? 1 : 0}|${JSON.stringify(this.roots)}|${JSON.stringify(this.workspaceGit)}|${this.todoRev}|${this.todoStorage}|${this.todoError ?? ''}|${this.threads.map(thread => {
       const turn = currentTurn(thread)
       return `${thread.id}:${thread.turns.length}:${turn?.status ?? ''}:${turn?.sessionContinues === undefined ? '' : 'c'}:${turn?.stopRequestedAt ?? ''}:${turn?.goalId ?? ''}:${turn?.goalRound ?? ''}:${thread.pendingKey ?? ''}:${thread.filed ? 1 : 0}:${thread.updatedAt}:${turn?.report?.length ?? 0}:${turn?.error?.length ?? 0}:${thread.turnsTrimmed ?? 0}:${thread.sessionTitle ?? ''}:${thread.turns.reduce((sum, item) => sum + (item.changes?.total ?? 0), 0)}:${thread.syncView?.status ?? ''}:${thread.syncView?.kind ?? ''}:${thread.syncView?.runningPlaceholder ? 1 : 0}:${thread.syncView?.incomplete ? 1 : 0}:${thread.syncView?.interrupted ? 1 : 0}:${thread.syncView?.syncing ? 1 : 0}:${thread.sync?.incomplete ? 1 : 0}:${thread.sync?.cursor ?? ''}`
     }).join(';')}`
@@ -9702,6 +9709,18 @@ class Board {
     return this.ui.liveHeight ?? DEFAULT_LIVE_HEIGHT
   }
 
+  /** Whether live-preview bodies start folded; the clickable header remains. */
+  livePreviewCollapsed(): boolean {
+    return this.ui.livePreviewCollapsed === true
+  }
+
+  /** Fold or unfold every live preview; the choice survives reloads with the panel UI. */
+  toggleLivePreview(): void {
+    this.ui = { ...this.ui, livePreviewCollapsed: this.ui.livePreviewCollapsed !== true }
+    this.emit()
+    this.save()
+  }
+
   /**
    * Remember the process viewport height.
    * @param height - requested height in CSS pixels; clamped to the allowed range.
@@ -12294,17 +12313,89 @@ const CSS = `
   color: var(--dsw-alias-label-secondary);
 }
 .db-live-preview {
-  max-height: 112px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 6px 9px 7px;
-  border-top: 1px solid var(--dsw-alias-border-l1);
+  margin: 6px 8px 5px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, var(--dsw-alias-border-l1));
+  border-radius: var(--dsw-radius-md);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, var(--dsw-alias-bg-layer-1)),
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--dsw-alias-bg-layer-1))
+  );
+  overflow: hidden;
   color: var(--dsw-alias-label-secondary);
   font-size: 11.5px;
   line-height: 1.55;
+}
+.db-live-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 27px;
+  padding: 3px 7px 3px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-live-preview-head:hover {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
+}
+.db-live-preview-head:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}
+.db-live-preview-mark {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary);
+  animation: db-live-pulse 1.2s ease-in-out infinite;
+}
+.db-live-preview-title {
+  flex: none;
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 650;
+  letter-spacing: .02em;
+}
+.db-live-preview-channels {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.db-live-preview-channel {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary) 10%, transparent);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 9.5px;
+  font-weight: 550;
+  line-height: 16px;
+}
+.db-live-preview-channel.is-text {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+.db-live-preview-spacer { flex: 1 1 auto; }
+.db-live-preview-chevron {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  transform: rotate(-90deg);
+  transition: transform .14s ease;
+}
+.db-live-preview-chevron.is-open { transform: rotate(0deg); }
+.db-live-preview-body {
+  max-height: 112px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 1px 9px 8px 10px;
   scrollbar-width: thin;
 }
-.db-live-head + .db-live-preview { border-top: none; padding-top: 7px; }
 .db-live-preview-part {
   display: flex;
   align-items: flex-start;
@@ -12385,6 +12476,8 @@ const CSS = `
 @keyframes db-live-pulse { 50% { opacity: .35 } }
 @media (prefers-reduced-motion: reduce) {
   .db-live-dot.is-running { animation: none; }
+  .db-live-preview-mark { animation: none; }
+  .db-live-preview-chevron { transition: none; }
 }
 .db-live-name {
   flex: none;
@@ -21449,28 +21542,51 @@ function ProcessDiffBlock(props: { diff: ProcessDiff; t: Locale }) {
  * still generating.  It sits between committed process rows and the status
  * line, follows the newest text, and disappears when the attempt settles.
  */
-function StreamPreview(props: { preview: AssistantStreamPreview; t: Locale }) {
-  const { preview, t } = props
+function StreamPreview(props: { preview: AssistantStreamPreview; collapsed: boolean; onToggle: () => void; t: Locale }) {
+  const { preview, collapsed, onToggle, t } = props
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const reasoning = preview.reasoning.trim().length > 0 ? preview.reasoning : ''
   const text = preview.text.trim().length > 0 ? preview.text : ''
   useEffect(() => {
+    if (collapsed) return
     const node = bodyRef.current
     if (node !== null) node.scrollTop = node.scrollHeight
-  }, [preview.reasoning, preview.text, preview.updatedAt])
+  }, [collapsed, preview.reasoning, preview.text, preview.updatedAt])
   if (reasoning === '' && text === '') return null
   return (
-    <div className="db-live-preview" data-db-live-preview aria-label={t('livePreview')} ref={bodyRef}>
-      {reasoning === '' ? null : (
-        <div className="db-live-preview-part is-reasoning">
-          <span className="db-live-preview-tag">{t('livePreviewReasoning')}</span>
-          <span className="db-live-preview-text">{reasoning}</span>
-        </div>
-      )}
-      {text === '' ? null : (
-        <div className="db-live-preview-part is-text">
-          <span className="db-live-preview-tag">{t('livePreviewText')}</span>
-          <span className="db-live-preview-text">{text}</span>
+    <div className={`db-live-preview${collapsed ? ' is-collapsed' : ''}`} data-db-live-preview data-collapsed={collapsed ? 'true' : 'false'}>
+      <button
+        type="button"
+        className="db-live-preview-head"
+        aria-expanded={!collapsed}
+        title={collapsed ? t('livePreviewExpand') : t('livePreviewCollapse')}
+        onClick={onToggle}
+      >
+        <span className="db-live-preview-mark" aria-hidden />
+        <span className="db-live-preview-title">{t('livePreview')}</span>
+        <span className="db-live-preview-channels" aria-hidden>
+          {reasoning === '' ? null : <span className="db-live-preview-channel">{t('livePreviewReasoning')}</span>}
+          {text === '' ? null : <span className="db-live-preview-channel is-text">{t('livePreviewText')}</span>}
+        </span>
+        <span className="db-live-preview-spacer" />
+        <svg className={`db-live-preview-chevron${collapsed ? '' : ' is-open'}`} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+      {collapsed ? null : (
+        <div className="db-live-preview-body" ref={bodyRef}>
+          {reasoning === '' ? null : (
+            <div className="db-live-preview-part is-reasoning">
+              <span className="db-live-preview-tag">{t('livePreviewReasoning')}</span>
+              <span className="db-live-preview-text">{reasoning}</span>
+            </div>
+          )}
+          {text === '' ? null : (
+            <div className="db-live-preview-part is-text">
+              <span className="db-live-preview-tag">{t('livePreviewText')}</span>
+              <span className="db-live-preview-text">{text}</span>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -21767,7 +21883,14 @@ function LiveProcess(props: { rows: ProcessRow[]; preview: AssistantStreamPrevie
           </div>
         </div>
       ) : null}
-      {preview === undefined ? null : <StreamPreview preview={preview} t={t} />}
+      {preview === undefined ? null : (
+        <StreamPreview
+          preview={preview}
+          collapsed={board.livePreviewCollapsed()}
+          onToggle={() => board.toggleLivePreview()}
+          t={t}
+        />
+      )}
       <LiveStatus rows={rows} activityAt={activityAt} anchor={anchor} waiting={waiting} t={t} />
       {rows.length > 0 ? (
         <div
