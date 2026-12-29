@@ -32,6 +32,8 @@ import type { RecoveredOutcome } from './turn-recovery.ts'
 import { goalRoundOf, pickGoalTurn, settleTurnOutcome } from './turn-reconcile.ts'
 import { SessionMirror } from './session-mirror.ts'
 import { ReconcileQueue } from './reconcile-queue.ts'
+import { applyAssistantStreamFrame, previewFromAssistantBaseline } from './assistant-stream-preview.ts'
+import type { AssistantStreamPreview } from './assistant-stream-preview.ts'
 import { projectStatusOverlay, turnIsActive } from './session-projection.ts'
 import type { DisplayStatus, ProjectionApplyResult, StatusOverlay, ThreadSync, TurnOrigin } from './session-projection.ts'
 import { ArenaView } from './arena-view.tsx'
@@ -165,6 +167,8 @@ const MAX_THREADS = 160
 /** Background log reconciliation yields to hot sessions and never fans out unboundedly. */
 const COLD_RECONCILE_CONCURRENCY = 2
 const COLD_RECONCILE_GAP_MS = 40
+/** Repaint cadence for streamed reasoning/text; the protocol may deliver many chunks per second. */
+const STREAM_PREVIEW_REFRESH_MS = 100
 /**
  * Turns kept per card.
  *
@@ -1319,6 +1323,9 @@ const ZH: Dict = {
   liveHidden: '前 {n} 条已省略',
   liveRunningTool: '正在执行 {name} · {elapsed}',
   liveWaiting: '等你回答 · 已等 {elapsed}',
+  livePreview: '实时预览',
+  livePreviewReasoning: '思考',
+  livePreviewText: '输出',
   needsInputHint: '会话在等你处理，点「打开会话」',
   pendingContext: '上文',
   noOutput: '（本轮完成，没有文本输出）',
@@ -2145,6 +2152,9 @@ const EN: Dict = {
   liveHidden: '{n} earlier rows hidden',
   liveRunningTool: 'Running {name} · {elapsed}',
   liveWaiting: 'Waiting for your answer · {elapsed}',
+  livePreview: 'Live preview',
+  livePreviewReasoning: 'Reasoning',
+  livePreviewText: 'Output',
   needsInputHint: 'The session is waiting for you; open it to answer',
   pendingContext: 'Context',
   noOutput: '(this turn finished with no text output)',
@@ -4377,6 +4387,10 @@ class Board {
   private readonly processes = new Map<string, TurnProcess>()
   /** Active turns whose transient process feed has already been rebuilt this mount. */
   private readonly processReplayed = new Set<string>()
+  /** Latest live reasoning/text preview per active turn (`threadId:turnId`), never persisted. */
+  private readonly streamPreviews = new Map<string, AssistantStreamPreview>()
+  /** Coalesces high-frequency preview chunks into one repaint per turn. */
+  private readonly streamPreviewTimers = new Map<string, number>()
   /** Text blocks of active turns by log sequence, folded into the answer at the end. */
   private readonly answerText = new Map<string, Map<number, string>>()
   /** Bumped on every live-process change so `emit` repaints the feed. */
@@ -4517,6 +4531,9 @@ class Board {
       onProcessReplay: (sessionId, thread, turn, events) => {
         this.onProcessReplay(sessionId, thread as Thread, turn as Turn, events)
       },
+      onAssistantStreamBaseline: (sessionId, baseline) => this.onMirrorAssistantBaseline(sessionId, baseline),
+      onAssistantStream: (sessionId, frame) => this.onMirrorAssistantStream(sessionId, frame),
+      onAssistantStreamReset: sessionId => this.onMirrorAssistantReset(sessionId),
       createId: () => newId(),
       labels: () => ({
         turnFailedLabel: this.ctx.locale.bind(NS)('turnFailed'),
@@ -4604,6 +4621,12 @@ class Board {
   ): void {
     if (!event || typeof event.type !== 'string') return
     if (!this.threads.includes(thread) && this.ownerFor(sessionId) !== thread) return
+    // A committed assistant result/stage ending is authoritative: drop the
+    // transient preview immediately so it cannot duplicate the durable row.
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt'
+      || event.type === 'step/end' || event.type === 'turn/end') {
+      this.discardStreamPreviews(thread.id)
+    }
     const silent = info.silent === true
     if (silent) this.suppressEmits += 1
     try {
@@ -4694,6 +4717,119 @@ class Board {
     this.processReplayed.add(key)
     this.liveRev += 1
     this.emit()
+  }
+
+  /** The active turn a process-local assistant attempt belongs to. */
+  private streamTurnOf(thread: Thread, turnNumber: number): Turn | undefined {
+    const exact = thread.turns.find(turn => turn.agentTurn === turnNumber && turnActive(turn))
+    if (exact !== undefined) return exact
+    const live = liveTurn(thread)
+    if (live !== undefined && (live.agentTurn === undefined || live.agentTurn === turnNumber
+      || live.provisionalAgentTurn === turnNumber)) return live
+    return undefined
+  }
+
+  /**
+   * Discard preview state without notifying; callers decide whether one emit
+   * should follow all changes in the same batch.
+   */
+  private discardStreamPreviews(threadId: string, key?: string): boolean {
+    let changed = false
+    if (key !== undefined) {
+      changed = this.streamPreviews.delete(key)
+    } else {
+      const prefix = `${threadId}:`
+      for (const candidate of [...this.streamPreviews.keys()]) {
+        if (!candidate.startsWith(prefix)) continue
+        this.streamPreviews.delete(candidate)
+        changed = true
+      }
+    }
+    const timer = this.streamPreviewTimers.get(threadId)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      this.streamPreviewTimers.delete(threadId)
+      changed = true
+    }
+    return changed
+  }
+
+  /** Repaint preview changes at most once per cadence; terminal cleanup is immediate. */
+  private publishStreamPreviewChange(threadId: string, immediate: boolean): void {
+    if (this.disposed) return
+    this.liveRev += 1
+    if (immediate) {
+      const timer = this.streamPreviewTimers.get(threadId)
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        this.streamPreviewTimers.delete(threadId)
+      }
+      this.emit()
+      return
+    }
+    if (this.streamPreviewTimers.has(threadId)) return
+    const timer = window.setTimeout(() => {
+      this.streamPreviewTimers.delete(threadId)
+      if (!this.disposed) this.emit()
+    }, STREAM_PREVIEW_REFRESH_MS)
+    this.streamPreviewTimers.set(threadId, timer)
+  }
+
+  /**
+   * Fold one process-local assistant frame into the active turn's preview.
+   * It never touches the projection, answer blocks, cursor or ledger.
+   */
+  private onMirrorAssistantStream(sessionId: string, frame: any): void {
+    if (this.disposed || !frame || typeof frame !== 'object') return
+    const thread = this.ownerFor(sessionId)
+    if (thread === undefined) return
+    const now = Date.now()
+    if (frame.type === 'start') {
+      const had = this.discardStreamPreviews(thread.id)
+      const turn = typeof frame.turn === 'number' ? this.streamTurnOf(thread, frame.turn) : undefined
+      const update = applyAssistantStreamFrame(undefined, frame, now)
+      if (turn !== undefined && update.preview !== undefined) {
+        this.streamPreviews.set(this.liveKey(thread, turn), update.preview)
+      }
+      if (had || update.preview !== undefined) this.publishStreamPreviewChange(thread.id, true)
+      return
+    }
+    const prefix = `${thread.id}:`
+    let key: string | undefined
+    let current: AssistantStreamPreview | undefined
+    for (const [candidate, preview] of this.streamPreviews) {
+      if (candidate.startsWith(prefix) && preview.attemptId === frame.attemptId) {
+        key = candidate
+        current = preview
+        break
+      }
+    }
+    if (key === undefined || current === undefined) return
+    const update = applyAssistantStreamFrame(current, frame, now)
+    if (update.preview === undefined) this.streamPreviews.delete(key)
+    if (update.changed) this.publishStreamPreviewChange(thread.id, update.preview === undefined)
+  }
+
+  /** Replace preview state from a reconnect opening snapshot's live baseline. */
+  private onMirrorAssistantBaseline(sessionId: string, baseline: any): void {
+    if (this.disposed) return
+    const thread = this.ownerFor(sessionId)
+    if (thread === undefined) return
+    const had = this.discardStreamPreviews(thread.id)
+    const preview = previewFromAssistantBaseline(baseline, Date.now())
+    const turn = preview === undefined ? undefined : this.streamTurnOf(thread, preview.turn)
+    if (preview !== undefined && turn !== undefined) {
+      this.streamPreviews.set(this.liveKey(thread, turn), preview)
+    }
+    if (had || (preview !== undefined && turn !== undefined)) this.publishStreamPreviewChange(thread.id, true)
+  }
+
+  /** Drop a preview when its follow stream breaks; a reconnect baseline may restore it. */
+  private onMirrorAssistantReset(sessionId: string): void {
+    if (this.disposed) return
+    const thread = this.ownerFor(sessionId)
+    if (thread === undefined) return
+    if (this.discardStreamPreviews(thread.id)) this.publishStreamPreviewChange(thread.id, true)
   }
 
   /** Mirror patch callback: persist cursor/projection, refresh overlay and UI. */
@@ -7670,6 +7806,9 @@ class Board {
     this.bootActiveTurns.clear()
     this.recoveringTurns.clear()
     this.processReplayed.clear()
+    for (const timer of this.streamPreviewTimers.values()) window.clearTimeout(timer)
+    this.streamPreviewTimers.clear()
+    this.streamPreviews.clear()
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer)
     if (this.todoReconcileTimer !== null) window.clearTimeout(this.todoReconcileTimer)
     this.todoReconcileTimer = null
@@ -9630,6 +9769,11 @@ class Board {
         }
   }
 
+  /** Process-local reasoning/text currently streaming for one active turn. */
+  streamPreview(thread: Thread, turn: Turn): AssistantStreamPreview | undefined {
+    return this.streamPreviews.get(this.liveKey(thread, turn))
+  }
+
   /**
    * Prose of a turn that waits on the user, for the card to show with the
    * request.
@@ -9934,6 +10078,7 @@ class Board {
     if (this.processes.delete(key)) this.liveRev += 1
     this.answerText.delete(key)
     this.processReplayed.delete(key)
+    if (this.discardStreamPreviews(thread.id, key)) this.liveRev += 1
   }
 
   /**
@@ -12147,6 +12292,49 @@ const CSS = `
   font-size: 11.5px;
   line-height: 19px;
   color: var(--dsw-alias-label-secondary);
+}
+.db-live-preview {
+  max-height: 112px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 9px 7px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  line-height: 1.55;
+  scrollbar-width: thin;
+}
+.db-live-head + .db-live-preview { border-top: none; padding-top: 7px; }
+.db-live-preview-part {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+.db-live-preview-part + .db-live-preview-part {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--dsw-alias-border-l1);
+}
+.db-live-preview-tag {
+  flex: none;
+  margin-top: 1px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary) 10%, transparent);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+}
+.db-live-preview-part.is-text .db-live-preview-tag {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 13%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+.db-live-preview-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .db-live-now {
   display: flex;
@@ -21257,6 +21445,39 @@ function ProcessDiffBlock(props: { diff: ProcessDiff; t: Locale }) {
 }
 
 /**
+ * Process-local preview of the reasoning/text an active assistant attempt is
+ * still generating.  It sits between committed process rows and the status
+ * line, follows the newest text, and disappears when the attempt settles.
+ */
+function StreamPreview(props: { preview: AssistantStreamPreview; t: Locale }) {
+  const { preview, t } = props
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const reasoning = preview.reasoning.trim().length > 0 ? preview.reasoning : ''
+  const text = preview.text.trim().length > 0 ? preview.text : ''
+  useEffect(() => {
+    const node = bodyRef.current
+    if (node !== null) node.scrollTop = node.scrollHeight
+  }, [preview.reasoning, preview.text, preview.updatedAt])
+  if (reasoning === '' && text === '') return null
+  return (
+    <div className="db-live-preview" data-db-live-preview aria-label={t('livePreview')} ref={bodyRef}>
+      {reasoning === '' ? null : (
+        <div className="db-live-preview-part is-reasoning">
+          <span className="db-live-preview-tag">{t('livePreviewReasoning')}</span>
+          <span className="db-live-preview-text">{reasoning}</span>
+        </div>
+      )}
+      {text === '' ? null : (
+        <div className="db-live-preview-part is-text">
+          <span className="db-live-preview-tag">{t('livePreviewText')}</span>
+          <span className="db-live-preview-text">{text}</span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
  * Live process feed of a running turn.
  *
  * Shows the tool calls as they start and settle plus one line per prose step,
@@ -21274,8 +21495,8 @@ function ProcessDiffBlock(props: { diff: ProcessDiff; t: Locale }) {
  * @param props.thread - card owning the turn, used to read a row's body.
  * @param props.t - locale lookup.
  */
-function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; activityAt?: number; anchor: number; waiting: boolean; thread: Thread; board: Board; t: Locale }) {
-  const { rows, rev, dropped, activityAt, anchor, waiting, thread, board, t } = props
+function LiveProcess(props: { rows: ProcessRow[]; preview: AssistantStreamPreview | undefined; rev: number; dropped: number; activityAt?: number; anchor: number; waiting: boolean; thread: Thread; board: Board; t: Locale }) {
+  const { rows, preview, rev, dropped, activityAt, anchor, waiting, thread, board, t } = props
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const pinnedRef = useRef(true)
   const hoverRef = useRef(false)
@@ -21546,6 +21767,7 @@ function LiveProcess(props: { rows: ProcessRow[]; rev: number; dropped: number; 
           </div>
         </div>
       ) : null}
+      {preview === undefined ? null : <StreamPreview preview={preview} t={t} />}
       <LiveStatus rows={rows} activityAt={activityAt} anchor={anchor} waiting={waiting} t={t} />
       {rows.length > 0 ? (
         <div
@@ -21898,6 +22120,7 @@ function TurnBlock(props: {
   // starts next is presented as running even before its own event lands.
   const shown = shownStatus
   const live = board.processView(thread, turn)
+  const preview = board.streamPreview(thread, turn)
   // The prose a question refers to: the answer proper only exists after
   // `turn/end`, so while the card waits it shows that block above the request.
   const context = pending === undefined ? '' : board.pendingContext(thread, turn)
@@ -21977,7 +22200,7 @@ function TurnBlock(props: {
             readable while the question is open. Without rows the box would be a
             status line under a card that already says it waits. */}
         {turn.report === undefined && (shown === 'running' || (shown === 'needs-input' && live.rows.length > 0))
-          ? <LiveProcess waiting={shown === 'needs-input'} rows={live.rows} rev={live.rev} dropped={live.dropped} anchor={turnAnchor(turn)} {...(live.activityAt === undefined ? {} : { activityAt: live.activityAt })} thread={thread} board={board} t={t} />
+          ? <LiveProcess waiting={shown === 'needs-input'} rows={live.rows} preview={preview} rev={live.rev} dropped={live.dropped} anchor={turnAnchor(turn)} {...(live.activityAt === undefined ? {} : { activityAt: live.activityAt })} thread={thread} board={board} t={t} />
           : null}
 
         {pending !== undefined ? (

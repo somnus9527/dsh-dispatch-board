@@ -35,6 +35,7 @@ export interface MirrorRemote {
   follow(request: {
     address: { kind: 'session'; sessionId: string }
     activate?: true
+    assistantStream?: true
     maxMessages?: number
     turnWindow?: { minMessages: number; minTurns: number }
   }, signal?: AbortSignal): AsyncIterable<any>
@@ -101,6 +102,12 @@ export interface SessionMirrorOptions {
   needsProcessReplay?: (sessionId: string, thread: MirrorThread, turn: ProjectionTurn) => boolean
   /** Receives this active turn's durable events, oldest first, for display-only folding. */
   onProcessReplay?: (sessionId: string, thread: MirrorThread, turn: ProjectionTurn, events: readonly any[]) => void
+  /** Opening/reconnect baseline for the transient assistant text stream. */
+  onAssistantStreamBaseline?: (sessionId: string, baseline: any) => void
+  /** One live start/chunk/end frame of the transient assistant text stream. */
+  onAssistantStream?: (sessionId: string, frame: any) => void
+  /** A dropped stream cannot be trusted to keep showing its last preview. */
+  onAssistantStreamReset?: (sessionId: string) => void
   clock?: MirrorClock
   createId?: () => string
   labels?: () => Partial<ProjectionContext>
@@ -1068,6 +1075,7 @@ export class SessionMirror {
       const stream = this.options.remote.follow({
         address: { kind: 'session', sessionId: rec.sessionId },
         activate: true,
+        assistantStream: true,
         maxMessages: this.options.followTailMessages ?? DEFAULT_FOLLOW_TAIL_MESSAGES,
         turnWindow: this.options.followTurnWindow ?? DEFAULT_FOLLOW_TURN_WINDOW,
       }, token.abort.signal)
@@ -1078,6 +1086,14 @@ export class SessionMirror {
           rec.followError = undefined
           rec.followAttempts = 0
           await this.applySnapshot(rec, frame, token)
+          continue
+        }
+        if (frame?.type === 'assistant-stream' && frame.frame !== undefined) {
+          try {
+            this.options.onAssistantStream?.(rec.sessionId, frame.frame)
+          } catch {
+            // Preview is best effort and must never disturb durable following.
+          }
           continue
         }
         if (frame?.type === 'event' && frame.event !== undefined) {
@@ -1096,6 +1112,11 @@ export class SessionMirror {
       if (rec.follow === token) rec.follow = undefined
       rec.followError = errorMessage(error)
       rec.followReconnecting = true
+      try {
+        this.options.onAssistantStreamReset?.(rec.sessionId)
+      } catch {
+        // Preview cleanup is best effort.
+      }
       this.notifyPatch(rec, this.ownerOf(rec.sessionId), {
         projectionChanged: false,
         cursorChanged: false,
@@ -1123,6 +1144,16 @@ export class SessionMirror {
         if (!this.aliveToken(rec, token)) return
       }
       await this.consumeLiveEvents(rec, events, token)
+    }
+    // The opening baseline is a process-local snapshot of the attempt still
+    // streaming after the durable records above. Apply it after those events
+    // so a committed message clears its preview and an active one replaces it.
+    if (this.aliveToken(rec, token) && frame?.assistantStream !== undefined) {
+      try {
+        this.options.onAssistantStreamBaseline?.(rec.sessionId, frame.assistantStream)
+      } catch {
+        // Preview is best effort.
+      }
     }
   }
 

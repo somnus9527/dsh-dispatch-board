@@ -306,6 +306,10 @@ let stateRunning = false
 // keeps a per-session log and pushes each new event to open followers.
 const sessionLogs = new Map()
 const sessionFollowers = new Map()
+/** Process-local assistant stream listeners, separate from the durable log. */
+const sessionStreamFollowers = new Map()
+/** Optional opening baseline served to the next follow for a session. */
+const sessionStreamBaselines = new Map()
 /** Whether the Host desktop answers the open-path gestures in this run. */
 let desktopCanOpen = true
 const sessionEventSeq = new Map()
@@ -348,6 +352,12 @@ function pushEvent(sessionId, type, data, time = Date.now()) {
 /** Push a raw log event without waking followers (a quiet/dropped stream). */
 function pushRawEvent(sessionId, type, data, time = Date.now()) {
   return appendEvent(sessionId, type, data, time, false)
+}
+
+/** Publish one cursorless assistant-stream frame without writing the durable log. */
+function pushAssistantStream(sessionId, frame) {
+  for (const follower of sessionStreamFollowers.get(sessionId) ?? []) follower(frame)
+  return frame
 }
 
 /** Whether a Session log currently ends inside an open Turn. */
@@ -828,26 +838,37 @@ const ctx = {
           records: snapshotLog.map(event => ({ type: 'event', event })),
           hasMore: false,
           projections: {},
+          ...(request?.assistantStream === true
+            ? { assistantStream: sessionStreamBaselines.get(sessionId) ?? { revision: 0 } }
+            : {}),
         }
         const backlog = []
-        const follower = event => backlog.push(event)
+        const follower = event => backlog.push({ type: 'event', event })
+        const streamFollower = frame => backlog.push({ type: 'assistant-stream', frame })
         let followers = sessionFollowers.get(sessionId)
         if (!followers) {
           followers = new Set()
           sessionFollowers.set(sessionId, followers)
         }
         followers.add(follower)
+        let streams = sessionStreamFollowers.get(sessionId)
+        if (!streams) {
+          streams = new Set()
+          sessionStreamFollowers.set(sessionId, streams)
+        }
+        streams.add(streamFollower)
         try {
           for (;;) {
             if (signal?.aborted) return
             if (backlog.length > 0) {
-              yield { type: 'event', event: backlog.shift() }
+              yield backlog.shift()
               continue
             }
             await new Promise(resolve => setTimeout(resolve, 5))
           }
         } finally {
           followers.delete(follower)
+          streams.delete(streamFollower)
         }
       },
       // The handoff brief is built from these events: two asks, a reply, and
@@ -7330,6 +7351,97 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   await flush()
   await waitFor(() => rehydratedCard()?.getAttribute('data-status') === 'done',
     'the rebuilt running turn should still settle normally', 5000)
+
+  // M12c. Process-local reasoning/text deltas preview inside the running card
+  //      without writing the ledger or changing the projection. A committed
+  //      assistant/message retires the preview and shows only authoritative rows.
+  pushRawEvent('s-stream-preview', 'turn/start', { turn: 1 }, Date.now() - 5000)
+  pushRawEvent('s-stream-preview', 'user/message', {
+    role: 'user', source: { kind: 'user', rpcId: 'rpc-stream-preview' }, content: [{ type: 'text', text: '看实时流' }],
+  }, Date.now() - 4900)
+  await mountAt({
+    ...baseSeed,
+    threads: [{
+      id: 'mirror-stream-preview', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '流式预览卡',
+      mode: 'continue', sessionId: 's-stream-preview', createdAt: Date.now() - 60_000, updatedAt: Date.now() - 30_000,
+      sync: { cursor: 1, startSeq: 0 },
+      turns: [{
+        id: 'mirror-stream-preview:1', task: '看实时流', status: 'running',
+        createdAt: Date.now() - 60_000, startedAt: Date.now() - 60_000, requestId: 'rpc-stream-preview',
+        agentTurn: 1, promptSeq: 1, origin: 'board',
+      }],
+    }],
+  })
+  await flush()
+  const streamCard = () => cardByTitle('流式预览卡')
+  await waitFor(() => streamCard()?.getAttribute('data-status') === 'running' && streamCard().querySelector('.db-live') !== null,
+    'the streaming preview turn to start following', 5000)
+  pushAssistantStream('s-stream-preview', {
+    type: 'start', attemptId: 'attempt-preview-1', revision: 1, turn: 1, step: 1,
+  })
+  pushAssistantStream('s-stream-preview', {
+    type: 'chunk', attemptId: 'attempt-preview-1', revision: 2, index: 0, time: Date.now(),
+    chunk: { type: 'reasoning-delta', index: 0, text: '先定位同步链路' },
+  })
+  pushAssistantStream('s-stream-preview', {
+    type: 'chunk', attemptId: 'attempt-preview-1', revision: 3, index: 1, time: Date.now(),
+    chunk: { type: 'reasoning-delta', index: 0, text: '，再看流式帧' },
+  })
+  pushAssistantStream('s-stream-preview', {
+    type: 'chunk', attemptId: 'attempt-preview-1', revision: 4, index: 2, time: Date.now(),
+    chunk: { type: 'text-delta', index: 1, text: '正在生成结论' },
+  })
+  await flush()
+  await waitFor(() => streamCard().querySelector('.db-live-preview')?.textContent.includes('先定位同步链路，再看流式帧') === true,
+    'reasoning deltas to appear in the transient preview', 4000)
+  const streamPreviewNode = () => streamCard().querySelector('.db-live-preview')
+  expect(streamPreviewNode().querySelector('.is-reasoning .db-live-preview-text')?.textContent === '先定位同步链路，再看流式帧'
+    && streamPreviewNode().querySelector('.is-text .db-live-preview-text')?.textContent === '正在生成结论',
+  'reasoning and answer text should render as separate preview channels')
+  expect(sessionLog('s-stream-preview').length === 2,
+    'assistant-stream frames are process-local and must not append durable Session events')
+
+  // The durable commit clears the preview before the matching end frame.
+  pushEvent('s-stream-preview', 'assistant/message', {
+    turn: 1, step: 1, message: {
+      role: 'assistant',
+      content: [{ type: 'reasoning', text: '先定位同步链路，再看流式帧' }, { type: 'text', text: '正式答复已提交' }],
+    },
+  })
+  await flush()
+  await waitFor(() => streamCard().querySelector('.db-live-preview') === null
+    && streamCard().querySelector('.db-live')?.textContent.includes('正式答复已提交') === true,
+  'the committed assistant row to replace the transient preview', 4000)
+  expect(streamCard().querySelector('.db-live')?.textContent.includes('正在生成结论') === false,
+    'stale preview text must not remain beside the authoritative committed row')
+  pushAssistantStream('s-stream-preview', {
+    type: 'end', attemptId: 'attempt-preview-1', revision: 5, index: 3,
+    outcome: { kind: 'committed', eventType: 'assistant/message', seq: 2 },
+  })
+
+  // A second step can stream again; an abandoned end removes only its preview
+  // while the turn keeps running.
+  pushAssistantStream('s-stream-preview', {
+    type: 'start', attemptId: 'attempt-preview-2', revision: 6, turn: 1, step: 2,
+  })
+  pushAssistantStream('s-stream-preview', {
+    type: 'chunk', attemptId: 'attempt-preview-2', revision: 7, index: 0, time: Date.now(),
+    chunk: { type: 'text-delta', index: 0, text: '第二个步骤的实时输出' },
+  })
+  await flush()
+  await waitFor(() => streamPreviewNode()?.textContent.includes('第二个步骤的实时输出') === true,
+    'a later step to show its own transient preview', 4000)
+  pushAssistantStream('s-stream-preview', {
+    type: 'end', attemptId: 'attempt-preview-2', revision: 8, index: 1, outcome: { kind: 'abandoned' },
+  })
+  await flush()
+  await waitFor(() => streamPreviewNode() === null && streamCard()?.getAttribute('data-status') === 'running',
+    'an abandoned attempt to clear its preview without ending the turn', 4000)
+  pushEvent('s-stream-preview', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  publishStatus('s-stream-preview', undefined, false)
+  await flush()
+  await waitFor(() => streamCard()?.getAttribute('data-status') === 'done',
+    'the preview turn to settle normally', 5000)
 
   // M13. A context-only next-step queue item does not block filing a finished
   //      card; the live ensure sees it but the card still files normally.

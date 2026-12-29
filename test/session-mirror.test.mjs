@@ -318,6 +318,53 @@ test('fresh mount replays an active turn from its prompt without moving the dura
   mirror.dispose()
 })
 
+test('follow opts into assistant-stream, forwards its baseline first, then live frames, and resets on drop', async () => {
+  const log = [start(0, 2), user(1, 'rpc-live', '看实时输出')]
+  const remote = makeRemote(log)
+  remote.setRunning(true)
+  const thread = makeThread('s-stream', [
+    { id: 't-live', task: '看实时输出', status: 'running', createdAt: at, requestId: 'rpc-live', agentTurn: 2, promptSeq: 1, origin: 'board' },
+  ], { sync: { cursor: 1, startSeq: 0 } })
+  const requests = []
+  const seen = []
+  const baseline = {
+    revision: 7,
+    activeAttempt: {
+      attemptId: 'attempt-live', turn: 2, step: 3, nextIndex: 1, startedAfterSeq: 1,
+      stream: [{ type: 'reasoning-chunks', time0: at, index: 0, dt: [], texts: ['已有思考'] }],
+    },
+  }
+  remote.follow = async function* (request, signal) {
+    requests.push(request)
+    yield {
+      type: 'snapshot', cursor: 1, records: log.map(event => ({ type: 'event', event })),
+      hasMore: false, projections: {}, assistantStream: baseline,
+    }
+    yield { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'attempt-live', revision: 8, index: 1, time: at + 10, chunk: { type: 'text-delta', text: '开始回答' } } }
+    yield { type: 'assistant-stream', frame: { type: 'end', attemptId: 'attempt-live', revision: 9, index: 2, outcome: { kind: 'abandoned' } } }
+    await tick(20)
+    if (signal?.aborted) return
+  }
+  const { mirror } = makeMirror(remote, thread, {
+    options: {
+      pageSize: 50,
+      onAssistantStreamBaseline: (_id, value) => seen.push(['baseline', value.revision]),
+      onAssistantStream: (_id, frame) => seen.push(['frame', frame.type, frame.index ?? null]),
+      onAssistantStreamReset: () => seen.push(['reset']),
+    },
+  })
+  await mirror.reconcileSession('s-stream')
+  await tick(80)
+  assert.equal(requests.length >= 1, true)
+  assert.equal(requests.every(request => request.assistantStream === true), true,
+    'every follow opening must opt into process-local assistant frames')
+  assert.deepEqual(seen.slice(0, 4), [['baseline', 7], ['frame', 'chunk', 1], ['frame', 'end', 2], ['reset']],
+    'baseline follows the durable snapshot, then live frames arrive in order and a stream drop clears the preview')
+  assert.equal(thread.turns.length, 1, 'preview frames never alter the durable turn projection')
+  assert.equal(thread.sync.cursor, 1)
+  mirror.dispose()
+})
+
 test('stream drop does not mark a running turn failed and reconnect catches up the durable log', async () => {
   const log = [start(0, 1), user(1, 'rpc-1', '长任务')]
   const remote = makeRemote(log)
