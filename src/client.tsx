@@ -12240,7 +12240,7 @@ const CSS = `
 }
 .db-live-title { font-weight: 600; letter-spacing: .02em; }
 .db-live-hidden { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size: 10.5px; }
-.db-live-scroll { display: flex; align-items: stretch; }
+.db-live-scroll { position: relative; display: flex; align-items: stretch; }
 .db-live-body {
   flex: 1 1 auto;
   min-width: 0;
@@ -12313,7 +12313,14 @@ const CSS = `
   color: var(--dsw-alias-label-secondary);
 }
 .db-live-preview {
-  margin: 6px 8px 5px;
+  position: absolute;
+  z-index: 2;
+  left: 8px;
+  right: 31px;
+  bottom: 5px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100% - 10px);
   border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, var(--dsw-alias-border-l1));
   border-radius: var(--dsw-radius-md);
   background: linear-gradient(
@@ -12322,11 +12329,13 @@ const CSS = `
     color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--dsw-alias-bg-layer-1))
   );
   overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .18);
   color: var(--dsw-alias-label-secondary);
   font-size: 11.5px;
   line-height: 1.55;
 }
 .db-live-preview-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -12390,6 +12399,8 @@ const CSS = `
 }
 .db-live-preview-chevron.is-open { transform: rotate(0deg); }
 .db-live-preview-body {
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 112px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -21751,8 +21762,9 @@ function LiveProcess(props: { rows: ProcessRow[]; preview: AssistantStreamPrevie
         <span className="db-live-title">{t('liveTitle')}</span>
         {dropped > 0 ? <span className="db-live-hidden">{t('liveHidden', { n: dropped })}</span> : null}
       </div>
-      {rows.length > 0 ? (
-        <div className="db-live-scroll">
+      {/* The stage exists for the whole running turn, so rows and the live
+          preview appearing or disappearing never change the card's height. */}
+      <div className="db-live-scroll">
           <div
             className="db-live-body"
             style={{ height }}
@@ -21881,19 +21893,17 @@ function LiveProcess(props: { rows: ProcessRow[]; preview: AssistantStreamPrevie
               </svg>
             </button>
           </div>
-        </div>
-      ) : null}
-      {preview === undefined ? null : (
-        <StreamPreview
-          preview={preview}
-          collapsed={board.livePreviewCollapsed()}
-          onToggle={() => board.toggleLivePreview()}
-          t={t}
-        />
-      )}
+        {preview === undefined ? null : (
+          <StreamPreview
+            preview={preview}
+            collapsed={board.livePreviewCollapsed()}
+            onToggle={() => board.toggleLivePreview()}
+            t={t}
+          />
+        )}
+      </div>
       <LiveStatus rows={rows} activityAt={activityAt} anchor={anchor} waiting={waiting} t={t} />
-      {rows.length > 0 ? (
-        <div
+      <div
           className="db-live-resize"
           role="separator"
           aria-orientation="horizontal"
@@ -21913,7 +21923,6 @@ function LiveProcess(props: { rows: ProcessRow[]; preview: AssistantStreamPrevie
             board.setLiveHeight(next)
           }}
         />
-      ) : null}
     </div>
   )
 }

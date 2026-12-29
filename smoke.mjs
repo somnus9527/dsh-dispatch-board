@@ -7378,6 +7378,12 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   const streamCard = () => cardByTitle('流式预览卡')
   await waitFor(() => streamCard()?.getAttribute('data-status') === 'running' && streamCard().querySelector('.db-live') !== null,
     'the streaming preview turn to start following', 5000)
+  const streamStage = streamCard().querySelector('.db-live-scroll')
+  expect(streamStage !== null
+    && streamStage.querySelector('.db-live-body') !== null
+    && streamCard().querySelector('.db-live-resize') !== null
+    && streamStage.querySelectorAll('.db-live-row').length === 0,
+  'a running turn should already own its fixed-height stage before any row or preview exists')
   pushAssistantStream('s-stream-preview', {
     type: 'start', attemptId: 'attempt-preview-1', revision: 1, turn: 1, step: 1,
   })
@@ -7397,6 +7403,10 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   await waitFor(() => streamCard().querySelector('.db-live-preview')?.textContent.includes('先定位同步链路，再看流式帧') === true,
     'reasoning deltas to appear in the transient preview', 4000)
   const streamPreviewNode = () => streamCard().querySelector('.db-live-preview')
+  expect(streamPreviewNode()?.parentElement === streamStage
+    && streamCard().querySelector('.db-live-scroll') === streamStage
+    && window.getComputedStyle(streamPreviewNode()).position === 'absolute',
+  'the live preview should overlay the existing stage instead of adding flow height to the card')
   expect(streamPreviewNode().querySelector('.is-reasoning .db-live-preview-text')?.textContent === '先定位同步链路，再看流式帧'
     && streamPreviewNode().querySelector('.is-text .db-live-preview-text')?.textContent === '正在生成结论',
   'reasoning and answer text should render as separate preview channels')
@@ -7430,6 +7440,9 @@ expect(document.querySelector('[data-db="arena-error"]') === null,
   'the committed assistant row to replace the transient preview', 4000)
   expect(streamCard().querySelector('.db-live')?.textContent.includes('正在生成结论') === false,
     'stale preview text must not remain beside the authoritative committed row')
+  expect(streamCard().querySelector('.db-live-scroll') === streamStage
+    && streamStage.querySelector('.db-live-body') !== null,
+  'clearing the preview should reveal the same fixed stage without changing the card structure')
   pushAssistantStream('s-stream-preview', {
     type: 'end', attemptId: 'attempt-preview-1', revision: 5, index: 3,
     outcome: { kind: 'committed', eventType: 'assistant/message', seq: 2 },
