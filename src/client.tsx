@@ -792,6 +792,8 @@ interface AgentChoice {
   id: string
   name: string
   description?: string
+  /** A shipped preset that published no name; its copy comes from the panel dictionaries. */
+  builtin?: boolean
   /** The preset the Host applies when none is named; marked in the list. */
   isDefault?: boolean
 }
@@ -1098,9 +1100,33 @@ function normalizeOpeners(raw: any): Openers {
 
 type Dict = Record<string, string>
 
+const BUILTIN_AGENT_KEYS: Readonly<Record<string, { name: string; description: string }>> = {
+  standard: { name: 'agent.standard', description: 'agent.standard.description' },
+  chat: { name: 'agent.chat', description: 'agent.chat.description' },
+  ptc: { name: 'agent.ptc', description: 'agent.ptc.description' },
+  minimal: { name: 'agent.minimal', description: 'agent.minimal.description' },
+  cordis: { name: 'agent.cordis', description: 'agent.cordis.description' },
+}
+
 function presetName(t: Locale, kind: 'agent' | 'permission', id: string, name = id): string {
   const key = `${kind}.${id}`
   return (name === id || name.trim() === '') && Object.hasOwn(ZH, key) ? t(key) : name || id
+}
+
+/**
+ * Resolve one Agent preset's name and description for display.
+ *
+ * Shipped presets publish no name, so the panel supplies both strings from
+ * its dictionaries. A preset that named itself owns its metadata and is never
+ * overwritten by built-in copy.
+ */
+function agentPresetText(t: Locale, preset: AgentChoice): { name: string; description?: string } {
+  const keys = preset.builtin === true ? BUILTIN_AGENT_KEYS[preset.id] : undefined
+  if (keys !== undefined) return { name: t(keys.name), description: t(keys.description) }
+  return {
+    name: preset.name || preset.id,
+    ...(typeof preset.description === 'string' && preset.description.length > 0 ? { description: preset.description } : {}),
+  }
 }
 
 const ZH: Dict = {
@@ -1648,9 +1674,15 @@ const ZH: Dict = {
   'permission.danger-full-access': '完全权限',
   'permission.auto': '自动审查（无沙箱）',
   'agent.standard': '标准模式',
+  'agent.chat': '聊天模式',
   'agent.ptc': 'PTC 程序化工具调用',
   'agent.minimal': '极简模式',
   'agent.cordis': '创造模式（Cordis）',
+  'agent.standard.description': '处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。',
+  'agent.chat.description': '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
+  'agent.ptc.description': '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
+  'agent.minimal.description': 'Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。',
+  'agent.cordis.description': '用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。',
   permissionPick: '权限等级',
   permissionUnavailable: '当前部署没有可用的权限命令，无法切换权限',
   permissionUnknown: '未知权限预设「{name}」',
@@ -2464,9 +2496,15 @@ const EN: Dict = {
   'permission.danger-full-access': 'Full access',
   'permission.auto': 'Auto review (no sandbox)',
   'agent.standard': 'Standard mode',
+  'agent.chat': 'Chat mode',
   'agent.ptc': 'PTC tool calling',
   'agent.minimal': 'Minimal mode',
   'agent.cordis': 'Creator mode (Cordis)',
+  'agent.standard.description': 'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.',
+  'agent.chat.description': 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
+  'agent.ptc.description': 'Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results.',
+  'agent.minimal.description': 'The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance.',
+  'agent.cordis.description': 'Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.',
   permissionPick: 'Permission',
   permissionUnavailable: 'This deployment has no permission command available',
   permissionUnknown: 'Unknown permission preset "{name}"',
@@ -6701,12 +6739,17 @@ class Board {
       // note that the deployment offers no alternatives.
       this.agents = presets
         .filter(preset => preset && typeof preset.id === 'string' && preset.id.length > 0 && preset.broken === undefined)
-        .map(preset => ({
-          id: preset.id,
-          name: String(preset.name ?? preset.id),
-          ...(typeof preset.description === 'string' && preset.description.length > 0 ? { description: preset.description } : {}),
-          ...(preset.isDefault === true ? { isDefault: true } : {}),
-        }))
+        .map(preset => {
+          const named = typeof preset.name === 'string' && preset.name.trim().length > 0
+          const builtin = !named && Object.hasOwn(BUILTIN_AGENT_KEYS, preset.id)
+          return {
+            id: preset.id,
+            name: named ? preset.name : preset.id,
+            ...(typeof preset.description === 'string' && preset.description.length > 0 ? { description: preset.description } : {}),
+            ...(builtin ? { builtin: true } : {}),
+            ...(preset.isDefault === true ? { isDefault: true } : {}),
+          }
+        })
       this.emit()
     } catch {
       this.agents = null
@@ -17433,11 +17476,14 @@ function AgentPicker(props: {
   const defaultPreset = list.find(item => item.isDefault === true)
   const currentPreset = current === null ? undefined : list.find(item => item.id === current)
   const activePreset = enabled ? picked ?? defaultPreset : currentPreset
-  const shown = activePreset !== undefined ? presetName(t, 'agent', activePreset.id, activePreset.name)
+  const pickedText = picked === undefined ? undefined : agentPresetText(t, picked)
+  const activeText = activePreset === undefined ? undefined : agentPresetText(t, activePreset)
+  const currentText = currentPreset === undefined ? undefined : agentPresetText(t, currentPreset)
+  const shown = activeText !== undefined ? activeText.name
     : enabled ? t('agentDefault') : current === null ? t('agentFollowSession') : presetName(t, 'agent', current)
   const hint = enabled
-    ? (picked === undefined ? t('agentDefaultHint') : picked.description ?? picked.name)
-    : (currentPreset?.description ?? t('agentFollowHint'))
+    ? (pickedText === undefined ? t('agentDefaultHint') : pickedText.description ?? pickedText.name)
+    : (currentText?.description ?? t('agentFollowHint'))
   return (
     <ControlPicker
       t={t}
@@ -17460,13 +17506,14 @@ function AgentPicker(props: {
             // The default preset is what an unnamed dispatch runs: selecting it
             // submits no preset instead of naming the same composition twice.
             const fallback = item.isDefault === true
+            const text = agentPresetText(t, item)
             return (
               <PickerOption
                 key={item.id}
                 active={fallback ? value === '' || value === item.id : item.id === value}
-                title={presetName(t, 'agent', item.id, item.name)}
+                title={text.name}
                 meta={fallback ? t('agentDefaultMeta') : undefined}
-                {...(item.description === undefined ? {} : { description: item.description })}
+                {...(text.description === undefined ? {} : { description: text.description })}
                 onPick={() => { onChange(fallback ? '' : item.id); close() }}
               />
             )
@@ -20024,9 +20071,12 @@ function ThreadCard(props: {
   // rather than offering a control. The Session's own record wins; the thread's
   // copies it for a card whose Session list entry has not arrived yet.
   const agentPresetId = (thread.sessionId ? agentPresetOf(sessions, thread.sessionId) : null) ?? thread.agentPreset
+  const agentPresetItem = agents?.find(item => item.id === agentPresetId)
   const agentPresetName = agentPresetId === undefined
     ? ''
-    : presetName(t, 'agent', agentPresetId, agents?.find(item => item.id === agentPresetId)?.name)
+    : agentPresetItem !== undefined
+      ? agentPresetText(t, agentPresetItem).name
+      : presetName(t, 'agent', agentPresetId)
   const replyCurrent = effectiveSelectionOf(sessions, thread.sessionId, modelDefault)
   const replyPermissionCurrent = permissionOf(sessions, thread.sessionId)
   // Only the thread that owns its Session's request renders answer controls; a
@@ -26094,7 +26144,7 @@ function TodoDialog(props: {
   const agentOptions = agents ?? []
   const selectedAgent = agentOptions.find(item => item.id === agent)
   const agentValue = selectedAgent !== undefined
-    ? presetName(t, 'agent', selectedAgent.id, selectedAgent.name)
+    ? agentPresetText(t, selectedAgent).name
     : agent.length > 0 ? `${agent}（${t('todoOptionUnavailable')}）` : t('todoDefault')
   const missingAgent = agent.length > 0 && selectedAgent === undefined
   const permissionOptions = permissions ?? []
@@ -26532,17 +26582,20 @@ function TodoDialog(props: {
               {close => (
                 <div className="db-popup-list">
                   <PickerOption active={agent === ''} title={t('todoDefault')} value="" onPick={() => { setAgent(''); close() }} />
-                  {agentOptions.map(item => (
-                    <PickerOption
-                      key={item.id}
-                      active={item.id === agent}
-                      title={presetName(t, 'agent', item.id, item.name)}
-                      description={item.description}
-                      meta={item.isDefault === true ? t('todoDefaultMark') : undefined}
-                      value={item.id}
-                      onPick={() => { setAgent(item.id); close() }}
-                    />
-                  ))}
+                  {agentOptions.map(item => {
+                    const text = agentPresetText(t, item)
+                    return (
+                      <PickerOption
+                        key={item.id}
+                        active={item.id === agent}
+                        title={text.name}
+                        {...(text.description === undefined ? {} : { description: text.description })}
+                        meta={item.isDefault === true ? t('todoDefaultMark') : undefined}
+                        value={item.id}
+                        onPick={() => { setAgent(item.id); close() }}
+                      />
+                    )
+                  })}
                   {missingAgent ? (
                     <PickerOption active title={`${agent}（${t('todoOptionUnavailable')}）`} value={agent} onPick={close} />
                   ) : null}

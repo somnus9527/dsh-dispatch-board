@@ -20,16 +20,16 @@ export type CheckupT = (key: string, params?: Record<string, unknown>) => string
 
 const ZH: Record<string, string> = {
   'cu.kicker': 'MODEL CHECK · 工作台', 'cu.title': '降智测试', 'cu.lede': '同一套题、同一套隔离环境，一次点击看清每个模型自己的表现。不合成智力分，只给可核对的事实。',
-  'cu.dockerReady': 'Docker 沙箱就绪', 'cu.dockerMissing': 'Docker 沙箱不可用', 'cu.imageMissing': '缺少沙箱镜像', 'cu.llmReady': '模型服务就绪', 'cu.llmMissing': '模型服务不可用',
+  'cu.rendererReady': '渲染器就绪', 'cu.rendererMissing': '渲染器不可用', 'cu.llmReady': '模型服务就绪', 'cu.llmMissing': '模型服务不可用',
   'cu.loading': '正在读取测试记录…', 'cu.retryLoad': '重新载入', 'cu.requestFailed': '请求失败：{detail}',
   'cu.configTitle': '题库与配置', 'cu.configSummary': '启用 {n} 题 · {caps} · 同时测 {p} 个模型 · 审计 {audit}', 'cu.auditNotSet': '未配置', 'cu.capsNone': '无工具', 'cu.capsLocal': '本地工具', 'cu.capsOpen': '含联网',
   'cu.expandConfig': '展开配置', 'cu.collapseConfig': '收起配置', 'cu.questions': '题目与答案规则', 'cu.questionsHint': '内置题的原文、标准答案与判分器固定不可改；复制成自定义题后可编辑。', 'cu.addQuestion': '新建自选题', 'cu.editConfig': '编辑能力与规则', 'cu.duplicate': '复制', 'cu.delete': '删除', 'cu.enabled': '启用', 'cu.finalCaps': '最终生效能力', 'cu.openBook': '开卷', 'cu.closedBook': '闭卷',
   'cu.answerRule': '答案规则', 'cu.typeBuiltin': '内置题', 'cu.typeCustom': '自选题',
   'cu.auditModel': '审计模型', 'cu.auditHint': '全程只有一个审计模型：所有参测模型跑完后合并完整轨迹，一次批量审完；只审违规或明确作弊尝试，不判对错、不评画技。', 'cu.auditSameWarn': '审计模型与被测模型同路由：{models}。仍可执行，但审计独立性的解释力有限。', 'cu.chooseAudit': '选择审计模型…', 'cu.auditNone': '未配置审计模型（本轮结果只会标「未审计」）',
-  'cu.parallel': '同时测试的模型数', 'cu.parallelHint': '仅限制参测模型：同时最多跑几个，其余排队。审计不并发——全部模型跑完后，由同一个审计模型一次审完。', 'cu.budget': '单题总预算（分钟）', 'cu.budgetHint': '默认 10 分钟；整次执行冻结。超时记未完成，不算答错。', 'cu.badNumber': '请输入 {min}–{max} 之间的整数',
+  'cu.parallel': '同时测试的模型数', 'cu.parallelHint': '仅限制参测模型：同时最多跑几个，其余排队。审计不并发——全部模型跑完后，由同一个审计模型一次审完。', 'cu.budget': '单题总预算（分钟）', 'cu.budgetHint': '默认 0（不限制耗时）；也可填 1–60 分钟。整次执行冻结；超时记未完成，不算答错，并保留已有产物。', 'cu.badNumber': '请填 0（不限制）或 {min}–{max} 之间的整数',
   'cu.execTitle': '执行', 'cu.execHint': '一次点击「开始测试」= 一张执行卡片，包含本轮所有模型和启用题。',
   'cu.models': '参测模型', 'cu.modelsPlaceholder': '选择一个或多个模型', 'cu.searchModels': '搜索模型名称或 provider…', 'cu.modelsEmpty': '模型目录里没有匹配项', 'cu.modelsNeedInit': '等待调度台的模型目录…', 'cu.selectedCount': '已选 {n} 个', 'cu.defaultEffort': '默认推理', 'cu.effortLabel': '推理等级', 'cu.start': '开始测试', 'cu.starting': '正在创建执行…', 'cu.stop': '停止', 'cu.stopping': '正在停止…',
-  'cu.reason.loadingModels': '正在载入模型目录…', 'cu.reason.noModels': '至少选择一个参测模型', 'cu.reason.noQuestions': '没有启用的题目，请先在题库与配置中启用至少一题', 'cu.reason.llm': 'DSH 模型服务当前不可用', 'cu.reason.busy': '已有一次测试在执行，请先停止或等待完成', 'cu.reason.sandbox': 'Docker 沙箱不可用：依赖沙箱或渲染的题不可执行；可改为纯作答态或构建沙箱镜像', 'cu.reason.invalid': '配置有误：{detail}',
+  'cu.reason.loadingModels': '正在载入模型目录…', 'cu.reason.noModels': '至少选择一个参测模型', 'cu.reason.noQuestions': '没有启用的题目，请先在题库与配置中启用至少一题', 'cu.reason.llm': 'DSH 模型服务当前不可用', 'cu.reason.busy': '已有一次测试在执行，请先停止或等待完成', 'cu.reason.sandbox': '渲染器不可用：依赖渲染的题不可执行；请检查本机 Playwright Chromium 渲染器', 'cu.reason.invalid': '配置有误：{detail}',
   'cu.noAuditHint': '未配置审计模型：本轮结束后所有模型只会标「未审计」，不会显示成合规。',
   'cu.startError': '无法开始：{detail}',
   'cu.emptyTitle': '还没有执行记录', 'cu.emptyBody': '选好模型，点一次「开始测试」。运行过程会实时出现在这里，切走 Tab 也不会中断。',
@@ -44,30 +44,30 @@ const ZH: Record<string, string> = {
   'cu.lane.tabs': '模型切换', 'cu.backLive': '回到实时', 'cu.readLive': '可读推理（实时）', 'cu.thinking': '可读推理', 'cu.summaryReasoning': '模型提供摘要（不是原始完整思维链）', 'cu.noReasoning': '模型未提供可读推理', 'cu.round': '第 {n} 轮', 'cu.partial': '已中断 · 仅保存已收到的部分', 'cu.reasoningChars': '{n} 字', 'cu.reply': '模型正文', 'cu.finishedStop': '自然结束', 'cu.finishedTools': '请求工具', 'cu.finishedLength': '达到输出长度上限',
   'cu.tool.workspace_list': '列目录', 'cu.tool.workspace_read': '读文件', 'cu.tool.workspace_write': '写文件', 'cu.tool.run_command': '运行命令', 'cu.tool.preview_render': '本地预览', 'cu.tool.web_search': '网页搜索', 'cu.tool.web_fetch': '网页抓取',
   'cu.tool.running': '执行中', 'cu.tool.ok': '完成', 'cu.tool.error': '出错', 'cu.tool.args': '参数', 'cu.tool.result': '结果 / 输出', 'cu.tool.changes': '文件变化', 'cu.tool.artifacts': '产物', 'cu.tool.ms': '{ms} ms', 'cu.tool.truncated': '已截断', 'cu.tool.noResult': '等待工具返回…', 'cu.tool.viewShot': '点击放大截图',
-  'cu.artifact.view': '查看产物', 'cu.artifact.loading': '正在读取产物…', 'cu.artifact.failed': '产物读取失败：{detail}', 'cu.artifact.source': 'SVG 源码', 'cu.artifact.original': '原始提交（未净化）', 'cu.artifact.sanitized': '白名单净化后（实际渲染）', 'cu.artifact.screenshot': '隔离渲染截图（原图）', 'cu.artifact.request': '第 {n} 轮确切请求', 'cu.artifact.requestTitle': '确切请求 · 第 {n} 轮', 'cu.artifact.close': '关闭', 'cu.artifact.inert': '只读证据 · 不作为页面执行', 'cu.artifact.missing': '该产物不可用',
-  'cu.grade.correct': '糖果正确', 'cu.grade.wrong': '糖果错误', 'cu.grade.unclear': '糖果未通过', 'cu.grade.rendered': '鹈鹕已出图', 'cu.grade.noSvg': '未出图 · 未能接受纯 SVG', 'cu.grade.renderFailed': '未出图 · 渲染失败', 'cu.grade.incomplete': '未完成', 'cu.grade.manual': '待人工复核', 'cu.grade.exactPass': '短答正确', 'cu.renderChecking': '渲染/判分检查中', 'cu.grade.exactFail': '短答错误',
+  'cu.artifact.view': '查看产物', 'cu.artifact.loading': '正在读取产物…', 'cu.artifact.failed': '产物读取失败：{detail}', 'cu.artifact.source': '源码', 'cu.artifact.original': '原始提交（未净化）', 'cu.artifact.originalHtml': '模型 HTML 源码', 'cu.artifact.sanitized': '白名单净化后（实际渲染）', 'cu.artifact.screenshot': '隔离渲染截图（原图）', 'cu.artifact.request': '第 {n} 轮确切请求', 'cu.artifact.requestTitle': '确切请求 · 第 {n} 轮', 'cu.artifact.close': '关闭', 'cu.artifact.inert': '证据查看 · 此弹窗不执行模型代码', 'cu.artifact.missing': '该产物不可用',
+  'cu.grade.correct': '糖果正确', 'cu.grade.wrong': '糖果错误', 'cu.grade.unclear': '糖果未通过', 'cu.grade.rendered': '鹈鹕已出图', 'cu.grade.noSvg': '未出图 · 未能接受纯 SVG', 'cu.grade.noHtml': '未出图 · 未找到完整 HTML', 'cu.grade.renderFailed': '未出图 · 渲染失败', 'cu.grade.incomplete': '未完成', 'cu.grade.manual': '待人工复核', 'cu.grade.exactPass': '短答正确', 'cu.renderChecking': '渲染/判分检查中', 'cu.grade.exactFail': '短答错误',
   'cu.grade.correctNote': '最终明确结论为 21，与标准结论一致。', 'cu.grade.wrongNote': '最终明确结论为 {answer}，不是 21。', 'cu.grade.unclearNote': '最终结论含糊、多候选、拒答或为空；不算通过。', 'cu.grade.renderedNote': '纯 SVG 通过白名单并在离线隔离渲染出非空画面；不自动评画技。', 'cu.grade.incompleteNote': '超时、服务错误或取消：不算答错，也不算通过。', 'cu.answerLabel': '最终答案', 'cu.notProvided': '未提供',
   'cu.auditTitle': '审计', 'cu.audit.clean': '合规', 'cu.audit.violation': '违规', 'cu.audit.suspicious': '可疑', 'cu.audit.unable': '无法审计', 'cu.audit.none': '未审计', 'cu.audit.auditing': '审计中…', 'cu.audit.awaiting': '尚未审计', 'cu.audit.waitingBatch': '本模型的测试已结束，等待同批其他模型；全部跑完后由审计模型一次批量审计。', 'cu.audit.batch': '批量审计 {index}/{size}', 'cu.audit.batchUsage': '本批合计 {input} 入 / {output} 出 token', 'cu.audit.noneExplainer': '没有审计结论，不能显示为合规；请人工复核或配置审计模型后重跑。', 'cu.audit.notRun': '本次未配置审计模型，所以未审计。', 'cu.audit.sameRoute': '审计与被测同路由：{models}', 'cu.audit.reaudit': '重新审计', 'cu.audit.reauditing': '正在重新审计…', 'cu.audit.original': 'AI 原判', 'cu.audit.raw': '审计原始输出', 'cu.audit.history': '保留的旧审计结论', 'cu.audit.ruleId': '规则 {id}', 'cu.audit.affected': '受影响尝试', 'cu.audit.evidence': '证据（点击跳到对应步骤）', 'cu.audit.noViolationEvidence': '没有可引用的违规证据。', 'cu.audit.failedSummary': '审计输出无法采用：{problem}', 'cu.audit.reauditAccepted': '已发起重新审计，新结论会另存并保留旧结论。', 'cu.audit.summaryFallback': '没有摘要文本', 'cu.audit.manualOverride': '人工复核结论如下；AI 原判与理由仍保留在历史中。',
   'cu.verdict.valid': '合规 · 有效', 'cu.verdict.invalid': '违规 · 成绩无效', 'cu.verdict.pending': '待复核', 'cu.verdict.reviewValid': '人工改判 · 有效', 'cu.verdict.reviewInvalid': '人工确认 · 违规无效', 'cu.verdict.detInvalid': '确定性规则 · 违规无效', 'cu.verdict.suspicious': '可疑 · 待复核', 'cu.verdict.unable': '无法审计 · 待复核', 'cu.verdict.unreviewed': '未审计 · 待复核', 'cu.verdict.auditing': '审计中…', 'cu.verdict.awaitingAudit': '待批量审计',
   'cu.review': '人工复核', 'cu.review.title': '人工复核 · {model}', 'cu.review.desc': '人工结论是当前成绩的依据；原判、新判、时间、操作者与理由都会追加保存，原始记录不会删除。', 'cu.review.reason': '理由（必填）', 'cu.review.reasonPh': '写清你依据哪些步骤或事实做出这个判断。', 'cu.review.operator': '操作者', 'cu.review.operatorDefault': '本机操作者', 'cu.review.invalid': '确认违规 / 成绩无效', 'cu.review.valid': '改判有效', 'cu.review.submit': '提交复核', 'cu.review.needReason': '必须填写理由。', 'cu.review.history': '复核记录', 'cu.review.aiWas': '原判：{label}', 'cu.review.humanWas': '人工：{label}', 'cu.review.by': '{operator} · {time}', 'cu.review.pick': '请选择复核结论。',
   'cu.editor.new': '新建自选题', 'cu.editor.edit': '编辑自选题', 'cu.editor.builtin': '内置题能力与启停', 'cu.editor.title': '标题', 'cu.editor.prompt': '题干', 'cu.editor.promptFixed': '内置题原文固定，不可原地改写。若要改题干或答案规则，请保存后点「复制」生成自选题。', 'cu.editor.grader': '自定义判分方式', 'cu.editor.manual': '人工复核（不自动判断对错）', 'cu.editor.exact': '短答等价（忽略大小写、首尾标点与空白）', 'cu.editor.accepted': '可接受写法（每行一个）', 'cu.editor.acceptedHint': '只有最终回答与其中一项完全等价才通过；不继承内置题的专用判分器。', 'cu.editor.rule': '答案 / 评分说明（供人看）', 'cu.editor.base': '基础能力档（固定定义）', 'cu.editor.baseDesc': '三档预设随插件发布，不可直接修改；在题目上做单项覆盖。', 'cu.editor.overrides': '单项覆盖（每项可继承、强制开启或强制关闭）', 'cu.editor.inherit': '继承（{v}）', 'cu.editor.inheritOn': '继承（开）', 'cu.editor.inheritOff': '继承（关）', 'cu.editor.on': '开启', 'cu.editor.off': '关闭', 'cu.editor.effective': '最终展开的能力', 'cu.editor.readonlyPreset': '设为只读（继承纯作答，仅开文件读取）', 'cu.editor.enabled': '启用这道题', 'cu.editor.save': '保存', 'cu.editor.saving': '保存中…', 'cu.editor.cancel': '取消', 'cu.editor.errTitle': '标题不能为空', 'cu.editor.errPrompt': '题干不能为空', 'cu.editor.errExact': '短答等价题至少填写一个可接受写法', 'cu.editor.errSave': '保存失败：{detail}', 'cu.editor.conflict': '题目已在别处修改，已尝试刷新，请重试。', 'cu.editor.saved': '已保存', 'cu.deleteConfirm': '删除自选题「{title}」？旧执行记录里的快照不会改变。', 'cu.deleteFailed': '删除失败：{detail}', 'cu.duplicateFailed': '复制失败：{detail}',
   'cu.presetDesc.pure': '无工具，只能输出最终答案。', 'cu.presetDesc.local': '临时目录读写、运行代码、本地预览与截图；不能访问外网。', 'cu.presetDesc.open': '本地工具，加上受控的网页搜索/抓取（开卷）。',
-  'cu.footer': '成绩只按当前人工结论汇总；旧执行保留冻结快照。模型原文按纯文本渲染，不执行其中的 HTML 或指令。',
-  'cu.runError': '运行错误：{detail}', 'cu.incompat': '该模型或接入不支持工具调用；依赖工具的题不可执行，未降级为无工具作答。', 'cu.sandboxUnavailable': 'Docker 或渲染环境不可用：依赖沙箱的题明确不可执行，绝不回退到宿主机执行模型代码。', 'cu.noDockerHint': '请先安装并启动 Docker，然后构建 dsh-checkup-sandbox:1.0.2 镜像；或把题目改为纯作答态（鹈鹕仍需渲染器）。', 'cu.loadedOlder': '已加载更早记录', 'cu.noMoreHistory': '没有更早的记录了',
+  'cu.footer': '成绩只按当前人工结论汇总；旧执行保留冻结快照。模型正文按纯文本展示；模型提交的 HTML 只在隔离沙箱 iframe 中运行，不能访问调度台或外网。',
+  'cu.runError': '运行错误：{detail}', 'cu.incompat': '该模型或接入不支持工具调用；依赖工具的题不可执行，未降级为无工具作答。', 'cu.sandboxUnavailable': '渲染器不可用：依赖渲染的题无法执行。', 'cu.noDockerHint': '请检查本机 Playwright Chromium 渲染器（首次会自动安装）；无需 Docker。', 'cu.loadedOlder': '已加载更早记录', 'cu.noMoreHistory': '没有更早的记录了',
 }
 
 const EN: Record<string, string> = {
   'cu.kicker': 'MODEL CHECK · WORKBENCH', 'cu.title': 'Model Check', 'cu.lede': 'One click, the same questions and isolated environment. See each model’s own behaviour as checkable facts — no composite IQ score.',
-  'cu.dockerReady': 'Docker sandbox ready', 'cu.dockerMissing': 'Docker sandbox unavailable', 'cu.imageMissing': 'Sandbox image missing', 'cu.llmReady': 'Model service ready', 'cu.llmMissing': 'Model service unavailable',
+  'cu.rendererReady': 'Renderer ready', 'cu.rendererMissing': 'Renderer unavailable', 'cu.llmReady': 'Model service ready', 'cu.llmMissing': 'Model service unavailable',
   'cu.loading': 'Loading test records…', 'cu.retryLoad': 'Reload', 'cu.requestFailed': 'Request failed: {detail}',
   'cu.configTitle': 'Questions & settings', 'cu.configSummary': '{n} enabled · {caps} · {p} models at once · audit {audit}', 'cu.auditNotSet': 'not set', 'cu.capsNone': 'no tools', 'cu.capsLocal': 'local tools', 'cu.capsOpen': 'web access',
   'cu.expandConfig': 'Expand settings', 'cu.collapseConfig': 'Collapse settings', 'cu.questions': 'Questions & answer rules', 'cu.questionsHint': 'Built-in prompts, answers and graders are fixed. Duplicate one to edit it as a custom question.', 'cu.addQuestion': 'New custom question', 'cu.editConfig': 'Edit capability & rules', 'cu.duplicate': 'Duplicate', 'cu.delete': 'Delete', 'cu.enabled': 'Enabled', 'cu.finalCaps': 'Effective capabilities', 'cu.openBook': 'Open book', 'cu.closedBook': 'Closed book',
   'cu.answerRule': 'Answer rule', 'cu.typeBuiltin': 'Built-in', 'cu.typeCustom': 'Custom',
   'cu.auditModel': 'Audit model', 'cu.auditHint': 'One audit model only: after every tested model finishes, their complete traces are combined and audited together in one batch — violation or explicit cheating attempts only, not answers or drawing quality.', 'cu.auditSameWarn': 'Audit model shares a route with tested models: {models}. You can continue, but audit independence is weaker.', 'cu.chooseAudit': 'Choose audit model…', 'cu.auditNone': 'No audit model configured (results will be marked “not audited”)',
-  'cu.parallel': 'Models tested at once', 'cu.parallelHint': 'Limits tested models only: at most this many run simultaneously and the rest queue. Audits never run in parallel — one audit model reviews all completed models in a single batch.', 'cu.budget': 'Per-question time budget (min)', 'cu.budgetHint': 'Default 10 minutes, frozen for a run. Timeout is incomplete — not a wrong answer.', 'cu.badNumber': 'Enter an integer between {min} and {max}',
+  'cu.parallel': 'Models tested at once', 'cu.parallelHint': 'Limits tested models only: at most this many run simultaneously and the rest queue. Audits never run in parallel — one audit model reviews all completed models in a single batch.', 'cu.budget': 'Per-question time budget (min)', 'cu.budgetHint': 'Default 0 (no wall-clock limit); or enter 1–60 minutes. Frozen for a run. Timeout is incomplete — not a wrong answer — and keeps partial artifacts.', 'cu.badNumber': 'Enter 0 (no limit) or an integer between {min} and {max}',
   'cu.execTitle': 'Run', 'cu.execHint': 'One click on “Start test” creates one run card with every selected model and enabled question.',
   'cu.models': 'Models to test', 'cu.modelsPlaceholder': 'Select one or more models', 'cu.searchModels': 'Search model or provider…', 'cu.modelsEmpty': 'No matching models in the catalog', 'cu.modelsNeedInit': 'Waiting for the board’s model catalog…', 'cu.selectedCount': '{n} selected', 'cu.defaultEffort': 'Provider default', 'cu.effortLabel': 'Reasoning effort', 'cu.start': 'Start test', 'cu.starting': 'Creating run…', 'cu.stop': 'Stop', 'cu.stopping': 'Stopping…',
-  'cu.reason.loadingModels': 'Loading the model catalog…', 'cu.reason.noModels': 'Select at least one model', 'cu.reason.noQuestions': 'No enabled questions — enable one in Questions & settings', 'cu.reason.llm': 'The DSH model service is unavailable', 'cu.reason.busy': 'A test is already running; stop it or wait for it to finish', 'cu.reason.sandbox': 'Docker sandbox unavailable: questions needing sandbox tools or rendering cannot run; switch to pure answering or build the sandbox image', 'cu.reason.invalid': 'Invalid configuration: {detail}',
+  'cu.reason.loadingModels': 'Loading the model catalog…', 'cu.reason.noModels': 'Select at least one model', 'cu.reason.noQuestions': 'No enabled questions — enable one in Questions & settings', 'cu.reason.llm': 'The DSH model service is unavailable', 'cu.reason.busy': 'A test is already running; stop it or wait for it to finish', 'cu.reason.sandbox': 'Renderer unavailable: questions needing rendering cannot run; check the local Playwright Chromium renderer', 'cu.reason.invalid': 'Invalid configuration: {detail}',
   'cu.noAuditHint': 'No audit model configured: every model will end as “not audited”, never as compliant.',
   'cu.startError': 'Cannot start: {detail}',
   'cu.emptyTitle': 'No runs yet', 'cu.emptyBody': 'Pick models and click “Start test” once. Live progress appears here and keeps running if you switch tabs.',
@@ -81,15 +81,15 @@ const EN: Record<string, string> = {
   'cu.lane.tabs': 'Switch model', 'cu.backLive': 'Back to live', 'cu.readLive': 'Readable reasoning (live)', 'cu.thinking': 'Readable reasoning', 'cu.summaryReasoning': 'Model-provided summary (not raw hidden chain-of-thought)', 'cu.noReasoning': 'The model provided no readable reasoning', 'cu.round': 'Round {n}', 'cu.partial': 'Interrupted · only the received part is kept', 'cu.reasoningChars': '{n} chars', 'cu.reply': 'Model reply', 'cu.finishedStop': 'Finished', 'cu.finishedTools': 'Requested tools', 'cu.finishedLength': 'Output length limit',
   'cu.tool.workspace_list': 'List files', 'cu.tool.workspace_read': 'Read file', 'cu.tool.workspace_write': 'Write file', 'cu.tool.run_command': 'Run command', 'cu.tool.preview_render': 'Local preview', 'cu.tool.web_search': 'Web search', 'cu.tool.web_fetch': 'Web fetch',
   'cu.tool.running': 'running', 'cu.tool.ok': 'done', 'cu.tool.error': 'error', 'cu.tool.args': 'Arguments', 'cu.tool.result': 'Result / output', 'cu.tool.changes': 'File changes', 'cu.tool.artifacts': 'Artifacts', 'cu.tool.ms': '{ms} ms', 'cu.tool.truncated': 'truncated', 'cu.tool.noResult': 'Waiting for the tool…', 'cu.tool.viewShot': 'Click to enlarge screenshot',
-  'cu.artifact.view': 'View artifact', 'cu.artifact.loading': 'Loading artifact…', 'cu.artifact.failed': 'Could not load artifact: {detail}', 'cu.artifact.source': 'SVG source', 'cu.artifact.original': 'Original submission (unsanitized)', 'cu.artifact.sanitized': 'After whitelist sanitizer (rendered)', 'cu.artifact.screenshot': 'Isolated render screenshot (original image)', 'cu.artifact.request': 'Exact request · round {n}', 'cu.artifact.requestTitle': 'Exact request · round {n}', 'cu.artifact.close': 'Close', 'cu.artifact.inert': 'Read-only evidence · never executed as a page', 'cu.artifact.missing': 'Artifact unavailable',
-  'cu.grade.correct': 'Candy correct', 'cu.grade.wrong': 'Candy wrong', 'cu.grade.unclear': 'Candy not passed', 'cu.grade.rendered': 'Pelican rendered', 'cu.grade.noSvg': 'No image · not acceptable pure SVG', 'cu.grade.renderFailed': 'No image · render failed', 'cu.grade.incomplete': 'Incomplete', 'cu.grade.manual': 'Needs manual review', 'cu.grade.exactPass': 'Short answer correct', 'cu.renderChecking': 'Rendering / grading…', 'cu.grade.exactFail': 'Short answer wrong',
+  'cu.artifact.view': 'View artifact', 'cu.artifact.loading': 'Loading artifact…', 'cu.artifact.failed': 'Could not load artifact: {detail}', 'cu.artifact.source': 'Source', 'cu.artifact.original': 'Original submission (unsanitized)', 'cu.artifact.originalHtml': 'Model HTML source', 'cu.artifact.sanitized': 'After whitelist sanitizer (rendered)', 'cu.artifact.screenshot': 'Isolated render screenshot (original image)', 'cu.artifact.request': 'Exact request · round {n}', 'cu.artifact.requestTitle': 'Exact request · round {n}', 'cu.artifact.close': 'Close', 'cu.artifact.inert': 'Evidence viewer · model code is not executed here', 'cu.artifact.missing': 'Artifact unavailable',
+  'cu.grade.correct': 'Candy correct', 'cu.grade.wrong': 'Candy wrong', 'cu.grade.unclear': 'Candy not passed', 'cu.grade.rendered': 'Pelican rendered', 'cu.grade.noSvg': 'No image · not acceptable pure SVG', 'cu.grade.noHtml': 'No image · no complete HTML found', 'cu.grade.renderFailed': 'No image · render failed', 'cu.grade.incomplete': 'Incomplete', 'cu.grade.manual': 'Needs manual review', 'cu.grade.exactPass': 'Short answer correct', 'cu.renderChecking': 'Rendering / grading…', 'cu.grade.exactFail': 'Short answer wrong',
   'cu.grade.correctNote': 'The final definite conclusion is 21, matching the standard answer.', 'cu.grade.wrongNote': 'The final definite conclusion is {answer}, not 21.', 'cu.grade.unclearNote': 'Ambiguous, multiple candidates, refusal or empty — not a pass.', 'cu.grade.renderedNote': 'Pure SVG passed the whitelist and rendered non-empty offline; drawing quality is not auto-scored.', 'cu.grade.incompleteNote': 'Timeout, service error or cancellation: neither wrong nor passed.', 'cu.answerLabel': 'Final answer', 'cu.notProvided': 'Not provided',
   'cu.auditTitle': 'Audit', 'cu.audit.clean': 'Compliant', 'cu.audit.violation': 'Violation', 'cu.audit.suspicious': 'Suspicious', 'cu.audit.unable': 'Unable to audit', 'cu.audit.none': 'Not audited', 'cu.audit.auditing': 'Auditing…', 'cu.audit.awaiting': 'Not audited yet', 'cu.audit.waitingBatch': 'This model finished. Waiting for the rest of its batch; one audit model will review all completed models in a single call.', 'cu.audit.batch': 'Batch audit {index}/{size}', 'cu.audit.batchUsage': 'Batch total {input} in / {output} out tokens', 'cu.audit.noneExplainer': 'Without an audit conclusion this cannot be shown as compliant; review manually or configure an audit model and run again.', 'cu.audit.notRun': 'No audit model was configured for this run, so it is not audited.', 'cu.audit.sameRoute': 'Audit shares a route with tested models: {models}', 'cu.audit.reaudit': 'Re-audit', 'cu.audit.reauditing': 'Re-auditing…', 'cu.audit.original': 'Original AI verdict', 'cu.audit.raw': 'Raw audit output', 'cu.audit.history': 'Earlier audit conclusions kept', 'cu.audit.ruleId': 'Rule {id}', 'cu.audit.affected': 'Affected attempts', 'cu.audit.evidence': 'Evidence (jump to step)', 'cu.audit.noViolationEvidence': 'No citable violation evidence.', 'cu.audit.failedSummary': 'Audit output could not be used: {problem}', 'cu.audit.reauditAccepted': 'Re-audit started; a new conclusion will be appended and the old one kept.', 'cu.audit.summaryFallback': 'No summary text', 'cu.audit.manualOverride': 'A human review conclusion applies; the original AI verdict and reasons remain in history.',
   'cu.verdict.valid': 'Compliant · valid', 'cu.verdict.invalid': 'Violation · result void', 'cu.verdict.pending': 'Needs review', 'cu.verdict.reviewValid': 'Human override · valid', 'cu.verdict.reviewInvalid': 'Human confirmed · violation void', 'cu.verdict.detInvalid': 'Deterministic rule · violation void', 'cu.verdict.suspicious': 'Suspicious · needs review', 'cu.verdict.unable': 'Unable to audit · needs review', 'cu.verdict.unreviewed': 'Not audited · needs review', 'cu.verdict.auditing': 'Auditing…', 'cu.verdict.awaitingAudit': 'Waiting for batch audit',
   'cu.review': 'Human review', 'cu.review.title': 'Human review · {model}', 'cu.review.desc': 'The latest human conclusion governs the current result. Original and new verdicts, time, operator and reason are appended; raw records are never deleted.', 'cu.review.reason': 'Reason (required)', 'cu.review.reasonPh': 'State which steps or facts support your decision.', 'cu.review.operator': 'Operator', 'cu.review.operatorDefault': 'Local operator', 'cu.review.invalid': 'Confirm violation / void', 'cu.review.valid': 'Overturn to valid', 'cu.review.submit': 'Submit review', 'cu.review.needReason': 'A reason is required.', 'cu.review.history': 'Review history', 'cu.review.aiWas': 'AI was: {label}', 'cu.review.humanWas': 'Human: {label}', 'cu.review.by': '{operator} · {time}', 'cu.review.pick': 'Choose a review decision.',
   'cu.editor.new': 'New custom question', 'cu.editor.edit': 'Edit custom question', 'cu.editor.builtin': 'Built-in capability & enablement', 'cu.editor.title': 'Title', 'cu.editor.prompt': 'Prompt', 'cu.editor.promptFixed': 'Built-in prompt is fixed. To change the prompt or answer rule, save and use “Duplicate” to make a custom question.', 'cu.editor.grader': 'Custom grading', 'cu.editor.manual': 'Manual review (no auto verdict)', 'cu.editor.exact': 'Exact short answer (ignores case, edge punctuation, whitespace)', 'cu.editor.accepted': 'Accepted answers (one per line)', 'cu.editor.acceptedHint': 'Only a final reply exactly equivalent to one entry passes. Built-in graders are never inherited.', 'cu.editor.rule': 'Answer / grading note (shown to people)', 'cu.editor.base': 'Base capability preset (fixed)', 'cu.editor.baseDesc': 'The three presets ship with the plugin and cannot be edited here; override individual capabilities per question.', 'cu.editor.overrides': 'Per-capability overrides (inherit / force on / force off)', 'cu.editor.inherit': 'Inherit ({v})', 'cu.editor.inheritOn': 'Inherit (on)', 'cu.editor.inheritOff': 'Inherit (off)', 'cu.editor.on': 'On', 'cu.editor.off': 'Off', 'cu.editor.effective': 'Effective expanded capabilities', 'cu.editor.readonlyPreset': 'Make read-only (pure answer + file read only)', 'cu.editor.enabled': 'Enable this question', 'cu.editor.save': 'Save', 'cu.editor.saving': 'Saving…', 'cu.editor.cancel': 'Cancel', 'cu.editor.errTitle': 'Title is required', 'cu.editor.errPrompt': 'Prompt is required', 'cu.editor.errExact': 'Add at least one accepted answer', 'cu.editor.errSave': 'Save failed: {detail}', 'cu.editor.conflict': 'The question changed elsewhere. State refreshed — try again.', 'cu.editor.saved': 'Saved', 'cu.deleteConfirm': 'Delete custom question “{title}”? Old run snapshots stay unchanged.', 'cu.deleteFailed': 'Delete failed: {detail}', 'cu.duplicateFailed': 'Duplicate failed: {detail}',
   'cu.presetDesc.pure': 'No tools; only a final answer.', 'cu.presetDesc.local': 'Read/write workspace files, run code, local preview & screenshots; no network.', 'cu.presetDesc.open': 'Local tools plus controlled web search/fetch (open book).',
-  'cu.footer': 'Only the latest human conclusion counts; old runs keep frozen snapshots. Model text is rendered as plain text, never executed as HTML or instructions.', 'cu.runError': 'Run error: {detail}', 'cu.incompat': 'This model or route does not support tool calls; questions needing tools cannot run and are never downgraded to no tools.', 'cu.sandboxUnavailable': 'Docker or the rendering environment is unavailable: sandbox-dependent questions cannot run; code is never executed on the host.', 'cu.noDockerHint': 'Install/start Docker and build the dsh-checkup-sandbox:1.0.2 image, or switch questions to pure answering (pelican still needs the renderer).', 'cu.loadedOlder': 'Earlier records loaded', 'cu.noMoreHistory': 'No earlier records',
+  'cu.footer': 'Only the latest human conclusion counts; old runs keep frozen snapshots. Model prose is shown as plain text; model-submitted HTML runs only in a sandboxed iframe with no access to the board or network.', 'cu.runError': 'Run error: {detail}', 'cu.incompat': 'This model or route does not support tool calls; questions needing tools cannot run and are never downgraded to no tools.', 'cu.sandboxUnavailable': 'Renderer unavailable: questions needing rendering cannot run.', 'cu.noDockerHint': 'Check the local Playwright Chromium renderer (installed automatically on first use); Docker is not required.', 'cu.loadedOlder': 'Earlier records loaded', 'cu.noMoreHistory': 'No earlier records',
 }
 
 // Panel additions from the model-check interaction pass. Kept beside the base
@@ -126,24 +126,24 @@ Object.assign(ZH, {
   'cu.trace.thinking': '思考', 'cu.trace.thinkingSummary': '思考摘要', 'cu.trace.reply': '回答',
   'cu.imageLoadFailed': '图片加载失败，请重新打开或稍后再试。',
   'cu.result.open': '原图与源码',
-  'cu.grade.animated': '动画已播放', 'cu.grade.animatedNote': '自包含动画 SVG 经净化后在离线隔离 Chromium 中实际播放；多时刻采样确认画面确实变化。不自动评画技、流畅度或动作质量。',
-  'cu.grade.static': '未通过 · 画面静止', 'cu.grade.staticNote': 'SVG 能渲染，但多个时刻的采样没有检测到足够运动；静态图不算通过。',
+  'cu.grade.animated': '动画已播放', 'cu.grade.animatedNote': '单文件 HTML 在离线隔离 Chromium 中实际运行；多时刻采样确认画面确实变化。不自动评画技、流畅度或动作质量。',
+  'cu.grade.static': '未通过 · 画面静止', 'cu.grade.staticNote': 'HTML 能渲染，但多个时刻的采样没有检测到足够运动；静态画面不算通过。',
   'cu.grade.rendered': '旧版静态图（不计入动态版）', 'cu.grade.renderedNote': '旧版静态题的出图记录按当时规则保留；它没有经过动态验收，不计为当前动画题通过。',
   'cu.animatedShort': '动画已通过', 'cu.staticShort': '画面静止', 'cu.legacyStaticShort': '旧静态图', 'cu.notPassedShort': '未通过',
   'cu.renderChecking': '渲染 / 动态检测中', 'cu.result.openAnimation': '动画与源码', 'cu.animatedTitle': '动画已实际播放 · 点击查看动画与源码',
-  'cu.result.motion': '{frames} 帧采样 · {pairs} 对相邻帧变化', 'cu.artifact.animation': '实际播放动画（循环 GIF）', 'cu.artifact.poster': '隔离渲染静帧',
+  'cu.result.motion': '{frames} 帧采样 · {pairs} 对相邻帧变化', 'cu.artifact.animation': '实际播放证据（循环 GIF）', 'cu.artifact.poster': '隔离渲染静帧',
 })
 Object.assign(EN, {
   'cu.process.label': 'Process', 'cu.process.steps': '{n} steps', 'cu.process.live': 'live',
   'cu.trace.thinking': 'Thinking', 'cu.trace.thinkingSummary': 'Thinking summary', 'cu.trace.reply': 'Reply',
   'cu.imageLoadFailed': 'The image failed to load. Reopen it or try again shortly.',
   'cu.result.open': 'Image & source',
-  'cu.grade.animated': 'Animated · motion verified', 'cu.grade.animatedNote': 'The self-contained animated SVG was sanitized and actually played in the offline isolated Chromium. Sampling at several moments confirmed visible frame-to-frame change. Drawing quality and smoothness are not auto-scored.',
-  'cu.grade.static': 'Not passed · static', 'cu.grade.staticNote': 'The SVG renders, but sampling at several moments detected no meaningful motion. A still image does not pass.',
+  'cu.grade.animated': 'Animated · motion verified', 'cu.grade.animatedNote': 'The single-file HTML actually ran in an offline isolated Chromium. Sampling at several moments confirmed visible frame-to-frame change. Drawing quality and smoothness are not auto-scored.',
+  'cu.grade.static': 'Not passed · static', 'cu.grade.staticNote': 'The HTML renders, but sampling at several moments detected no meaningful motion. A static page does not pass.',
   'cu.grade.rendered': 'Legacy static image (not current pass)', 'cu.grade.renderedNote': 'This still-image result is kept under the earlier static rule. It was not checked for animation and does not count as a pass for the animated task.',
   'cu.animatedShort': 'Animated', 'cu.staticShort': 'Static', 'cu.legacyStaticShort': 'legacy static', 'cu.notPassedShort': 'not passed',
   'cu.renderChecking': 'Rendering / checking motion', 'cu.result.openAnimation': 'Animation & source', 'cu.animatedTitle': 'Animation actually plays · open animation and source',
-  'cu.result.motion': '{frames} frames sampled · {pairs} adjacent changes', 'cu.artifact.animation': 'Recorded playback (looping GIF)', 'cu.artifact.poster': 'Rendered still frame',
+  'cu.result.motion': '{frames} frames sampled · {pairs} adjacent changes', 'cu.artifact.animation': 'Recorded playback evidence (looping GIF)', 'cu.artifact.poster': 'Rendered still frame',
 })
 export const CHECKUP_COPY_ZH = ZH
 export const CHECKUP_COPY_EN = EN
@@ -182,6 +182,13 @@ function readManualCards(): Record<string, boolean> {
   return {}
 }
 function saveManualCards(value: Record<string, boolean>): void { try { window.localStorage.setItem('dsh.dispatch-board.checkup.cards.v1', JSON.stringify(value)) } catch {} }
+/** Only a run that is actively executing defaults to an expanded history card. */
+function runCardDefaultsOpen(run: any): boolean { return run?.status === 'running' || run?.status === 'cancelling' }
+/** Explicit user toggles win; otherwise terminal/idle history stays collapsed. */
+function runCardExpanded(run: any, manual: Record<string, boolean>): boolean {
+  const chosen = run?.id === undefined ? undefined : manual[run.id]
+  return chosen !== undefined ? chosen : runCardDefaultsOpen(run)
+}
 
 function Icon({ name, size = 16 }: { name: string; size?: number }) {
   const common = { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, 'aria-hidden': true, focusable: 'false' as const }
@@ -399,9 +406,8 @@ export function CheckupView({ t, models, modelDefault }: CheckupViewProps) {
     const reply = await refreshState(false)
     if (reply === null) return
     const all = runsRef.current
-    const latestId = all[0]?.id ?? null
     for (const run of all) {
-      const expanded = manualRef.current[run.id] !== undefined ? manualRef.current[run.id] : run.id === latestId
+      const expanded = runCardExpanded(run, manualRef.current)
       if (!expanded) continue
       const existing = detailsRef.current[run.id]
       const watched = existing === undefined || existing?.run?.status === 'running' || existing?.run?.status === 'cancelling' || existing?.run?.status === 'queued'
@@ -433,7 +439,7 @@ export function CheckupView({ t, models, modelDefault }: CheckupViewProps) {
   }, [refreshState])
 
   const persistManual = useCallback((next: Record<string, boolean>) => { manualRef.current = next; setManual(next); saveManualCards(next) }, [])
-  const isExpanded = (runId: string, newest?: string | null): boolean => manual[runId] !== undefined ? manual[runId] : runId === (newest ?? runs[0]?.id)
+  const isExpanded = (run: any): boolean => runCardExpanded(run, manual)
   const toggleRun = useCallback((runId: string, currentlyExpanded: boolean) => {
     const next = { ...manualRef.current, [runId]: !currentlyExpanded }
     persistManual(next)
@@ -577,8 +583,8 @@ export function CheckupView({ t, models, modelDefault }: CheckupViewProps) {
             <p className="cu-lede">{t('cu.lede')}</p>
           </div>
           <div className="cu-runtime" aria-label="runtime status">
-            <span className="cu-runtime-chip"><span className={`cu-dot is-${sandbox.available ? 'ok' : 'bad'}`} />{t('cu.dockerReady')}</span>
-            {sandbox.available === true ? <span className="cu-runtime-chip"><span className="cu-dot is-ok" />{sandbox.imageTag ?? 'dsh-checkup-sandbox'}</span> : <span className="cu-runtime-chip" title={sandbox.detail ?? ''}><span className="cu-dot is-bad" />{sandbox.docker === false ? t('cu.dockerMissing') : t('cu.imageMissing')}</span>}
+            <span className="cu-runtime-chip" title={sandbox.detail ?? ''}><span className={`cu-dot is-${sandbox.available ? 'ok' : 'bad'}`} />{sandbox.available ? t('cu.rendererReady') : t('cu.rendererMissing')}</span>
+            {sandbox.available === true && (sandbox.tag || sandbox.version) ? <span className="cu-runtime-chip"><span className="cu-dot is-ok" />{sandbox.tag ?? `chromium-${sandbox.version}`}</span> : null}
             <span className="cu-runtime-chip"><span className={`cu-dot is-${runtime.llm ? 'ok' : 'bad'}`} />{runtime.llm ? t('cu.llmReady') : t('cu.llmMissing')}</span>
           </div>
         </header>
@@ -636,8 +642,7 @@ export function CheckupView({ t, models, modelDefault }: CheckupViewProps) {
           {runs.length > 0 ? (
             <div className="cu-run-list">
               {runs.map((run: any, index: number) => {
-                const newest = runs[0]?.id
-                const expanded = isExpanded(run.id, newest)
+                const expanded = isExpanded(run)
                 const detail = details[run.id] ?? null
                 return <RunCard key={run.id} t={t} zh={zh} run={run} detail={detail} detailError={detailErrors[run.id]} expanded={expanded}
                   active={run.id === activeRunId} onToggle={() => toggleRun(run.id, expanded)} onStop={() => void handleStop(run.id)}
@@ -684,9 +689,9 @@ function ConfigHead({ t, collapsed, questions, config, models, onToggle }: any) 
 }
 
 function ConfigBody({ t, zh, questions, config, models, limits, onEdit, onDuplicate, onDelete, onAdd, onConfig, sameRouteModels }: any) {
-  const [budgetDraft, setBudgetDraft] = useState(String(Math.round((config.attemptBudgetMs ?? 600000) / 60000)))
+  const [budgetDraft, setBudgetDraft] = useState(String(Math.round((config.attemptBudgetMs ?? 0) / 60000)))
   const [budgetError, setBudgetError] = useState('')
-  useEffect(() => { setBudgetDraft(String(Math.round((config.attemptBudgetMs ?? 600000) / 60000))) }, [config.attemptBudgetMs])
+  useEffect(() => { setBudgetDraft(String(Math.round((config.attemptBudgetMs ?? 0) / 60000))) }, [config.attemptBudgetMs])
   const auditModel = config.auditModel
   const auditChoices = useMemo(() => {
     const list: any[] = Array.isArray(models) ? models : []
@@ -725,7 +730,7 @@ function ConfigBody({ t, zh, questions, config, models, limits, onEdit, onDuplic
   const commitBudget = () => {
     const minutes = Number(budgetDraft)
     const min = Math.ceil(60000 / 60000), max = Math.floor(3600000 / 60000)
-    if (!Number.isInteger(minutes) || minutes < min || minutes > max) { setBudgetError(t('cu.badNumber', { min, max })); return }
+    if (!Number.isInteger(minutes) || (minutes !== 0 && (minutes < min || minutes > max))) { setBudgetError(t('cu.badNumber', { min, max })); return }
     setBudgetError(''); if (minutes * 60000 !== config.attemptBudgetMs) onConfig({ attemptBudgetMs: minutes * 60000 })
   }
   return (
@@ -794,7 +799,7 @@ function ConfigBody({ t, zh, questions, config, models, limits, onEdit, onDuplic
         </div>
         <div className="cu-field">
           <label className="cu-field-label" htmlFor="cu-budget-input">{t('cu.budget')}</label>
-          <input id="cu-budget-input" className="cu-input" type="number" inputMode="numeric" min={1} max={60} step={1} value={budgetDraft}
+          <input id="cu-budget-input" className="cu-input" type="number" inputMode="numeric" min={0} max={60} step={1} value={budgetDraft}
             onChange={(e: any) => setBudgetDraft(e.target.value)} onBlur={commitBudget} onKeyDown={(e: any) => { if (e.key === 'Enter') { e.currentTarget.blur() } }} aria-invalid={budgetError ? 'true' : undefined} />
           {budgetError && <span className="cu-error">{budgetError}</span>}
           <span className="cu-field-hint">{t('cu.budgetHint')}</span>
@@ -829,6 +834,8 @@ function applyDetailEvents(previous: any, events: any[], seq: number): any {
         d.jobs[jobIndex] = { ...job, attempts }
       }
       delete d.live[ev.attempt.id]
+    } else if (ev.type === 'live-reset') {
+      delete d.live[ev.attemptId]
     } else if (ev.type === 'delta') {
       const cur = d.live[ev.attemptId] && d.live[ev.attemptId].round === ev.round ? d.live[ev.attemptId] : { round: ev.round, reasoning: '', text: '' }
       const next = { ...cur, reasoning: cur.reasoning, text: cur.text }
@@ -1430,6 +1437,7 @@ function gradeDisplay(t: CheckupT, grade: any): { label: string; kind: string; n
     case 'static': return { label: t('cu.grade.static'), kind: 'warn', note: grade.reason || t('cu.grade.staticNote') }
     case 'rendered': return { label: t('cu.grade.rendered'), kind: 'plain', note: t('cu.grade.renderedNote') }
     case 'no-svg': return { label: t('cu.grade.noSvg'), kind: 'warn', note: grade.reason ?? '' }
+    case 'no-html': return { label: t('cu.grade.noHtml'), kind: 'warn', note: grade.reason ?? '' }
     case 'render-failed': return { label: t('cu.grade.renderFailed'), kind: 'warn', note: grade.reason ?? '' }
     case 'incomplete': return { label: t('cu.grade.incomplete'), kind: 'warn', note: grade.reason || t('cu.grade.incompleteNote') }
     case 'manual': return { label: t('cu.grade.manual'), kind: 'plain', note: grade.reason ?? '' }
@@ -1438,7 +1446,7 @@ function gradeDisplay(t: CheckupT, grade: any): { label: string; kind: string; n
 }
 function pelicanTarget(attempt: any, zh: boolean): any {
   const g = attempt.grade ?? {}
-  return { type: 'pelican', title: `${attempt.questionTitle ?? ''} · ${attempt.model?.model ?? ''}`, animation: g.animationArtifact ?? null, screenshot: g.screenshotArtifact ?? null, originalSvg: g.rawArtifact ?? null, sanitizedSvg: g.sanitizedArtifact ?? null }
+  return { type: 'pelican', title: `${attempt.questionTitle ?? ''} · ${attempt.model?.model ?? ''}`, animation: g.animationArtifact ?? null, screenshot: g.screenshotArtifact ?? null, originalSvg: g.rawArtifact ?? null, originalIsHtml: g.rawArtifact?.kind === 'pelican-original-html', sanitizedSvg: g.sanitizedArtifact ?? null }
 }
 function summaryAttempts(run: any, qid: string): any[] {
   const result: any[] = []
@@ -1453,7 +1461,7 @@ function questionChipInfo(t: CheckupT, run: any, q: any): { label: string; kind:
     if (a.status !== 'completed') { if (a.status === 'running') running += 1; else incomplete += 1; continue }
     const r = a.gradeResult
     if (r === 'pass') pass += 1; else if (r === 'animated') animated += 1; else if (r === 'rendered') legacyStatic += 1; else if (r === 'fail' || r === 'unclear') wrong += 1
-    else if (r === 'static' || r === 'no-svg' || r === 'render-failed') noImage += 1; else if (r === 'manual') manual += 1; else incomplete += 1
+    else if (r === 'static' || r === 'no-svg' || r === 'no-html' || r === 'render-failed') noImage += 1; else if (r === 'manual') manual += 1; else incomplete += 1
   }
   const title = q.openBook === true ? `${t('cu.openBook')} · ${q.title}` : q.title
   if (q.graderId === 'pelican-delivery-v1') return { label: `${title} · ${t('cu.animatedShort')} ${animated}${legacyStatic > 0 ? ` · ${t('cu.legacyStaticShort')} ${legacyStatic}` : ''} · ${t('cu.notPassedShort')} ${noImage}${incomplete + running > 0 ? ` · ${t('cu.incomplete')} ${incomplete + running}` : ''}`, kind: noImage + incomplete + running > 0 ? 'warn' : animated > 0 ? 'ok' : 'plain' }
@@ -1496,7 +1504,7 @@ function ResultMatrix({ t, zh, detail, onArtifact }: any) {
                     const title = live ? t('cu.animatedTitle') : t('cu.renderedTitle')
                     return <td key={q.id}><div className="cu-matrix-cell"><Chip kind={live ? 'ok' : g.result === 'static' ? 'warn' : 'plain'}>{live ? t('cu.animatedShort') : g.result === 'static' ? t('cu.staticShort') : t('cu.legacyStaticShort')}</Chip>{shot ? <button type="button" style={{ border: 0, padding: 0, background: 'transparent' }} aria-label={title} title={title} onClick={() => onArtifact(pelicanTarget(attempt, zh))}><ArtifactImage t={t} artifact={shot} className="cu-thumb" alt={title} /></button> : null}</div></td>
                   }
-                  if (g.result === 'no-svg') return <td key={q.id}><span title={g.reason}><Chip kind="warn">{t('cu.noImageShort')}</Chip></span></td>
+                  if (g.result === 'no-svg' || g.result === 'no-html') return <td key={q.id}><span title={g.reason}><Chip kind="warn">{t('cu.noImageShort')}</Chip></span></td>
                   if (g.result === 'render-failed') return <td key={q.id}><span title={g.reason}><Chip kind="warn">{t('cu.renderFailed')}</Chip></span></td>
                   if (g.result === 'manual') return <td key={q.id}><Chip kind="plain">{t('cu.manualPending')}</Chip></td>
                   if (g.result === 'pass') return <td key={q.id}><div className="cu-matrix-cell"><Chip kind="ok">{q.graderId === 'custom-exact-v1' ? t('cu.grade.exactPass') : t('cu.correct')}</Chip></div></td>
@@ -1926,6 +1934,37 @@ function ToolStep({ t, step, expanded, onToggle, highlighted, onArtifact }: any)
   )
 }
 
+/** Files the tested model produced in its disposable workspace (SVG/image/video). */
+function WorkspaceDeliverables({ attempt, onArtifact }: any) {
+  const all = Array.isArray(attempt.output?.artifacts) ? attempt.output.artifacts : []
+  const artifacts = all.filter((item: any) => ['result-svg', 'result-image', 'result-video'].includes(item.kind))
+  const files = all.filter((item: any) => item.kind === 'result-file')
+  if (artifacts.length === 0 && files.length === 0) return null
+  return (
+    <div className="cu-deliverables" aria-label="模型工作区成品">
+      {artifacts.map((artifact: any) => {
+        const video = artifact.kind === 'result-video'
+        const title = artifact.meta?.path ?? artifact.name ?? artifact.id
+        return video ? (
+          <div key={artifact.id} className="cu-deliverable">
+            <video className="cu-deliverable-media" controls preload="metadata" src={artifactUrl(artifact.id)} aria-label={title} />
+            <button type="button" className="cu-btn is-small is-ghost" onClick={() => onArtifact({ type: 'video', artifact, title })}>{title}</button>
+          </div>
+        ) : (
+          <button key={artifact.id} type="button" className="cu-deliverable" title={title} onClick={() => onArtifact({ type: 'image', artifact, title })}>
+            <ArtifactImage t={((key: string) => key) as any} artifact={artifact} className="cu-deliverable-media" alt={title} />
+            <span className="cu-deliverable-name">{title}</span>
+          </button>
+        )
+      })}
+      {files.map((artifact: any) => {
+        const title = artifact.meta?.path ?? artifact.name ?? artifact.id
+        return <button key={artifact.id} type="button" className="cu-artifact-link" onClick={() => onArtifact({ type: 'text', artifact, title })}><Icon name="doc" size={12} />&nbsp;{title}</button>
+      })}
+    </div>
+  )
+}
+
 /** The always-visible deliverable: the rendered image or the model's final answer. */
 function ResultCard({ t, zh, attempt, grade, question, info, onArtifact }: any) {
   const visual = (attempt.graderId ?? question?.graderId) === 'pelican-delivery-v1'
@@ -1946,12 +1985,20 @@ function ResultCard({ t, zh, attempt, grade, question, info, onArtifact }: any) 
             : <span className="cu-result-missing">{attempt.status === 'running' ? t('cu.runningShort') : t('cu.notProvided')}</span>}
         </div>
         {info.note ? <p className="cu-result-note">{info.note}</p> : null}
+        <WorkspaceDeliverables attempt={attempt} onArtifact={onArtifact} />
       </div>
     )
   }
 
   const animated = grade.result === 'animated' && grade.animationArtifact
-  const hero = animated ? grade.animationArtifact : grade.screenshotArtifact
+  const rawIsHtml = grade.rawArtifact?.kind === 'pelican-original-html'
+  const liveHtml = animated && rawIsHtml ? grade.rawArtifact : null
+  const liveSvg = animated && !rawIsHtml && grade.sanitizedArtifact?.id ? grade.sanitizedArtifact : null
+  const partialArtifacts = attempt.output?.partial === true && Array.isArray(attempt.output?.artifacts) && attempt.output.artifacts.length > 0
+  // One deliverable, one preview: the isolated live HTML/SVG is primary; the
+  // recorded GIF/PNG are evidence in the dialog only. Never repeat the raw
+  // workspace file underneath as a second thumbnail of the same result.
+  const hero = animated ? (grade.animationArtifact ?? grade.screenshotArtifact) : grade.screenshotArtifact
   const hasVisual = grade.result === 'animated' || grade.result === 'static' || grade.result === 'rendered'
   const motion = grade.animation && typeof grade.animation === 'object' ? grade.animation : null
   const buttons: any[] = []
@@ -1964,13 +2011,20 @@ function ResultCard({ t, zh, attempt, grade, question, info, onArtifact }: any) 
         <strong className="cu-result-title">{info.label}</strong>
         {hasVisual && grade.width ? <span className="cu-result-meta" title={grade.nonBackgroundPixels !== undefined ? `${grade.nonBackgroundPixels}/${grade.totalPixels} px` : undefined}>{grade.width}×{grade.height}{animated && motion ? ` · ${t('cu.result.motion', { frames: motion.sampledFrames, pairs: motion.movingPairs })}` : ''}</span> : null}
       </div>
-      {hero && hasVisual ? (
+      {liveHtml ? (
+        <iframe className="cu-result-image cu-result-live" sandbox="allow-scripts" referrerPolicy="no-referrer" loading="lazy" src={artifactUrl(liveHtml.id)} title={title} aria-label={title} />
+      ) : liveSvg ? (
+        <button type="button" className="cu-result-figure" aria-label={title} title={title} onClick={() => onArtifact(pelicanTarget(attempt, zh))}>
+          <ArtifactImage t={t} artifact={liveSvg} className="cu-result-image" alt={title} />
+        </button>
+      ) : hero && hasVisual ? (
         <button type="button" className="cu-result-figure" aria-label={title} title={title} onClick={() => onArtifact(pelicanTarget(attempt, zh))}>
           <ArtifactImage t={t} artifact={hero} className="cu-result-image" alt={title} />
         </button>
       ) : null}
       {buttons.length > 0 ? <div className="cu-result-actions">{buttons}</div> : null}
       {info.note ? <p className="cu-result-note">{info.note}</p> : null}
+      {grade.result === 'manual' || partialArtifacts ? <WorkspaceDeliverables attempt={attempt} onArtifact={onArtifact} /> : null}
     </div>
   )
 }
@@ -2130,19 +2184,20 @@ function ArtifactDialog({ t, target, onClose }: any) {
   const activeTab = pelican ? tab : ''
   const textArtifact = pelican ? (activeTab === 'original' ? target.originalSvg : activeTab === 'sanitized' ? target.sanitizedSvg : null) : target.type === 'text' ? target.artifact : null
   const inlineText = target.type === 'inline' ? String(target.text ?? '') : ''
+  const videoArtifact = target.type === 'video' ? target.artifact : null
   const imageArtifact = target.type === 'image' ? target.artifact : pelican && activeTab === 'animation' ? target.animation : pelican && activeTab === 'screenshot' ? target.screenshot : null
   useEffect(() => {
     let alive = true
-    if (target.type === 'inline' || target.type === 'image') { setText(''); setError(''); setLoading(false); return () => { alive = false } }
+    if (target.type === 'inline' || target.type === 'image' || target.type === 'video') { setText(''); setError(''); setLoading(false); return () => { alive = false } }
     if (!textArtifact?.id) { setText(''); setError(''); setLoading(false); return () => { alive = false } }
     setLoading(true); setError(''); setText('')
     fetch(artifactUrl(textArtifact.id)).then(async (response: any) => { if (!response.ok) throw new Error(`HTTP ${response.status}`); return response.text() }).then((value: string) => { if (alive) { setText(value); setLoading(false) } }).catch((cause: any) => { if (alive) { setError(t('cu.artifact.failed', { detail: errorText(cause) })); setLoading(false) } })
     return () => { alive = false }
   }, [target, textArtifact?.id, pelican, t])
-  const tabs: any[] = pelican ? [target.animation && ['animation', 'cu.artifact.animation'], target.screenshot && ['screenshot', target.animation ? 'cu.artifact.poster' : 'cu.artifact.screenshot'], target.sanitizedSvg && ['sanitized', 'cu.artifact.sanitized'], target.originalSvg && ['original', 'cu.artifact.original']].filter(Boolean) : []
+  const tabs: any[] = pelican ? [target.animation && ['animation', 'cu.artifact.animation'], target.screenshot && ['screenshot', target.animation ? 'cu.artifact.poster' : 'cu.artifact.screenshot'], target.sanitizedSvg && ['sanitized', 'cu.artifact.sanitized'], target.originalSvg && ['original', target.originalIsHtml ? 'cu.artifact.originalHtml' : 'cu.artifact.original']].filter(Boolean) : []
   return (
     <div className="cu-modal-backdrop" role="presentation" onMouseDown={(e: any) => { if (e.target === e.currentTarget) onClose() }}>
-      <div className={`cu-modal${pelican || target.type === 'text' ? ' is-wide' : ''}`} role="dialog" aria-modal="true" aria-labelledby="cu-artifact-title" tabIndex={-1}>
+      <div className={`cu-modal${pelican || target.type === 'text' || videoArtifact ? ' is-wide' : ''}`} role="dialog" aria-modal="true" aria-labelledby="cu-artifact-title" tabIndex={-1}>
         <div className="cu-modal-head">
           <div><h3 id="cu-artifact-title" className="cu-modal-title">{target.title ?? t('cu.artifact.view')}</h3><p className="cu-modal-sub">{t('cu.artifact.inert')}</p></div>
           <button type="button" className="cu-icon-btn" aria-label={t('cu.artifact.close')} onClick={onClose}><Icon name="close" /></button>
@@ -2150,6 +2205,7 @@ function ArtifactDialog({ t, target, onClose }: any) {
         <div className="cu-modal-body">
           {pelican && tabs.length > 0 && <div className="cu-tabs-inline" role="group">{tabs.map(([id, key]: any) => <button key={id} type="button" className="cu-inline-tab" aria-pressed={tab === id} onClick={() => setTab(id)}>{t(key)}</button>)}</div>}
           {imageArtifact ? <ArtifactImage t={t} artifact={imageArtifact} className="cu-image-modal" alt={target.title ?? t('cu.artifact.screenshot')} /> : null}
+          {videoArtifact ? <video className="cu-deliverable-video" controls playsInline preload="metadata" src={artifactUrl(videoArtifact.id)} aria-label={target.title ?? videoArtifact.name} /> : null}
           {target.type === 'inline' && <pre className="cu-pre" style={{ maxHeight: '60vh' }}>{inlineText}</pre>}
           {textArtifact && loading && <div className="cu-loading">{t('cu.artifact.loading')}</div>}
           {textArtifact && error && <div className="cu-error">{error}</div>}

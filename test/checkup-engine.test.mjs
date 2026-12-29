@@ -11,6 +11,8 @@ import { createCheckupStore } from '../host/checkup-store.js'
 import { createCheckupEngine } from '../host/checkup-runner.js'
 import { defaultCheckupQuestions, CHECKUP_PELICAN_PROMPT } from '../host/checkup.js'
 
+const PELICAN_HTML = '<!DOCTYPE html><html><head><style>@keyframes roll{from{transform:rotate(0)}to{transform:rotate(360deg)}} .wheel{animation:roll 1s linear infinite}</style></head><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle class="wheel" cx="50" cy="50" r="20" fill="red"/></svg><script>document.documentElement.dataset.ready="1"</script></body></html>'
+
 class FakeSession {
   constructor(spec) { this.spec = spec; this.files = new Map(); this.closed = false }
   async snapshot() { return { ok: true, files: [...this.files].map(([path, c]) => ({ path, type: 'file', bytes: Buffer.byteLength(c), sha256: '0'.repeat(64) })) } }
@@ -36,6 +38,16 @@ function makeHarness() {
   const stats = { active: 0, maxActive: 0, byModel: {}, auditCalls: 0, auditActive: 0, maxAuditActive: 0, auditOverlapWithModels: 0, auditBatchSizes: [], auditEfforts: [] }
   const mode = { limited: true, audit: 'violation', slow: false, releaseSlow: null, auditDelay: 8, staticRender: false }
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const renderer = {
+    async probe() { return { available: true, renderer: true, engine: 'playwright-chromium', version: 'fake', tag: 'chromium-fake' } },
+    async renderHtml(html, renderOptions = {}) {
+      const animated = mode.staticRender !== true
+      const animation = animated
+        ? { detected: true, sampledFrames: 18, sampleWindowMs: 2550, averageFrameGapMs: 150, distinctFrames: 18, movingPairs: 17, changes: Array(17).fill(500), maxChangedPixels: 500, maxChangedRatio: 500 / 1080000, declared: { cssAnimations: 1, smilElements: 0 }, cssAnimations: [{ type: 'CSSAnimation', playState: 'running', target: 'circle' }], smil: [] }
+        : { detected: false, sampledFrames: 18, sampleWindowMs: 2550, averageFrameGapMs: 150, distinctFrames: 1, movingPairs: 0, changes: Array(17).fill(0), maxChangedPixels: 0, maxChangedRatio: 0, declared: { cssAnimations: 0, smilElements: 0 }, cssAnimations: [], smil: [] }
+      return { ok: true, rendered: true, animated, timed_out: false, duration_ms: 3200, width: 1200, height: 900, non_empty: true, non_background_pixels: 1000, total_pixels: 1080000, png_base64: Buffer.from('fake html poster png').toString('base64'), png_bytes: 24, ...(renderOptions.includeGif === true && animated ? { gif_base64: Buffer.from('GIF89a-fake-animation-evidence').toString('base64'), gif_bytes: 31 } : {}), animation: { ...animation, ...(renderOptions.includeGif === true && animated ? { gif: { bytes: 31, width: 800, height: 600, frameGapMs: 150, loops: true } } : {}) }, dom_excerpt: '<html>fake html animation</html>', dom_truncated: false }
+    },
+  }
   const llm = {
     async listProviders() { return [{ id: 'prov' }] },
     async listModels() { return [{ id: 'good' }, { id: 'limited' }, { id: 'quiet' }, { id: 'slow' }, { id: 'auditor' }] },
@@ -93,23 +105,8 @@ function makeHarness() {
           }
           await sleep(30)
           const prompt = options.messages[0].content[0].text
-          if (model === 'good' && prompt.includes('pelican') && !options.messages.some(m => m.role === 'tool')) {
-            const args = JSON.stringify({ path: 'pelican.svg', content: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><circle cx="50" cy="50" r="20" fill="red"/></svg>' })
-            yield { type: 'block-start', index: 0, blockType: 'reasoning' }
-            yield { type: 'reasoning-delta', index: 0, text: 'I will draw a pelican on a bicycle.' }
-            yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'I will draw a pelican on a bicycle.' } }
-            yield { type: 'tool-call-delta', index: 1, id: 'call_1', name: 'workspace_write', argumentsDelta: args }
-            yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'call_1', name: 'workspace_write', arguments: args } }
-            yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 20 } }; yield { type: 'finish', reason: { kind: 'tool-calls' } }; return
-          }
-          if (model === 'good' && prompt.includes('pelican') && options.messages.filter(m => m.role === 'tool').length === 1) {
-            const args = JSON.stringify({ path: 'pelican.svg' })
-            yield { type: 'tool-call-delta', index: 0, id: 'call_2', name: 'preview_render', argumentsDelta: args }
-            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_2', name: 'preview_render', arguments: args } }
-            yield { type: 'usage', usage: { inputTokens: 15, outputTokens: 10 } }; yield { type: 'finish', reason: { kind: 'tool-calls' } }; return
-          }
-          if (prompt.includes('pelican')) {
-            yield* textChunks('Final SVG:\n```svg\n<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><circle cx="50" cy="50" r="20" fill="blue"/></svg>\n```', { inputTokens: 22, outputTokens: 30 })
+          if (prompt.includes('鹈鹕')) {
+            yield* textChunks(`Pelican HTML:\n\`\`\`html\n${PELICAN_HTML}\n\`\`\``, { inputTokens: 22, outputTokens: 30 })
             return
           }
           // Candy: a small provider reasoning stream followed by the final text.
@@ -124,8 +121,8 @@ function makeHarness() {
     },
   }
   async function* textChunks(text, usage) { yield { type: 'block-start', index: 0, blockType: 'text' }; yield { type: 'text-delta', index: 0, text }; yield { type: 'block-end', index: 0, block: { type: 'text', text } }; yield { type: 'usage', usage }; yield { type: 'finish', reason: { kind: 'stop' } } }
-  const engine = createCheckupEngine({ store, getLlm: () => llm, getAttachments: () => null, sandbox, webProxy: {}, log: () => {}, now: () => Date.now(), newId: (() => { let n = 0; return () => `test-${++n}` })() })
-  return { dir, store, sandbox, stats, mode, engine }
+  const engine = createCheckupEngine({ store, getLlm: () => llm, getAttachments: () => null, renderer, sandbox, webProxy: {}, log: () => {}, now: () => Date.now(), newId: (() => { let n = 0; return () => `test-${++n}` })() })
+  return { dir, store, sandbox, renderer, stats, mode, engine }
 }
 async function waitTerminal(engine, runId, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs
@@ -165,14 +162,18 @@ test('fake-LLM Host: three models, parallel limit 2, route error isolation, audi
   const pel = goodAttempts.find(a => a.questionId === 'builtin-pelican')
   assert.equal(pel.grade.result, 'animated')
   assert.equal(pel.grade.animated, true)
+  assert.equal(pel.grade.code, 'animated')
+  assert.equal(pel.grade.delivery, 'html')
+  assert.equal(pel.grade.rawArtifact.kind, 'pelican-original-html')
+  assert.equal(pel.grade.source, 'final-answer-last-html')
+  assert.equal(pel.grade.sanitizedArtifact, undefined)
   assert.equal(pel.grade.animationArtifact.mime, 'image/gif')
   assert.equal(pel.grade.animation.movingPairs, 17)
   assert.equal(pel.grade.animation.sampledFrames, 18)
-  assert.ok(pel.steps.find(s => s.name === 'preview_render').meta.animated === true, 'preview reports live motion telemetry to the model')
-  assert.ok(pel.steps.some(s => s.type === 'tool' && s.name === 'workspace_write' && s.status === 'ok' && s.changes?.[0]?.path === 'pelican.svg'))
-  assert.ok(pel.steps.some(s => s.type === 'tool' && s.name === 'preview_render'))
-  assert.equal(pel.usage.toolCalls, pel.steps.filter(s => s.type === 'tool').length, 'usage counts every tool call actually recorded in the attempt')
-  assert.ok(pel.usage.toolCalls >= 2)
+  assert.equal(pel.steps.filter(s => s.type === 'tool').length, 0, 'a direct single-file HTML answer needs no legacy tools')
+  assert.equal(pel.usage.toolCalls, 0)
+  const htmlArtifact = h.store.readArtifact(pel.grade.rawArtifact.id)
+  assert.ok(htmlArtifact && htmlArtifact.data.toString('utf8').startsWith('<!DOCTYPE html>'))
   assert.equal(goodAttempts.find(a => a.questionId === 'builtin-candy').usage.toolCalls, 0, 'a pure answer makes no tool calls')
   // Provider reasoning is persisted only from real reasoning deltas.
   const candyAttempt = goodAttempts.find(a => a.questionId === 'builtin-candy')
@@ -353,7 +354,8 @@ test('fake-LLM Host: a run freezes only its chosen questions, defaults to pelica
   assert.deepEqual(pelicanDetail.snapshot.jobs[0].questionIds, ['builtin-pelican'])
   assert.deepEqual(pelicanDetail.snapshot.jobs[0].attempts.map(a => a.questionId), ['builtin-pelican'])
   assert.equal(pelicanDetail.snapshot.jobs[0].attempts[0].grade.result, 'animated')
-  assert.equal(pelicanDetail.snapshot.jobs[0].attempts[0].steps.some(s => s.type === 'tool'), false, 'direct final SVG is graded without asking the fake quiet model for tools')
+  assert.equal(pelicanDetail.snapshot.jobs[0].attempts[0].grade.rawArtifact.kind, 'pelican-original-html')
+  assert.equal(pelicanDetail.snapshot.jobs[0].attempts[0].steps.some(s => s.type === 'tool'), false, 'direct final HTML is graded without asking the fake quiet model for tools')
 
   const rev = (await h.engine.getState()).config.rev
   const saved = await h.engine.saveConfig({ selectedQuestionIds: ['builtin-candy'] }, rev)
@@ -386,7 +388,7 @@ test('fake-LLM Host: a run freezes only its chosen questions, defaults to pelica
   await assert.rejects(() => h.engine.start(base), error => error.code === 'bad-questions' && /builtin-candy/.test(error.message))
 })
 
-test('fake-LLM Host: a rendered but motionless pelican SVG is rejected as static, never counted as animated', { timeout: 20000 }, async (t) => {
+test('fake-LLM Host: a rendered but motionless pelican HTML page is rejected as static, never counted as animated', { timeout: 20000 }, async (t) => {
   const h = makeHarness(); t.after(() => { h.engine.shutdown(); rmSync(h.dir, { recursive: true, force: true }) })
   h.mode.staticRender = true
   await h.engine.ready()
@@ -396,29 +398,31 @@ test('fake-LLM Host: a rendered but motionless pelican SVG is rejected as static
   const detail = await h.engine.getRunDetail(started.runId, 0)
   const attempt = detail.snapshot.jobs[0].attempts[0]
   assert.equal(attempt.grade.result, 'static')
-  assert.equal(attempt.grade.code, 'static-svg')
+  assert.equal(attempt.grade.code, 'static-html')
+  assert.equal(attempt.grade.delivery, 'html')
   assert.equal(attempt.grade.animated, false)
   assert.equal(attempt.grade.animation.movingPairs, 0)
-  assert.equal(attempt.grade.animation.sampledFrames, 2)
-  assert.match(attempt.grade.reason, /画面静止.*静态图不算完成/)
+  assert.equal(attempt.grade.animation.sampledFrames, 18)
+  assert.match(attempt.grade.reason, /画面静止.*静态页面不算完成/)
   assert.ok(attempt.grade.screenshotArtifact, 'the still poster stays inspectable as evidence')
   assert.equal(attempt.grade.animationArtifact, undefined, 'a still frame is never wrapped as an animated artifact')
   const artifacts = h.store.listRunArtifacts(started.runId)
   assert.ok(artifacts.some(item => item.kind === 'pelican-screenshot'))
+  assert.ok(artifacts.some(item => item.kind === 'pelican-original-html'))
   assert.ok(!artifacts.some(item => item.kind === 'pelican-animation'))
 })
 
-test('fake-LLM Host: stored built-in pelican is upgraded to the animated prompt without losing user overrides or touching runs', { timeout: 15000 }, async (t) => {
+test('fake-LLM Host: stored built-in pelican is upgraded to the HTML animation prompt without losing user overrides or touching runs', { timeout: 15000 }, async (t) => {
   const h = makeHarness(); t.after(() => { h.engine.shutdown(); rmSync(h.dir, { recursive: true, force: true }) })
   const old = { ...defaultCheckupQuestions(100).find(q => q.id === 'builtin-pelican'), version: 1, revision: 4, prompt: 'Generate an SVG of a pelican riding a bicycle.', promptVersion: 'pelican-en-v1', enabled: false, base: 'pure', overrides: { fsRead: true }, updatedAt: 123 }
   h.store.saveQuestion(old)
   await h.engine.ready()
   const state = await h.engine.getState()
   const upgraded = state.questions.find(q => q.id === 'builtin-pelican')
-  assert.equal(upgraded.promptVersion, 'pelican-en-v2-animated')
-  assert.equal(upgraded.version, 2)
+  assert.equal(upgraded.promptVersion, 'pelican-html-zh-v4-animated')
+  assert.equal(upgraded.version, 4)
   assert.equal(upgraded.prompt, CHECKUP_PELICAN_PROMPT)
-  assert.match(upgraded.answerRule, /实际播放/)
+  assert.match(upgraded.answerRule, /单文件 HTML.*隔离 Chromium.*画面随时间发生变化/)
   assert.equal(upgraded.revision, 5, 'template upgrade is a new revision')
   assert.equal(upgraded.enabled, false, 'the users enablement choice survives the upgrade')
   assert.equal(upgraded.base, 'pure')

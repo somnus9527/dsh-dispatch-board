@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -26,6 +26,9 @@ test('the Host entry imports from a real node_modules install', async (t) => {
   mkdirSync(packageDir, { recursive: true })
   for (const file of ['package.json', 'index.js']) cpSync(join(root, file), join(packageDir, file))
   cpSync(join(root, 'host'), join(packageDir, 'host'), { recursive: true })
+  // Runtime dependencies (playwright-core, gifenc) are installed beside the
+  // package by npm/pnpm; reuse the workspace install in this offline fixture.
+  symlinkSync(join(root, 'node_modules'), join(packageDir, 'node_modules'), 'dir')
 
   const mod = await import(pathToFileURL(join(packageDir, 'index.js')).href)
   assert.equal(mod.name, 'dsh-dispatch-board')

@@ -18,6 +18,24 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, truncateSync } from 'node:fs'
 import { dirname, isAbsolute, join, sep } from 'node:path'
 import { homedir } from 'node:os'
+/** Locate the DSH CLI bundled with the running desktop app for headless attempts. */
+function resolveCheckupHeadless() {
+  const explicit = process.env.CHECKUP_DSH_BIN
+  if (explicit) return { run: runHeadless, bin: explicit, ...(process.env.CHECKUP_DSH_NODE_SCRIPT === '1' ? { nodeArgs: [process.env.CHECKUP_DSH_SCRIPT].filter(Boolean) } : {}) }
+  const relative = ['node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js']
+  const roots = [dirname(process.execPath)]
+  const candidates = [
+    join(roots[0], '..', 'Resources', 'app', 'dsh', ...relative),
+    join(roots[0], 'resources', 'app', 'dsh', ...relative),
+    join(roots[0], 'Resources', 'app', 'dsh', ...relative),
+  ]
+  for (const script of candidates) {
+    if (!existsSync(script)) continue
+    return { run: runHeadless, bin: process.execPath, nodeArgs: [script], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
+  }
+  return null
+}
+
 let schemaFactory
 try {
   schemaFactory = (await import('@deepseek-ai/schemastery')).default
@@ -43,9 +61,10 @@ import {
   parseArenaReply, parseArenaReviewPost, ARENA_RULE_SEEDS, summarizeArenaRatings, arenaRulesVersionOf,
 } from './host/arena.js'
 import { createWorkspaceGitReader } from './host/workspace-git.js'
-import { CHECKUP_ARTIFACTS_DIR } from './host/checkup.js'
+import { CHECKUP_ARTIFACTS_DIR, sanitizeSvg } from './host/checkup.js'
 import { createCheckupStore, CheckupError } from './host/checkup-store.js'
-import { createCheckupSandbox } from './host/checkup-sandbox.js'
+import { createCheckupRenderer } from './host/checkup-renderer.js'
+import { runHeadless } from './host/checkup-headless.js'
 import { createCheckupEngine } from './host/checkup-runner.js'
 import { createCheckupWebProxy } from './host/checkup-web.js'
 
@@ -3532,7 +3551,8 @@ export function apply(ctx, config = {}) {
   const arenaLive = new Map()
   let checkupStore
   let checkupEngine
-  const checkupSandbox = createCheckupSandbox({ log: (message) => hostLog(ctx, `checkup sandbox: ${message}`) })
+  const checkupRenderer = createCheckupRenderer({ log: (message) => hostLog(ctx, `checkup renderer: ${message}`) })
+  const checkupHeadless = resolveCheckupHeadless()
   const checkupWeb = createCheckupWebProxy()
 
   /** The checkup ledger/engine over the same database; null before storage is open. */
@@ -3546,7 +3566,8 @@ export function apply(ctx, config = {}) {
           store: checkupStore,
           getLlm: () => arenaRuntime?.llm ?? null,
           getAttachments: () => checkupAttachments,
-          sandbox: checkupSandbox,
+          renderer: checkupRenderer,
+          headlessRunner: checkupHeadless,
           webProxy: checkupWeb,
           log: (message) => hostLog(ctx, `checkup: ${message}`),
         })
@@ -3588,6 +3609,7 @@ export function apply(ctx, config = {}) {
     arenaRuntime = null
     arenaStore = undefined
     try { checkupEngine?.shutdown() } catch { /* best effort */ }
+    try { void checkupRenderer.shutdown() } catch { /* best effort */ }
     checkupEngine = undefined
     checkupStore = undefined
     try {
@@ -5509,18 +5531,45 @@ export function apply(ctx, config = {}) {
         const artifact = checkupStore.readArtifact(artifactId)
         if (artifact === undefined) throw new CheckupError('artifact-not-found', '该产物不存在', 404)
         if (artifact.missing === true) throw new CheckupError('artifact-missing', '该产物的文件不在磁盘上', 404)
-        // Raw model output is never served as active markup: SVG/HTML/JS always
-        // come back as plain text with a sandboxing CSP. PNG screenshots keep
-        // their image type for the <img> viewer.
+        // Images are served with their real media type. Raw SVG never ships:
+        // it is sanitized first, and pre-sanitized SVG is re-checked before it
+        // is exposed as an image. Model HTML is only ever served as an opaque
+        // sandboxed document (inline scripts allowed, same-origin/network/forms
+        // denied) for the isolated live preview iframe. Video keeps ranged GET.
         const rawMime = String(artifact.mime ?? '')
-        const contentType = rawMime.startsWith('image/png') ? 'image/png'
-          : rawMime.startsWith('image/gif') ? 'image/gif'
-          : rawMime.startsWith('application/json') ? 'application/json; charset=utf-8'
-          : 'text/plain; charset=utf-8'
-        return new Response(artifact.data, { status: 200, headers: {
-          'content-type': contentType, 'cache-control': 'private, max-age=31536000, immutable',
-          'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox",
-        } })
+        const ext = String(artifact.ext ?? '').toLowerCase()
+        let body = artifact.data
+        let contentType = 'application/octet-stream'
+        if (artifact.kind === 'pelican-original-html') {
+          contentType = 'text/html; charset=utf-8'
+        } else if (artifact.kind === 'pelican-sanitized-svg' || (artifact.kind === 'result-svg' && rawMime.startsWith('image/svg'))) {
+          const clean = sanitizeSvg(body.toString('utf8'))
+          if (clean.ok !== true) return new Response('SVG 未通过安全净化', { status: 422, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox" } })
+          body = Buffer.from(clean.svg, 'utf8'); contentType = 'image/svg+xml; charset=utf-8'
+        } else if (['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif'].includes(rawMime.split(';')[0])) contentType = rawMime
+        else if (['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif'].includes('image/' + (ext === 'jpg' ? 'jpeg' : ext))) contentType = 'image/' + (ext === 'jpg' ? 'jpeg' : ext)
+        else if (rawMime === 'video/mp4' || rawMime === 'video/webm' || rawMime === 'video/quicktime') contentType = rawMime
+        else if (rawMime === 'application/json') contentType = 'application/json; charset=utf-8'
+        else contentType = 'text/plain; charset=utf-8'
+        const policy = contentType.startsWith('image/svg+xml')
+          ? "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'"
+          : contentType.startsWith('text/html')
+            ? "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'"
+            : "default-src 'none'; sandbox"
+        const baseHeaders = { 'content-type': contentType, 'cache-control': 'private, max-age=31536000, immutable', 'x-content-type-options': 'nosniff', 'content-security-policy': policy, ...(contentType.startsWith('text/html') ? { 'referrer-policy': 'no-referrer' } : {}), 'accept-ranges': 'bytes' }
+        if (contentType.startsWith('video/')) {
+          const range = request.headers.get('range')
+          const match = typeof range === 'string' ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null
+          if (match) {
+            const total = body.length
+            let startN = match[1] === '' ? Math.max(0, total - Number(match[2])) : Number(match[1])
+            let endN = match[1] !== '' && match[2] !== '' ? Number(match[2]) : total - 1
+            if (!Number.isFinite(startN) || !Number.isFinite(endN) || startN < 0 || startN >= total) return new Response(null, { status: 416, headers: { ...baseHeaders, 'content-range': `bytes */${total}` } })
+            endN = Math.min(endN, total - 1)
+            return new Response(body.subarray(startN, endN + 1), { status: 206, headers: { ...baseHeaders, 'content-range': `bytes ${startN}-${endN}/${total}`, 'content-length': String(endN - startN + 1) } })
+          }
+        }
+        return new Response(body, { status: 200, headers: baseHeaders })
       }
       const runId = url.searchParams.get('runId')
       if (runId !== null && runId.length > 0) return engine.getRunDetail(runId, Number(url.searchParams.get('after') ?? '0') || 0)

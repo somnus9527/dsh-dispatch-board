@@ -684,6 +684,14 @@ test('checkup artifact routes return raw PNG/GIF bytes and inert source text wit
   const request = store.writeArtifact({
     runId, attemptId, kind: 'round-1-request', ext: 'json', mime: 'application/json', data: '{"temperature":0}', name: '第 1 轮确切请求',
   })
+  const sanitizedSvg = store.writeArtifact({
+    runId, attemptId, kind: 'pelican-sanitized-svg', ext: 'svg', mime: 'text/plain; charset=utf-8',
+    data: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/></svg>', name: '净化后的 SVG（渲染用）',
+  })
+  const htmlSource = '<!DOCTYPE html><html><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" fill="#fc0"/></svg><script>document.body.dataset.ran="1"</script></body></html>'
+  const html = store.writeArtifact({
+    runId, attemptId, kind: 'pelican-original-html', ext: 'html', mime: 'text/plain; charset=utf-8', data: htmlSource, name: '模型提交的 HTML 源码',
+  })
   db.close()
 
   const image = await h.raw(`/checkup?artifact=${screenshot.id}`)
@@ -705,6 +713,32 @@ test('checkup artifact routes return raw PNG/GIF bytes and inert source text wit
   assert.equal(text.headers.get('content-type'), 'text/plain; charset=utf-8', 'SVG is evidence source, never an active image document')
   assert.equal(text.headers.get('x-content-type-options'), 'nosniff')
   assert.equal(await text.text(), svgSource)
+
+  // Historical SVG attempts: the pre-sanitized artifact can back the smooth
+  // inline preview as a real image, never as unsanitized text/html.
+  const svgImage = await h.raw(`/checkup?artifact=${sanitizedSvg.id}`)
+  assert.equal(svgImage.status, 200)
+  assert.equal(svgImage.headers.get('content-type'), 'image/svg+xml; charset=utf-8')
+  assert.equal(svgImage.headers.get('content-security-policy'), "default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'")
+  assert.match(await svgImage.text(), /^<svg /)
+
+  // New HTML attempts: served as HTML only under an opaque sandbox with inline
+  // script/style allowed and same-origin/network/forms/base URLs denied.
+  const liveHtml = await h.raw(`/checkup?artifact=${html.id}`)
+  assert.equal(liveHtml.status, 200)
+  assert.equal(liveHtml.headers.get('content-type'), 'text/html; charset=utf-8')
+  assert.equal(liveHtml.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(liveHtml.headers.get('referrer-policy'), 'no-referrer')
+  const htmlCsp = liveHtml.headers.get('content-security-policy')
+  assert.match(htmlCsp, /^sandbox allow-scripts;/)
+  assert.match(htmlCsp, /default-src 'none'/)
+  assert.match(htmlCsp, /script-src 'unsafe-inline'/)
+  assert.match(htmlCsp, /style-src 'unsafe-inline'/)
+  assert.match(htmlCsp, /connect-src 'none'/)
+  assert.match(htmlCsp, /form-action 'none'/)
+  assert.match(htmlCsp, /base-uri 'none'/)
+  assert.equal(htmlCsp.includes('allow-same-origin'), false)
+  assert.equal(await liveHtml.text(), htmlSource)
 
   const round = await h.raw(`/checkup?artifact=${request.id}`)
   assert.equal(round.status, 200)

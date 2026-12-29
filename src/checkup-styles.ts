@@ -500,6 +500,7 @@ export const CHECKUP_CSS = `
 }
 .cu-result-figure:hover { border-color: var(--dsw-alias-border-l4); }
 .cu-result-image { display: block; width: 100%; height: auto; max-height: min(52vh, 420px); object-fit: contain; }
+.cu-result-live { margin: 8px 0 0; aspect-ratio: 4 / 3; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--cu-r-sm); background: var(--dsw-static-neutral-bluish-00); }
 .cu-result-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .cu-result-open { padding-left: 6px; padding-right: 8px; color: var(--cu-info-ink); }
 .cu-result-note { margin: 6px 0 0; color: var(--dsw-alias-label-secondary); font-size: var(--cu-fs-xs); line-height: 1.55; overflow-wrap: anywhere; }
@@ -609,4 +610,11 @@ export const CHECKUP_CSS = `
   .cu-process-body { max-height: min(40vh, 360px); }
   .cu-trace-detail { margin-left: 24px; }
 }
+
+/* Deliverables produced inside the model's disposable workspace. Source SVG, raster images, GIF and video all stay viewable. */
+.cu-deliverables { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; align-items: flex-start; }
+.cu-deliverable { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.cu-deliverable-media { display: block; max-width: 100%; max-height: 220px; width: auto; height: auto; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l2); background: #fff; object-fit: contain; }
+.cu-deliverable-name { font-size: 12px; color: var(--dsw-alias-label-secondary); max-width: 240px; overflow-wrap: anywhere; }
+.cu-deliverable-video { display: block; width: 100%; max-height: 60vh; border-radius: 10px; background: #000; }
 `

@@ -24,7 +24,7 @@ export class CheckupError extends Error {
 export const CHECKUP_DEFAULT_CONFIG = Object.freeze({
   rev: 0,
   defaultParallel: 3,
-  attemptBudgetMs: 600000,
+  attemptBudgetMs: 0,
   selectedModels: [],
   selectedQuestionIds: [...CHECKUP_DEFAULT_SELECTED_QUESTIONS],
   auditModel: null,

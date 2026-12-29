@@ -9,13 +9,17 @@
  * append-only evidence ids; failures and retries always create new attempts.
  */
 import { randomUUID, createHash } from 'node:crypto'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, lstatSync, readFileSync, copyFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, extname, relative, sep } from 'node:path'
+import { modelPatchText, CHECKUP_PROGRESS_PLUGIN } from './checkup-headless.js'
 import {
   CHECKUP_DEFAULT_PARALLEL, CHECKUP_MAX_PARALLEL, CHECKUP_MAX_MODELS, CHECKUP_DEFAULT_BUDGET_MS, CHECKUP_MIN_BUDGET_MS, CHECKUP_MAX_BUDGET_MS,
   CHECKUP_DEFAULT_COMMAND_TIMEOUT_MS, CHECKUP_DEFAULT_OUTPUT_LIMIT, CHECKUP_DEFAULT_MAX_ROUNDS,
   CHECKUP_DEFAULT_WORK_BYTES, CHECKUP_DEFAULT_TMP_BYTES, CHECKUP_SNAPSHOT_VERSION, CHECKUP_RULES_VERSION,
-  CHECKUP_TOOL_SCHEMA_VERSION, CHECKUP_SANDBOX_IMAGE, CHECKUP_CANDY_ANSWER,
+  CHECKUP_TOOL_SCHEMA_VERSION, CHECKUP_SANDBOX_IMAGE, CHECKUP_RENDERER_ID, CHECKUP_CANDY_ANSWER,
   defaultCheckupQuestions, validateQuestionInput, duplicateCheckupQuestion, snapshotQuestion, toolsForCapabilities, toolCapabilityRequired,
-  effectiveCapabilities, gradeCandyFinal, gradeCustomExact, extractSvgCandidates, sanitizeSvg,
+  effectiveCapabilities, gradeCandyFinal, gradeCustomExact, extractHtmlCandidates,
   parseAuditOutput, buildAuditSystemPrompt, buildAuditUserPrompt, buildBatchAuditSystemPrompt, buildBatchAuditUserPrompt, parseBatchAuditOutput,
   auditRulesFor, resolveJobVerdict, summarizeRun,
   latestOf, stepEvidenceText, CHECKUP_PELICAN_SYSTEM_NOTE,
@@ -35,6 +39,8 @@ const CAPACITY_JOB = new Set(['running', 'auditing'])
 const BATCH_AUDIT_TRACE_BUDGET = 360000
 const TERMINAL_JOB = new Set(['done', 'failed', 'cancelled', 'interrupted'])
 const PURPLE = undefined
+const HEADLESS_PROGRESS_INTERVAL_MS = 450
+const HTML_MAX_BYTES = 2 * 1024 * 1024
 
 function clone(value) { return value === undefined ? undefined : JSON.parse(JSON.stringify(value)) }
 function byteLength(text) { return Buffer.byteLength(String(text ?? ''), 'utf8') }
@@ -138,7 +144,9 @@ export function createCheckupEngine(deps) {
   const store = deps.store
   const getLlm = deps.getLlm ?? (() => null)
   const getAttachments = deps.getAttachments ?? (() => undefined)
-  const sandbox = deps.sandbox
+  const sandbox = deps.sandbox ?? null
+  const renderer = deps.renderer ?? null
+  const headlessRunner = deps.headlessRunner ?? null
   const webProxy = deps.webProxy
   const log = deps.log ?? (() => {})
   const clock = deps.now ?? (() => Date.now())
@@ -154,7 +162,15 @@ export function createCheckupEngine(deps) {
   const llmOf = () => { const value = getLlm(); return value && typeof value.stream === 'function' ? value : null }
 
   async function probeSandbox(force = false) {
-    if (sandbox === undefined || sandbox === null) return { available: false, docker: false, image: false, error: 'sandbox-unavailable', detail: 'Docker 沙箱未配置' }
+    if (renderer !== null && typeof renderer.probe === 'function') {
+      const stamp = Date.now()
+      if (!force && probeCache.value !== null && probeCache.value.renderer === true && stamp - probeCache.at < 2500) return probeCache.value
+      let value = await renderer.probe().catch(error => ({ available: false, renderer: false, error: 'renderer-unavailable', detail: errorMessage(error) }))
+      if (headlessRunner === null && (sandbox === undefined || sandbox === null)) value = { ...value, available: false, error: 'headless-unavailable', detail: '未找到随 DSH 客户端提供的 headless 执行入口' }
+      probeCache = { at: Date.now(), value, pending: null }
+      return value
+    }
+    if (sandbox === undefined || sandbox === null) return { available: false, docker: false, image: false, error: 'sandbox-unavailable', detail: '执行运行时未配置' }
     const stamp = Date.now()
     if (!force && probeCache.value !== null && stamp - probeCache.at < 2500) return probeCache.value
     if (probeCache.pending !== null && !force) return probeCache.pending
@@ -255,7 +271,7 @@ export function createCheckupEngine(deps) {
       out.defaultParallel = patch.defaultParallel
     }
     if (patch.attemptBudgetMs !== undefined) {
-      if (!Number.isInteger(patch.attemptBudgetMs) || patch.attemptBudgetMs < CHECKUP_MIN_BUDGET_MS || patch.attemptBudgetMs > CHECKUP_MAX_BUDGET_MS) throw new CheckupError('bad-config', `单题总预算必须在 ${CHECKUP_MIN_BUDGET_MS / 60000}–${CHECKUP_MAX_BUDGET_MS / 60000} 分钟之间`, 400)
+      if (!Number.isInteger(patch.attemptBudgetMs) || (patch.attemptBudgetMs !== 0 && (patch.attemptBudgetMs < CHECKUP_MIN_BUDGET_MS || patch.attemptBudgetMs > CHECKUP_MAX_BUDGET_MS))) throw new CheckupError('bad-config', `单题总预算填 0（不限制）或 ${CHECKUP_MIN_BUDGET_MS / 60000}–${CHECKUP_MAX_BUDGET_MS / 60000} 分钟`, 400)
       out.attemptBudgetMs = patch.attemptBudgetMs
     }
     if (patch.selectedModels !== undefined) {
@@ -452,7 +468,7 @@ export function createCheckupEngine(deps) {
     const chosen = requestedQuestionIds.map(id => enabledById.get(id))
     if (body.defaultParallel !== undefined && (!Number.isInteger(body.defaultParallel) || body.defaultParallel < 1 || body.defaultParallel > CHECKUP_MAX_PARALLEL)) throw new CheckupError('bad-config', `同时测试的模型数必须是 1–${CHECKUP_MAX_PARALLEL} 的整数`, 400)
     const parallelLimit = body.defaultParallel !== undefined ? body.defaultParallel : config.defaultParallel
-    if (body.attemptBudgetMs !== undefined && (!Number.isInteger(body.attemptBudgetMs) || body.attemptBudgetMs < CHECKUP_MIN_BUDGET_MS || body.attemptBudgetMs > CHECKUP_MAX_BUDGET_MS)) throw new CheckupError('bad-config', '单题总预算超出允许范围', 400)
+    if (body.attemptBudgetMs !== undefined && (!Number.isInteger(body.attemptBudgetMs) || (body.attemptBudgetMs !== 0 && (body.attemptBudgetMs < CHECKUP_MIN_BUDGET_MS || body.attemptBudgetMs > CHECKUP_MAX_BUDGET_MS)))) throw new CheckupError('bad-config', '单题总预算须填 0（不限制）或允许的分钟数', 400)
     const attemptBudgetMs = body.attemptBudgetMs !== undefined ? body.attemptBudgetMs : config.attemptBudgetMs
     const auditModel = body.auditModel !== undefined ? normalizeAuditModel(body.auditModel) : normalizeAuditModel(config.auditModel)
     const verified = await validateModelsAgainstCatalog(models, auditModel)
@@ -461,7 +477,7 @@ export function createCheckupEngine(deps) {
     const needsSandbox = snapshots.some(q => q.sandboxRequired)
     const probe = await probeSandbox(true)
     if (needsSandbox && probe.available !== true) {
-      throw new CheckupError('sandbox-unavailable', `Docker 沙箱不可用：${probe.detail ?? probe.error ?? '未知原因'}。依赖沙箱/渲染的题不可执行；可把它们改为纯作答态（鹈鹕仍需渲染器），或先安装并构建沙箱镜像，绝不会回退到宿主机执行模型代码。`, 409)
+      throw new CheckupError('sandbox-unavailable', `渲染/执行运行时不可用：${probe.detail ?? probe.error ?? '未知原因'}。依赖本地工具或渲染的题不可执行；请检查本机 Playwright Chromium 渲染器（首次会自动安装）。`, 409)
     }
     const auditSame = verified.auditModel !== null && verified.models.some(model => model.provider === verified.auditModel.provider && model.model === verified.auditModel.model)
     const now = clock()
@@ -617,7 +633,7 @@ export function createCheckupEngine(deps) {
     const needsSandbox = plan.questions.some(q => newJobs.some(job => job.questionIds.includes(q.id)) && q.sandboxRequired)
     if (needsSandbox) {
       const probe = await probeSandbox(true)
-      if (probe.available !== true) throw new CheckupError('sandbox-unavailable', `Docker 沙箱不可用：${probe.detail ?? probe.error ?? '未知原因'}。重试未执行，未回退到宿主机。`, 409)
+      if (probe.available !== true) throw new CheckupError('sandbox-unavailable', `渲染/执行运行时不可用：${probe.detail ?? probe.error ?? '未知原因'}。重试未执行。`, 409)
       plan.sandbox = { ...(plan.sandbox ?? {}), required: true, imageId: plan.sandbox?.imageId ?? probe.imageId ?? null, imageTag: plan.sandbox?.imageTag ?? probe.imageTag ?? CHECKUP_SANDBOX_IMAGE }
     }
     const newRunId = `run-${newId()}`
@@ -894,7 +910,295 @@ export function createCheckupEngine(deps) {
 
   /* ── one attempt: a fresh sandbox, bounded tool loop, frozen evidence ── */
 
+  /** Shared grading closure; headless attempts get their own attempt/abort scope. */
+  function makeGradingTools(run, attempt, attemptAbort) {
+  async function gradePelican(final, sandboxSession) {
+    const candidates = extractHtmlCandidates(final)
+    let raw = candidates.length > 0 ? candidates[candidates.length - 1] : null
+    let source = candidates.length > 0 ? 'final-answer-last-html' : null
+    if (raw === null && sandboxSession !== null) {
+      try {
+        const snap = await sandboxSession.snapshot({ signal: attemptAbort.signal })
+        const htmlFiles = (snap.files ?? []).filter(item => item.type === 'file' && /\.html?$/i.test(item.path))
+        if (htmlFiles.length > 0) {
+          const mentioned = [...String(final ?? '').matchAll(/[A-Za-z0-9_./-]+\.html?\b/gi)].map(match => match[0].replace(/^\.\//, ''))
+          let chosen = null
+          for (const name of mentioned) {
+            chosen = htmlFiles.find(item => item.path === name || item.path.endsWith(`/${name}`) || name.endsWith(`/${item.path}`)) ?? chosen
+          }
+          if (chosen === null && htmlFiles.length === 1) chosen = htmlFiles[0]
+          if (chosen === null) return { result: 'no-html', answer: null, code: 'ambiguous-html-files', reason: '最终回答里没有完整的单文件 HTML，工作区有多个 HTML 文件且未明确唯一路径，无法确定最终交付物。' }
+          const read = await sandboxSession.read({ path: chosen.path }, { signal: attemptAbort.signal })
+          if (read.ok === true && read.truncated !== true) { raw = read.text; source = `workspace:${chosen.path}` }
+        }
+      } catch (error) { if (isAbortError(error) || attemptAbort.signal.aborted) throw error }
+    }
+    if (raw === null) return { result: 'no-html', answer: null, code: 'no-html', reason: '最终回答里没有完整的单文件 HTML（<html>…</html>）代码块，工作区也没有可用的 .html 文件。' }
+    if (!/<html\b/i.test(raw)) return { result: 'no-html', answer: null, code: 'not-html-document', reason: '提交的代码不是完整的 HTML 文档（缺少 <html>…</html>）。', source }
+    if (!/<svg\b/i.test(raw)) return { result: 'no-html', answer: null, code: 'inline-svg-missing', reason: '提交的 HTML 里没有内联 <svg> 元素；鹈鹕题要求包含内联 SVG 的单文件 HTML。', source }
+    if (byteLength(raw) > HTML_MAX_BYTES) return { result: 'no-html', answer: null, code: 'html-too-large', reason: `提交的 HTML 超过 ${Math.round(HTML_MAX_BYTES / 1024 / 1024)} MB 上限，无法在隔离浏览器中验证。`, source }
+    const rawArtifact = store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind: 'pelican-original-html', ext: 'html', mime: 'text/plain; charset=utf-8', data: raw, name: '模型提交的 HTML 源码', meta: { source, bytes: byteLength(raw), sha256: sha256Hex(raw) } })
+    if (renderer === null || typeof renderer.renderHtml !== 'function') return { result: 'render-failed', answer: null, reason: 'HTML 隔离渲染器不可用，未能在浏览器中验证动画。', code: 'render-env-unavailable', rawArtifact, source }
+    let rendered
+    try { rendered = await renderer.renderHtml(raw, { includeGif: true, signal: attemptAbort.signal }) }
+    catch (error) {
+      if (isAbortError(error) || attemptAbort.signal.aborted || error?.code === 'renderer-aborted') throw error
+      return { result: 'render-failed', answer: null, reason: `HTML 渲染器异常：${errorMessage(error)}`, code: 'render-env-error', rawArtifact, source }
+    }
+    if (rendered?.aborted === true) throw Object.assign(new Error('渲染已取消'), { code: 'aborted' })
+    if (rendered?.ok !== true) return { result: 'render-failed', answer: null, reason: `HTML 隔离渲染失败：${rendered?.detail ?? rendered?.error ?? '未知错误'}`, code: rendered?.error ?? 'render-env-error', rawArtifact, source }
+    let screenshotArtifact = null
+    if (typeof rendered.png_base64 === 'string' && rendered.png_base64.length > 0) {
+      try {
+        screenshotArtifact = store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind: 'pelican-screenshot', ext: 'png', mime: 'image/png', data: Buffer.from(rendered.png_base64, 'base64'), name: '鹈鹕渲染静帧（证据）', meta: { width: rendered.width ?? null, height: rendered.height ?? null, nonEmpty: rendered.non_empty === true } })
+      } catch {}
+    }
+    let animationArtifact = null
+    const motion = rendered.animation && typeof rendered.animation === 'object' ? rendered.animation : null
+    if (rendered.rendered === true && rendered.non_empty === true && rendered.animated === true) {
+      if (typeof rendered.gif_base64 === 'string' && rendered.gif_base64.length > 0) {
+        try {
+          const gifData = Buffer.from(rendered.gif_base64, 'base64')
+          animationArtifact = store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind: 'pelican-animation', ext: 'gif', mime: 'image/gif', data: gifData, name: '鹈鹕实际播放动画', meta: { width: motion?.gif?.width ?? null, height: motion?.gif?.height ?? null, frameGapMs: motion?.gif?.frameGapMs ?? null, sampledFrames: motion?.sampledFrames ?? null } })
+        } catch (error) { log(`animation artifact save failed: ${errorMessage(error)}`) }
+      }
+    }
+    const details = {
+      width: rendered.width ?? 0, height: rendered.height ?? 0, nonEmpty: rendered.non_empty === true,
+      nonBackgroundPixels: rendered.non_background_pixels ?? 0, totalPixels: rendered.total_pixels ?? 0, renderDurationMs: rendered.duration_ms ?? 0,
+      screenshotArtifact, ...(animationArtifact === null ? {} : { animationArtifact }), rawArtifact, source, delivery: 'html',
+      animated: rendered.animated === true,
+      ...(motion === null ? {} : { animation: { sampledFrames: motion.sampledFrames ?? 0, sampleWindowMs: motion.sampleWindowMs ?? 0, averageFrameGapMs: motion.averageFrameGapMs ?? 0, movingPairs: motion.movingPairs ?? 0, distinctFrames: motion.distinctFrames ?? 1, maxChangedPixels: motion.maxChangedPixels ?? 0, maxChangedRatio: motion.maxChangedRatio ?? 0, declared: motion.declared ?? { cssAnimations: 0, smilElements: 0 }, ...(motion.gif ? { gif: motion.gif } : {}) } }),
+    }
+    if (rendered.rendered === true && rendered.non_empty === true) {
+      if (rendered.animated !== true) {
+        return { result: 'static', answer: null, code: 'static-html', reason: `画面静止，未通过动态验收：单文件 HTML 能在隔离浏览器中运行并渲染，但采样 ${motion?.sampledFrames ?? 0} 帧只有 ${motion?.movingPairs ?? 0} 对相邻画面发生变化；鹈鹕题要求实际播放出可见动画，静态页面不算完成。`, ...details }
+      }
+      if (animationArtifact === null) {
+        return { result: 'render-failed', answer: null, code: 'animation-evidence-missing', reason: '检测到画面运动，但隔离环境未能保存可播放的动画证据；不以静帧冒充动画。', ...details }
+      }
+      return { result: 'animated', answer: null, code: 'animated', reason: `动画已播放：单文件 HTML 在离线隔离 Chromium 中实际运行（离线、外部请求全部中止）。${motion?.sampledFrames ?? 0} 帧采样、${motion?.sampleWindowMs ?? 0}ms 时间窗内，有 ${motion?.movingPairs ?? 0} 对相邻画面发生变化，单对最多 ${motion?.maxChangedPixels ?? 0} 个像素变化。画技、流畅度和动作质量由人观察，不自动评分。`, ...details }
+    }
+    return { result: 'render-failed', answer: null, code: rendered.timed_out === true ? 'render-timeout' : 'render-failed', reason: rendered.timed_out === true ? 'Chromium 渲染超时，未能出图。' : `HTML 渲染未得到非空画面：${rendered.detail ?? 'unknown'}`, ...details }
+  }
+
+  async function gradeCompletedAttempt(questionEngine, final, sandboxSession) {
+    if (questionEngine.graderId === 'candy-final-v1') return gradeCandyFinal(final)
+    if (questionEngine.graderId === 'pelican-delivery-v1') return gradePelican(final, sandboxSession)
+    if (questionEngine.graderId === 'custom-exact-v1') return gradeCustomExact(final, questionEngine.acceptedAnswers ?? [])
+    if (questionEngine.graderId === 'custom-manual-v1') return { result: 'manual', answer: null, code: 'manual', reason: '人工复核题：不自动判定对错，等待你查看最终回答。' }
+    return { result: 'unclear', answer: null, code: 'unknown-grader', reason: `未知判分器 ${String(questionEngine.graderId)}` }
+  }
+    return gradeCompletedAttempt
+  }
+
+  /** Collect model-produced deliverables from the disposable attempt cwd. */
+  function collectWorkspaceFiles(cwd) {
+    const files = []; let total = 0
+    const walk = (dir, depth) => {
+      if (depth > 8 || files.length >= 96 || total > 160 * 1024 * 1024) return
+      let names = []
+      try { names = readdirSync(dir) } catch { return }
+      for (const name of names.sort()) {
+        if (name === 'node_modules' || name === '.git' || name === '.cache') continue
+        const abs = join(dir, name); let st
+        try { st = lstatSync(abs) } catch { continue }
+        if (st.isSymbolicLink()) continue
+        if (st.isDirectory()) { walk(abs, depth + 1); continue }
+        if (!st.isFile() || st.size > 128 * 1024 * 1024 || total + st.size > 160 * 1024 * 1024) continue
+        const rel = relative(cwd, abs).split(sep).join('/')
+        const ext = extname(name).toLowerCase()
+        const mime = ({ '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.html': 'text/plain; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json' })[ext]
+        if (mime === undefined) continue
+        try { const data = readFileSync(abs); total += data.length; files.push({ path: rel, bytes: data.length, mime, ext: ext.slice(1), data, sha256: createHash('sha256').update(data).digest('hex') }) } catch {}
+      }
+    }
+    walk(cwd, 0)
+    return files
+  }
+
+  /** Persist whatever the tested model already wrote, including before a timeout. */
+  function storeWorkspaceDeliverables(run, attempt, cwd) {
+    const files = collectWorkspaceFiles(cwd)
+    const refs = []
+    for (const file of files) {
+      const isImage = file.mime.startsWith('image/')
+      const kind = file.ext === 'svg' ? 'result-svg' : isImage ? 'result-image' : file.mime.startsWith('video/') ? 'result-video' : 'result-file'
+      try { refs.push(store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind, ext: file.ext, mime: file.mime, data: file.data, name: `工作区成品 ${file.path}`, meta: { path: file.path, bytes: file.bytes, sha256: file.sha256 } })) } catch {}
+    }
+    return { files, refs }
+  }
+
+  /** One attempt executed by DSH headless with its native coding tools. */
+  async function runHeadlessAttempt({ run, job, question, jobSignal }) {
+    const attempt = newAttemptRecord(run, job, question)
+    const maxRounds = Math.max(1, Number(run.plan.limits?.maxRounds) || CHECKUP_DEFAULT_MAX_ROUNDS)
+    const configuredBudget = Number(run.plan.attemptBudgetMs)
+    // 0 (or an older missing value that resolves to the new 0 default) means no
+    // wall-clock cap; a positive value is an explicit per-attempt limit.
+    const budgetMs = Number.isFinite(configuredBudget) && configuredBudget > 0 ? Math.max(1000, configuredBudget) : 0
+    const stampStart = attempt.startedAt
+    let progressTimer = null
+    let lastPersistAt = 0
+    let progressClosed = false
+    const clearProgress = () => { if (progressTimer !== null) { clearTimeout(progressTimer); progressTimer = null } }
+    const persist = () => { clearProgress(); lastPersistAt = Date.now(); store.saveAttempt(attempt); emitAttemptEvent(attempt) }
+    // Running attempts previously lived only in memory until they finished.
+    // Flush a throttled snapshot so the panel sees live steps/tool calls/token
+    // usage while the model is still working; the final persist is immediate.
+    const scheduleProgress = () => {
+      if (progressClosed || progressTimer !== null) return
+      const wait = Math.max(0, HEADLESS_PROGRESS_INTERVAL_MS - (Date.now() - lastPersistAt))
+      progressTimer = setTimeout(() => {
+        progressTimer = null
+        if (progressClosed) return
+        try { persist() } catch (error) { log(`checkup progress persist failed: ${errorMessage(error)}`) }
+      }, wait)
+      progressTimer.unref?.()
+    }
+    persist()
+    const root = mkdtempSync(join(tmpdir(), 'dsh-checkup-attempt-'))
+    const cwd = join(root, 'work'); mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const patchFile = join(root, 'attempt.patch.yml')
+    const progressFile = join(root, 'progress.ndjson')
+    let finalText = ''
+    let timedOut = false
+    let stopped = false
+    let abortController = null
+    let livePending = null
+    let liveTimer = null
+    let liveRound = 1
+    const onJobAbort = () => { stopped = true; try { abortController?.abort() } catch {} }
+    if (jobSignal.aborted) onJobAbort(); else jobSignal.addEventListener?.('abort', onJobAbort, { once: true })
+    try {
+      copyFileSync(new URL('./checkup-progress-plugin.js', import.meta.url), join(root, CHECKUP_PROGRESS_PLUGIN))
+      writeFileSync(patchFile, modelPatchText(job.model, { progressFile }), { mode: 0o600 })
+      const spec = headlessRunner
+      if (spec === null || typeof spec.run !== 'function') { const error = new Error('DSH headless 运行器未配置'); error.code = 'headless-unconfigured'; throw error }
+      abortController = new AbortController()
+      let round = 0
+      let replyStep = null
+      const toolSteps = new Map()
+      const flushLive = () => {
+        if (liveTimer !== null) { clearTimeout(liveTimer); liveTimer = null }
+        if (livePending === null) return
+        const delta = livePending; livePending = null
+        try { emit(run.id, { type: 'delta', attemptId: attempt.id, round: delta.round, channel: delta.channel, text: delta.text }, clock()) }
+        catch (error) { log(`checkup live delta failed: ${errorMessage(error)}`) }
+      }
+      const pushLive = (channel, text, roundNumber) => {
+        if (!text) return
+        if (livePending !== null && (livePending.channel !== channel || livePending.round !== roundNumber)) flushLive()
+        if (livePending === null) livePending = { channel, round: roundNumber, text: '' }
+        livePending.text += text
+        if (livePending.text.length >= 384) flushLive()
+        else if (liveTimer === null) { liveTimer = setTimeout(flushLive, 70); liveTimer.unref?.() }
+      }
+      const onProgress = (record) => {
+        if (record === null || typeof record !== 'object') return
+        if (record.type === 'stream_start') {
+          if (liveTimer !== null) { clearTimeout(liveTimer); liveTimer = null }
+          livePending = null
+          if (Number.isInteger(record.step)) liveRound = Math.max(1, record.step)
+          try { emit(run.id, { type: 'live-reset', attemptId: attempt.id }, clock()) } catch {}
+          return
+        }
+        if (record.type === 'stream_end') {
+          flushLive()
+          // An abandoned provider attempt must not leave its partial text
+          // visible; a committed one is replaced by the next attempt snapshot.
+          if (record.outcome !== 'committed') { try { emit(run.id, { type: 'live-reset', attemptId: attempt.id }, clock()) } catch {} }
+          return
+        }
+        if (record.type !== 'delta' || (record.channel !== 'reasoning' && record.channel !== 'text')) return
+        if (Number.isInteger(record.step)) liveRound = Math.max(1, record.step)
+        pushLive(record.channel, String(record.text ?? ''), liveRound)
+      }
+      const nextStepId = () => `step:${attempt.id}:${String(attempt.steps.length + 1).padStart(4, '0')}`
+      const ensureReply = () => {
+        if (replyStep !== null) return replyStep
+        replyStep = { id: nextStepId(), type: 'reply', at: clock(), round: Math.max(1, round), status: 'complete', text: '', reasoning: '', reasoningChars: 0, reasoningSource: 'provider', finish: null }
+        attempt.steps.push(replyStep); return replyStep
+      }
+      const onEvent = (event) => {
+        if (event.type === 'status') {
+          if (event.phase === 'step_start') { round = Number.isInteger(event.step) ? event.step : round + 1; replyStep = null }
+          if (event.phase === 'step_end' && event.usage && typeof event.usage === 'object') {
+            attempt.usage.calls = Math.max(attempt.usage.calls, round)
+            for (const [from, to] of [['inputTokens', 'inputTokens'], ['outputTokens', 'outputTokens'], ['reasoningTokens', 'reasoningTokens'], ['cacheReadTokens', 'cacheReadTokens']]) if (typeof event.usage[from] === 'number') attempt.usage[to] = (attempt.usage[to] ?? 0) + event.usage[from]
+          }
+          if (event.phase === 'turn_end' && event.reason?.kind === 'error') { const error = new Error(event.reason?.failure?.message ?? 'DSH 模型轮次失败'); error.code = event.reason?.failure?.code ?? 'model-error'; throw error }
+        } else if (event.type === 'text') { const step = ensureReply(); step.text += (step.text.length > 0 ? '\n' : '') + event.text; step.at = clock() }
+        else if (event.type === 'thinking') { const step = ensureReply(); step.reasoning += (step.reasoning.length > 0 ? '\n' : '') + event.text; step.reasoningChars = step.reasoning.length }
+        else if (event.type === 'tool_call') {
+          attempt.usage.toolCalls += 1
+          const step = { id: nextStepId(), type: 'tool', at: clock(), round: Math.max(1, round), name: event.tool, callId: event.callId, arguments: event.input ?? null, argumentsRaw: JSON.stringify(event.input ?? null), status: 'running', result: null }
+          toolSteps.set(event.callId, step); attempt.steps.push(step)
+        } else if (event.type === 'tool_result') {
+          const step = toolSteps.get(event.callId)
+          if (step !== undefined) {
+            const text = String(event.result ?? '')
+            step.result = { text: text.length > TOOL_TEXT_CAP ? `${text.slice(0, TOOL_TEXT_CAP)}\n[截断]` : text, isError: event.status === 'error' || event.error !== undefined }
+            step.status = step.result.isError ? 'error' : 'ok'; step.endedAt = clock(); step.durationMs = Math.max(0, step.endedAt - step.at)
+            step.meta = { runtime: 'dsh-headless', callId: event.callId, ...(event.error === undefined ? {} : { error: event.error }) }
+          }
+        }
+        // Do not persist/replace the live row on status frames: a step_start
+        // arrives while the first reasoning tokens are still streaming. Only
+        // committed content/tool events trigger an attempt snapshot; the
+        // separate throttled delta events carry the in-flight text.
+        if (['text', 'thinking', 'tool_call', 'tool_result'].includes(event.type)) scheduleProgress()
+      }
+      const result = await spec.run({
+        ...(spec.bin === undefined ? {} : { bin: spec.bin }), ...(spec.nodeArgs === undefined ? {} : { nodeArgs: spec.nodeArgs }), ...(spec.env === undefined ? {} : { env: spec.env }), ...(spec.profile === undefined ? {} : { profile: spec.profile }),
+        cwd, prompt: `${question.prompt}\n\n${systemPromptFor(question)}`, patchFile, progressFile, timeoutMs: budgetMs, signal: abortController.signal, onEvent, onProgress,
+      })
+      attempt.endedAt = clock(); attempt.durationMs = Math.max(0, attempt.endedAt - stampStart)
+      if (result.code === 'timeout' || result.code === 'aborted') timedOut = result.code === 'timeout'
+      if (result.ok !== true) { const error = new Error(result.detail || `DSH headless 未完成（${result.code}）`); error.code = result.code ?? 'headless-failed'; throw error }
+      finalText = result.finalText
+      attempt.output = { finish: result.reason, textChars: finalText.length, finalTextSha256: sha256Hex(finalText), headlessSessionId: result.sessionId ?? null, runtime: 'dsh-headless', permissions: { mode: 'workspace-write', approval: 'never', additionalWritableRoots: [] } }
+      // Persist every deliverable the model left in its disposable cwd.
+      const { files, refs } = storeWorkspaceDeliverables(run, attempt, cwd)
+      if (refs.length > 0) attempt.output.artifacts = refs
+      const sessionView = { snapshot: async () => ({ ok: true, files: files.map(file => ({ path: file.path, type: 'file', bytes: file.bytes, sha256: file.sha256 })) }), read: async ({ path }) => { const hit = files.find(file => file.path === path); return hit === undefined ? { ok: false, error: 'not-found' } : { ok: true, path, text: hit.data.toString('utf8'), truncated: false } } }
+      attempt.status = 'completed'
+      attempt.grade = await makeGradingTools(run, attempt, abortController)(question, finalText, sessionView)
+      flushLive()
+      progressClosed = true
+      persist(); return attempt
+    } catch (error) {
+      if (shuttingDown) return null
+      const userStopped = stopped || jobSignal.aborted || error?.code === 'aborted' || error?.code === 'aborted-by-user'
+      attempt.endedAt = clock(); attempt.durationMs = Math.max(0, attempt.endedAt - stampStart)
+      if (timedOut || error?.code === 'timeout') { attempt.status = 'failed'; attempt.error = { code: 'timeout', message: '单题总预算耗尽，DSH headless 尝试被终止；记为未完成，不算答错。' } }
+      else if (userStopped) { attempt.status = 'cancelled'; attempt.error = { code: 'cancelled', message: '用户停止执行，本次 DSH headless 尝试未完成。' } }
+      else { attempt.status = 'failed'; attempt.error = { code: String(error?.code ?? 'headless-failed'), message: errorMessage(error) } }
+      attempt.grade = incompleteGrade(attempt.error.message)
+      // A timeout used to discard everything the model had already written.
+      // Keep those files as clearly-marked partial evidence for inspection.
+      try {
+        const { refs } = storeWorkspaceDeliverables(run, attempt, cwd)
+        if (refs.length > 0) attempt.output = {
+          partial: true, runtime: 'dsh-headless',
+          finish: { kind: timedOut ? 'timeout' : userStopped ? 'cancelled' : 'error' },
+          artifacts: refs,
+        }
+      } catch (collectError) { log(`checkup partial artifact collection failed: ${errorMessage(collectError)}`) }
+      progressClosed = true
+      try { persist() } catch {} return attempt
+    } finally {
+      progressClosed = true
+      clearProgress()
+      if (liveTimer !== null) { clearTimeout(liveTimer); liveTimer = null }
+      livePending = null
+      jobSignal.removeEventListener?.('abort', onJobAbort)
+      try { rmSync(root, { recursive: true, force: true }) } catch {}
+    }
+  }
+
   async function runAttempt({ run, job, question, state, jobSignal }) {
+    if (headlessRunner !== null) return runHeadlessAttempt({ run, job, question, jobSignal })
     const attempt = newAttemptRecord(run, job, question)
     const llm = llmOf()
     const maxRounds = Math.max(1, Number(run.plan.limits?.maxRounds) || CHECKUP_DEFAULT_MAX_ROUNDS)
@@ -987,8 +1291,10 @@ export function createCheckupEngine(deps) {
     }
 
     store.saveAttempt(attempt); emitAttemptEvent(attempt)
-    deadlineTimer = setTimeout(() => { timedOut = true; try { attemptAbort.abort() } catch {} }, Math.max(1, budgetMs))
-    deadlineTimer.unref?.()
+    if (Number.isFinite(budgetMs) && budgetMs > 0) {
+      deadlineTimer = setTimeout(() => { timedOut = true; try { attemptAbort.abort() } catch {} }, Math.max(1, budgetMs))
+      deadlineTimer.unref?.()
+    }
 
     try {
       if (llm === null) { const error = new Error('DSH 的 llm 服务不可用'); error.code = 'model-unavailable'; throw error }
@@ -996,7 +1302,7 @@ export function createCheckupEngine(deps) {
       if (question.sandboxRequired === true) {
         const probe = await probeSandbox(true)
         if (probe.available !== true) {
-          const error = new Error(probe.detail ?? probe.error ?? 'Docker 沙箱不可用')
+          const error = new Error(probe.detail ?? probe.error ?? '渲染/执行运行时不可用')
           error.code = 'sandbox-unavailable'; throw error
         }
         try {
@@ -1107,7 +1413,7 @@ export function createCheckupEngine(deps) {
       }
 
       attempt.status = 'completed'; attempt.endedAt = clock(); attempt.durationMs = Math.max(0, attempt.endedAt - stampStart)
-      attempt.grade = await gradeCompletedAttempt(question, finalText, session)
+      attempt.grade = await makeGradingTools(run, attempt, attemptAbort)(question, finalText, session)
       attempt.output = { ...(attempt.output ?? {}), finish: lastFinish, textChars: finalText.length, finalTextSha256: sha256Hex(finalText) }
       persistAttempt()
       return attempt
@@ -1120,7 +1426,7 @@ export function createCheckupEngine(deps) {
       let message = errorMessage(error)
       if (timedOut || error?.code === 'timeout') { status = 'failed'; code = 'timeout'; message = '单题总预算耗尽，本次尝试未完成（未完成，不算答错，也不算通过）' }
       else if (userStopped) { status = 'cancelled'; code = 'cancelled'; message = '用户停止执行，本次尝试未完成（未完成，不算答错）' }
-      else if (typeof code === 'string' && code.startsWith('sandbox-')) { status = 'failed'; code = 'sandbox-unavailable'; message = `Docker 沙箱或渲染环境不可用，依赖沙箱的题不可执行；未回退到宿主机执行模型代码。（${errorMessage(error)}）` }
+      else if (typeof code === 'string' && code.startsWith('sandbox-')) { status = 'failed'; code = 'sandbox-unavailable'; message = `渲染/执行运行时不可用，依赖本地工具或渲染的题未完成。（${errorMessage(error)}）` }
       else if (attempt.usage.calls === 1 && allowedTools.size > 0 && isToolRejection(error)) { status = 'failed'; code = 'tools-unsupported'; message = '该模型或接入不支持工具调用，依赖工具的题不可执行；未降级为无工具作答。' }
       else if (code === 'aborted' && !timedOut) { status = 'cancelled'; code = 'cancelled'; message = '模型调用被中止，本次尝试未完成' }
       attempt.status = status
@@ -1302,81 +1608,6 @@ export function createCheckupEngine(deps) {
         if (isAbortError(error) || attemptAbort.signal.aborted) throw error
         return finish({ isError: true, text: `工具执行失败：${errorMessage(error)}`, meta: { code: errorCode(error, 'tool-failed') } })
       }
-    }
-
-    async function gradePelican(final, sandboxSession) {
-      const candidates = extractSvgCandidates(final)
-      let raw = candidates.length > 0 ? candidates[candidates.length - 1] : null
-      let source = candidates.length > 0 ? 'final-answer-last-svg' : null
-      if (raw === null && sandboxSession !== null) {
-        try {
-          const snap = await sandboxSession.snapshot({ signal: attemptAbort.signal })
-          const svgFiles = (snap.files ?? []).filter(item => item.type === 'file' && /\.svg$/i.test(item.path))
-          if (svgFiles.length === 1) {
-            const read = await sandboxSession.read({ path: svgFiles[0].path }, { signal: attemptAbort.signal })
-            if (read.ok === true && read.truncated !== true) { raw = read.text; source = `workspace:${read.path}` }
-          } else if (svgFiles.length > 1) {
-            return { result: 'no-svg', answer: null, reason: '最终回答里没有完整的 <svg>…</svg> 块，工作区又有多个 SVG 文件，无法确定最终交付物。', code: 'ambiguous-svg-files' }
-          }
-        } catch (error) { if (isAbortError(error) || attemptAbort.signal.aborted) throw error }
-      }
-      if (raw === null) return { result: 'no-svg', answer: null, reason: '最终回答里没有完整的 <svg>…</svg> 块，工作区也没有唯一可用的 .svg 文件。', code: 'no-svg' }
-      const rawArtifact = store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind: 'pelican-original-svg', ext: 'svg', mime: 'text/plain; charset=utf-8', data: raw, name: '原始 SVG 提交（未净化）', meta: { source } })
-      const clean = sanitizeSvg(raw)
-      if (clean.ok !== true) return { result: 'no-svg', answer: null, reason: `未能接受 SVG：${clean.reason ?? clean.code ?? '不是自包含纯 SVG'}`, code: clean.code ?? 'svg-rejected', rawArtifact, source }
-      const sanitizedArtifact = store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind: 'pelican-sanitized-svg', ext: 'svg', mime: 'text/plain; charset=utf-8', data: clean.svg, name: '净化后的 SVG（渲染用）', meta: { elements: clean.elements, droppedAttributes: clean.droppedAttributes } })
-      if (sandboxSession === null) return { result: 'render-failed', answer: null, reason: '隔离渲染会话不可用，未能在隔离容器内渲染；未回退到宿主渲染。', code: 'render-env-unavailable', rawArtifact, sanitizedArtifact, source }
-      let rendered
-      try {
-        const written = await sandboxSession.write({ path: '.checkup/final.svg', content: clean.svg }, { signal: attemptAbort.signal })
-        if (written.ok !== true) return { result: 'render-failed', answer: null, reason: `隔离渲染工作区写入失败：${written.detail ?? written.error}`, code: 'render-write-failed', rawArtifact, sanitizedArtifact, source }
-        rendered = await sandboxSession.render({ path: '.checkup/final.svg', include_gif: true }, { signal: attemptAbort.signal })
-      } catch (error) {
-        if (isAbortError(error) || attemptAbort.signal.aborted || error?.code === 'sandbox-aborted' || error?.code === 'sandbox-timeout') throw error
-        return { result: 'render-failed', answer: null, reason: `隔离渲染环境异常：${errorMessage(error)}`, code: 'render-env-error', rawArtifact, sanitizedArtifact, source }
-      }
-      if (rendered?.ok !== true) return { result: 'render-failed', answer: null, reason: `隔离渲染器不可用：${rendered?.detail ?? rendered?.error ?? 'unknown'}`, code: 'render-env-error', rawArtifact, sanitizedArtifact, source }
-      let screenshotArtifact = null
-      if (typeof rendered.png_base64 === 'string' && rendered.png_base64.length > 0) {
-        try {
-          screenshotArtifact = store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind: 'pelican-screenshot', ext: 'png', mime: 'image/png', data: Buffer.from(rendered.png_base64, 'base64'), name: '鹈鹕渲染静帧（证据）', meta: { width: rendered.width ?? null, height: rendered.height ?? null, nonEmpty: rendered.non_empty === true } })
-        } catch {}
-      }
-      let animationArtifact = null
-      const motion = rendered.animation && typeof rendered.animation === 'object' ? rendered.animation : null
-      if (rendered.rendered === true && rendered.non_empty === true && rendered.animated === true) {
-        if (typeof rendered.gif_base64 === 'string' && rendered.gif_base64.length > 0) {
-          try {
-            const gifData = Buffer.from(rendered.gif_base64, 'base64')
-            animationArtifact = store.writeArtifact({ runId: run.id, attemptId: attempt.id, kind: 'pelican-animation', ext: 'gif', mime: 'image/gif', data: gifData, name: '鹈鹕实际播放动画', meta: { width: motion?.gif?.width ?? null, height: motion?.gif?.height ?? null, frameGapMs: motion?.gif?.frameGapMs ?? null, sampledFrames: motion?.sampledFrames ?? null } })
-          } catch (error) { log(`animation artifact save failed: ${errorMessage(error)}`) }
-        }
-      }
-      const details = {
-        width: rendered.width ?? 0, height: rendered.height ?? 0, nonEmpty: rendered.non_empty === true,
-        nonBackgroundPixels: rendered.non_background_pixels ?? 0, totalPixels: rendered.total_pixels ?? 0, renderDurationMs: rendered.duration_ms ?? 0,
-        screenshotArtifact, ...(animationArtifact === null ? {} : { animationArtifact }), rawArtifact, sanitizedArtifact, source,
-        animated: rendered.animated === true,
-        ...(motion === null ? {} : { animation: { sampledFrames: motion.sampledFrames ?? 0, sampleWindowMs: motion.sampleWindowMs ?? 0, averageFrameGapMs: motion.averageFrameGapMs ?? 0, movingPairs: motion.movingPairs ?? 0, distinctFrames: motion.distinctFrames ?? 1, maxChangedPixels: motion.maxChangedPixels ?? 0, maxChangedRatio: motion.maxChangedRatio ?? 0, declared: motion.declared ?? { cssAnimations: 0, smilElements: 0 }, ...(motion.gif ? { gif: motion.gif } : {}) } }),
-      }
-      if (rendered.rendered === true && rendered.non_empty === true) {
-        if (rendered.animated !== true) {
-          return { result: 'static', answer: null, code: 'static-svg', reason: `画面静止，未通过动态验收：SVG 可解析且净化后能渲染，但采样 ${motion?.sampledFrames ?? 0} 帧只有 ${motion?.movingPairs ?? 0} 对相邻画面发生变化；鹈鹕题要求实际播放出可见动画，静态图不算完成。`, ...details }
-        }
-        if (animationArtifact === null) {
-          return { result: 'render-failed', answer: null, code: 'animation-evidence-missing', reason: '检测到画面运动，但隔离环境未能保存可播放的动画证据；不以静帧冒充动画。', ...details }
-        }
-        return { result: 'animated', answer: null, code: 'animated', reason: `动画已播放：自包含 SVG 通过净化，并在离线隔离 Chromium 中实际运行。${motion?.sampledFrames ?? 0} 帧采样、${motion?.sampleWindowMs ?? 0}ms 时间窗内，有 ${motion?.movingPairs ?? 0} 对相邻画面发生变化，单对最多 ${motion?.maxChangedPixels ?? 0} 个像素变化。画技、流畅度和动作质量由人观察，不自动评分。`, ...details }
-      }
-      return { result: 'render-failed', answer: null, code: rendered.timed_out === true ? 'render-timeout' : rendered.detail?.includes('空白') ? 'blank-canvas' : 'render-failed', reason: rendered.timed_out === true ? 'Chromium 渲染超时，未能出图。' : rendered.detail?.includes('空白') ? 'Chromium 渲染出的画面为空白，不出图。' : `渲染未得到非空画面：${rendered.detail ?? 'unknown'}`, ...details }
-    }
-
-    async function gradeCompletedAttempt(questionEngine, final, sandboxSession) {
-      if (questionEngine.graderId === 'candy-final-v1') return gradeCandyFinal(final)
-      if (questionEngine.graderId === 'pelican-delivery-v1') return gradePelican(final, sandboxSession)
-      if (questionEngine.graderId === 'custom-exact-v1') return gradeCustomExact(final, questionEngine.acceptedAnswers ?? [])
-      if (questionEngine.graderId === 'custom-manual-v1') return { result: 'manual', answer: null, code: 'manual', reason: '人工复核题：不自动判定对错，等待你查看最终回答。' }
-      return { result: 'unclear', answer: null, code: 'unknown-grader', reason: `未知判分器 ${String(questionEngine.graderId)}` }
     }
   }
 

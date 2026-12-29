@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   CAPABILITY_PRESETS, effectiveCapabilities, isOpenBook, requiresSandbox, toolsForCapabilities, toolCapabilityRequired,
   defaultCheckupQuestions, validateQuestionInput, duplicateCheckupQuestion, snapshotQuestion,
-  gradeCandyFinal, gradeCustomExact, sanitizeSvg, extractSvgCandidates, parseAuditOutput, resolveJobVerdict,
+  gradeCandyFinal, gradeCustomExact, sanitizeSvg, extractSvgCandidates, extractHtmlCandidates, parseAuditOutput, resolveJobVerdict,
   buildAuditSystemPrompt, buildAuditUserPrompt, buildBatchAuditSystemPrompt, buildBatchAuditUserPrompt, parseBatchAuditOutput,
   auditRulesFor, stepEvidenceText, CHECKUP_CANDY_PROMPT, CHECKUP_PELICAN_PROMPT,
   checkupFuzzyScore, checkupFuzzyFilter,
@@ -51,16 +51,22 @@ test('three fixed capability presets expand base + overrides', () => {
 })
 function pureLocal() { return effectiveCapabilities({ base: 'local', overrides: {} }) }
 
-test('built-in questions carry the frozen prompts, with the pelican task requiring visible looping animation', () => {
+test('built-in questions carry the frozen prompts, with the pelican task requiring a single-file HTML animation', () => {
   const [candy, pelican] = defaultCheckupQuestions(100)
   assert.ok(candy.prompt.startsWith('不使用任何外部工具回答以下问题：'))
   assert.ok(candy.prompt.includes('圆形       7      9      8'))
   assert.ok(candy.prompt.includes('五角星形   7      6      4'))
+  assert.match(candy.prompt, /摸取时可以选择要取哪种形状.*靠手感无法分辨口味/)
+  assert.equal(candy.promptVersion, 'candy-zh-v2')
   assert.equal(candy.graderId, 'candy-final-v1')
-  assert.equal(pelican.prompt, 'Generate an animated SVG of a pelican riding a bicycle. The animation must be clearly visible and loop continuously. Use only self-contained SVG with no external resources.')
-  assert.equal(pelican.promptVersion, 'pelican-en-v2-animated')
-  assert.equal(pelican.version, 2)
-  assert.match(pelican.answerRule, /实际播放.*画面随时间发生变化.*静态画面不通过/)
+  assert.match(pelican.prompt, /单文件 HTML/)
+  assert.match(pelican.prompt, /内联 SVG、CSS 和 JavaScript/)
+  assert.match(pelican.prompt, /向后滚动的简笔画公路/)
+  assert.match(pelican.prompt, /直接输出一个完整、可保存为 \.html 的单文件 HTML 代码块/)
+  assert.doesNotMatch(pelican.prompt, /GIF|MP4|WebM|APNG/, 'only a single-file HTML animation is accepted')
+  assert.equal(pelican.promptVersion, 'pelican-html-zh-v4-animated')
+  assert.equal(pelican.version, 4)
+  assert.match(pelican.answerRule, /单文件 HTML.*隔离 Chromium.*画面随时间发生变化.*静态画面不通过/)
   assert.equal(pelican.graderId, 'pelican-delivery-v1')
   assert.equal(pelican.base, 'local')
   assert.equal(candy.enabled && pelican.enabled, true)
@@ -157,6 +163,60 @@ test('candy answer with intermediate 21 and final 21 is allowed but final 29 is 
   assert.equal(gradeCandyFinal('中间算出 21，最后答案为 29。').result, 'fail')
   assert.equal(gradeCandyFinal('取 21 个仍不够，所以最少要取 29 个。').result, 'fail')
 })
+test('candy grader does not mistake an insufficiency sentence for the final answer', () => {
+  const reply = '最少需要取出 **29 个糖果**。\n\n理由：要避免满足条件，最多可以拿到：\n\n- 只拿圆形苹果味、圆形桃子味和所有西瓜味糖果：\n  \\(7+9+8+4=28\\) 个（这里加上五角星西瓜味4个）\n\n此时没有五角星苹果味或五角星桃子味，因此不满足要求。\n\n所以拿出 **28 个**仍可能不满足；再多拿一个，即 **29 个**，就一定同时拥有不同形状的苹果味和桃子味糖果。'
+  const grade = gradeCandyFinal(reply)
+  assert.equal(grade.result, 'fail')
+  assert.equal(grade.answer, 29)
+  assert.doesNotMatch(grade.reason, /为 28/)
+  assert.equal(gradeCandyFinal('拿出 21 个仍可能不满足，所以最少需要取 29 个。').answer, 29)
+  assert.equal(gradeCandyFinal('最终答案是 29，28 个仍可能不满足。').answer, 29)
+})
+
+test('candy grader does not mistake a proof-by-contradiction premise for the final answer', () => {
+  // Real 2026-12-29 teamrouter/gpt-6.3-astra reply: answer 21, three times,
+  // including the boxed equation. The grader previously returned 20 from
+  // "若总共取 20 颗，则：" inside the counterexample.
+  const reply = String.raw`**最终答案：最少取出 21 颗糖果，其中圆形 9 颗，五角星形 12 颗。**
+
+### 一、证明 21 颗一定满足要求
+
+- **圆形取 9 颗**：因为圆形西瓜味只有 8 颗，所以必定至少有 1 颗苹果味或桃子味。
+- **五角星形取 12 颗**：
+  - 非苹果味最多有 \(6+4=10\) 颗，因此必有苹果味；
+  - 非桃子味最多有 \(7+4=11\) 颗，因此必有桃子味。
+
+所以，五角星形糖果中必定同时拥有苹果味和桃子味，无论圆形糖果中取到的是苹果味还是桃子味，都能成功配对。
+
+### 二、证明 20 颗不能保证满足要求
+
+考虑最不利的情况：两种形状的糖果均按照**先西瓜味、再苹果味、最后桃子味**的顺序被取出。
+
+若总共取 20 颗，则：
+
+| 圆形取出数量 | 五角星形取出数量 | 可能失败的原因 |
+|---|---|---|
+| 0～8 颗 | 12～20 颗（在库存允许范围内） | 圆形可能全是西瓜味 |
+| 9～15 颗 | 5～11 颗 | 两种形状都可能只有西瓜味和苹果味 |
+| 16～20 颗 | 0～4 颗 | 五角星形可能全是西瓜味 |
+
+所有可行的取法均存在失败的可能，即使允许根据已取出的糖果动态调整策略，也无法保证成功。
+
+因此，最少需要取出：
+
+\[
+\boxed{9+12=21\text{ 颗}}
+\]`
+  const grade = gradeCandyFinal(reply)
+  assert.equal(grade.result, 'pass', JSON.stringify(grade))
+  assert.equal(grade.answer, 21)
+  assert.equal(grade.code, 'correct')
+})
+
+test('candy grader ignores totals stated inside a conditional or a markdown table row', () => {
+  assert.equal(gradeCandyFinal('假设总共取 20 颗时：圆形可能全是西瓜味，无法保证成功。\n因此最少取出 21 颗。').answer, 21)
+  assert.equal(gradeCandyFinal('| 总共取 20 颗 | 不能保证 |\n|---|---|\n最终答案：21 颗。').answer, 21)
+})
 
 const VALID_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/><circle cx="50" cy="50" r="20" fill="#fc0"/></svg>'
 test('pelican SVG extraction reads only complete top-level svg blocks', () => {
@@ -168,6 +228,15 @@ test('pelican SVG extraction reads only complete top-level svg blocks', () => {
   assert.deepEqual(extractSvgCandidates('only text'), [])
   const two = extractSvgCandidates(VALID_SVG + ' and ' + VALID_SVG)
   assert.equal(two.length, 2)
+})
+test('pelican HTML extraction reads complete single-file HTML documents only', () => {
+  const doc = '<!DOCTYPE html><html><body><svg viewBox="0 0 10 10"><circle r="4"/></svg><script>1</script></body></html>'
+  assert.deepEqual(extractHtmlCandidates('说明：\n```html\n' + doc + '\n```\n完。'), [doc])
+  const bare = '<html><body><svg/></body></html>'
+  assert.deepEqual(extractHtmlCandidates(bare), [bare])
+  assert.deepEqual(extractHtmlCandidates('<svg><circle/></svg>'), [])
+  assert.deepEqual(extractHtmlCandidates('<!DOCTYPE html><html><body>未闭合'), [])
+  assert.equal(extractHtmlCandidates(doc + '\n' + bare).length, 2)
 })
 
 test('SVG whitelist accepts self-contained vector art and drops harmless unknown attributes', () => {

@@ -441,7 +441,7 @@ function startHeld(held) {
 const agentPresetsRemote = {
   list: async () => ({ ok: true, value: { presets: [
     { id: 'standard', isDefault: true },
-    { id: 'ptc' }, { id: 'minimal' }, { id: 'cordis' },
+    { id: 'chat' }, { id: 'ptc' }, { id: 'minimal' }, { id: 'cordis' },
     { id: 'creator', name: '破甲模式', description: '用对话定制 DSH' },
     { id: 'broken-one', name: '坏掉的模式', broken: 'missing plugin' },
   ] } }),
@@ -3201,15 +3201,30 @@ expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textCon
   'a broken preset must not be offered')
 expect(![...popup().querySelectorAll('[role="option"]')].some(row => row.textContent === 'agentDefault'),
   'the roster row that already is the default replaces the placeholder row')
-for (const name of ['PTC 程序化工具调用', '极简模式', '创造模式（Cordis）']) {
-  expect(popup().textContent.includes(name), `Agent picker should show ${name}`)
+const agentRow = (title) => [...popup().querySelectorAll('[role="option"]')]
+  .find(row => row.querySelector('.db-popup-title-text')?.textContent === title)
+for (const [title, description] of [
+  ['标准模式', '处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。'],
+  ['聊天模式', '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。'],
+  ['PTC 程序化工具调用', '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。'],
+  ['极简模式', 'Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。'],
+  ['创造模式（Cordis）', '用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。'],
+]) {
+  const row = agentRow(title)
+  expect(Boolean(row), `Agent picker should show ${title}`)
+  expect(row?.querySelector('.db-popup-sub')?.textContent === description,
+    `Agent picker should show the built-in description for ${title}`)
 }
-const standardRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('标准模式'))
+const standardRow = agentRow('标准模式')
 expect(standardRow?.getAttribute('aria-selected') === 'true', 'the default preset should read as the current choice')
-const creatorRow = [...popup().querySelectorAll('[role="option"]')].find(row => row.textContent.includes('破甲模式'))
+const creatorRow = agentRow('破甲模式')
 expect(Boolean(creatorRow), 'the Agent picker should list the roster')
+expect(creatorRow?.querySelector('.db-popup-sub')?.textContent === '用对话定制 DSH',
+  'a custom preset should keep its own description')
 await click(creatorRow)
 expect(trigger('agentPick')?.textContent.includes('破甲模式'), 'the trigger should show the picked Agent mode')
+expect(trigger('agentPick')?.getAttribute('title') === '用对话定制 DSH',
+  'the picked custom preset should keep its own description in the trigger hint')
 await click(modeButton('续接'))
 expect(trigger('agentPick')?.disabled === true, 'continuing must disable the Agent mode picker')
 expect(trigger('agentPick')?.textContent.includes('破甲模式'),
