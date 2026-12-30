@@ -67,6 +67,9 @@ import { createCheckupRenderer } from './host/checkup-renderer.js'
 import { runHeadless } from './host/checkup-headless.js'
 import { createCheckupEngine } from './host/checkup-runner.js'
 import { createCheckupWebProxy } from './host/checkup-web.js'
+import { OVMEM_ARTIFACTS_DIR } from './host/ovmem.js'
+import { createOvmemStore, OvmemError } from './host/ovmem-store.js'
+import { createOvmemEngine } from './host/ovmem-runner.js'
 
 export const name = 'dsh-dispatch-board'
 export const inject = ['connection']
@@ -3551,6 +3554,8 @@ export function apply(ctx, config = {}) {
   const arenaLive = new Map()
   let checkupStore
   let checkupEngine
+  let ovmemStore
+  let ovmemEngine
   const checkupRenderer = createCheckupRenderer({ log: (message) => hostLog(ctx, `checkup renderer: ${message}`) })
   const checkupHeadless = resolveCheckupHeadless()
   const checkupWeb = createCheckupWebProxy()
@@ -3584,6 +3589,26 @@ export function apply(ctx, config = {}) {
     attachmentScope.effect(() => () => { checkupAttachments = null }, 'dispatch-board: checkup attachments')
   })
 
+  /** 记忆体检 (ovmem) shares the opened ledger and artifacts directory; lazy like checkup. */
+  const ovmem = () => {
+    const opened = open()
+    if (opened === null) return null
+    if (ovmemEngine === undefined) {
+      try {
+        ovmemStore = createOvmemStore(opened.db, join(dirname(ledgerPath(ctx)), OVMEM_ARTIFACTS_DIR))
+        ovmemEngine = createOvmemEngine({
+          store: ovmemStore,
+          getLlm: () => arenaRuntime?.llm ?? null,
+          log: (message) => hostLog(ctx, `ovmem: ${message}`),
+        })
+      } catch (error) {
+        hostLog(ctx, `ovmem setup failed: ${error?.message ?? error}`)
+        return null
+      }
+    }
+    return ovmemEngine
+  }
+
   /** Open once per process; a failure leaves the routes answering 503. */
   const open = () => {
     if (ledger !== undefined) return ledger
@@ -3609,9 +3634,12 @@ export function apply(ctx, config = {}) {
     arenaRuntime = null
     arenaStore = undefined
     try { checkupEngine?.shutdown() } catch { /* best effort */ }
+    try { ovmemEngine?.shutdown() } catch { /* best effort */ }
     try { void checkupRenderer.shutdown() } catch { /* best effort */ }
     checkupEngine = undefined
     checkupStore = undefined
+    ovmemEngine = undefined
+    ovmemStore = undefined
     try {
       ledger?.db.close()
     } catch {
@@ -5601,6 +5629,116 @@ export function apply(ctx, config = {}) {
     } catch (error) { hostLog(ctx, `checkup recovery kick failed: ${error?.message ?? error}`) }
   }, 0)
   kickCheckupRecovery.unref?.()
+
+  // ── 记忆体检 / ovmem ───────────────────────────────────────────────────
+  // Account-scoped OV memory audit. All writes require explicit approval;
+  // default operations are read-only. See docs/ov-memory-checkup-plan.md.
+  const readOvmemBody = async (request) => {
+    let body
+    try { body = await readJson(request) } catch { throw new OvmemError('bad-json', 'request body must be valid JSON', 400) }
+    if (!isRecord(body)) throw new OvmemError('bad-body', 'request body must be a JSON object', 400)
+    return body
+  }
+  const ovmemReply = async (work) => {
+    try {
+      const result = await work()
+      return json({ ok: true, api: API_VERSION, ...(isRecord(result) ? result : { result }) })
+    } catch (error) {
+      if (error instanceof OvmemError) {
+        hostLog(ctx, `ovmem request rejected: ${error.code}: ${error.message}`)
+        return json({ ok: false, api: API_VERSION, error: error.code, detail: error.message }, error.status)
+      }
+      hostLog(ctx, `ovmem request failed: ${error?.message ?? error}`)
+      return json({ ok: false, api: API_VERSION, error: 'internal-error', detail: 'ovmem 请求处理失败，请查看 Host 日志' }, 500)
+    }
+  }
+  route('/ovmem', ['GET', 'POST'], async (request) => ovmemReply(async () => {
+    const engine = ovmem()
+    if (engine === null) throw new OvmemError('storage-unavailable', 'ovmem ledger is unavailable', 503)
+    engine.ready()
+    const url = new URL(request.url, 'http://dsh.local')
+    if (request.method === 'GET') {
+      const runId = url.searchParams.get('runId')
+      if (runId !== null && runId.length > 0) {
+        return engine.getRunEvents(runId, Number(url.searchParams.get('after') ?? '0') || 0, Number(url.searchParams.get('limit') ?? '400') || 400)
+      }
+      if (url.searchParams.get('op') === 'items') {
+        const connectionId = url.searchParams.get('connectionId') ?? ''
+        return engine.listItemsPage(connectionId, {
+          offset: Number(url.searchParams.get('offset') ?? '0') || 0,
+          limit: Number(url.searchParams.get('limit') ?? '100') || 100,
+          type: url.searchParams.get('type') ?? undefined,
+          tier: url.searchParams.get('tier') ?? undefined,
+          q: url.searchParams.get('q') ?? undefined,
+          tag: url.searchParams.get('tag') ?? undefined,
+        })
+      }
+      if (url.searchParams.get('op') === 'item') {
+        return engine.getItemDetail(url.searchParams.get('connectionId') ?? '', url.searchParams.get('uri') ?? '')
+      }
+      if (url.searchParams.get('op') === 'snapshot') {
+        return engine.getSnapshotDetail(url.searchParams.get('connectionId') ?? '', url.searchParams.get('snapshotId') ?? '')
+      }
+      if (url.searchParams.get('op') === 'snapshot-compare') {
+        return engine.compareSnapshots(url.searchParams.get('connectionId') ?? '', url.searchParams.get('from') ?? '', url.searchParams.get('to') ?? '')
+      }
+      return engine.getState(url.searchParams.get('connectionId') ?? undefined, {
+        itemsOffset: Number(url.searchParams.get('itemsOffset') ?? '0') || 0,
+        itemsLimit: Number(url.searchParams.get('itemsLimit') ?? '100') || 100,
+        itemsType: url.searchParams.get('itemsType') ?? undefined,
+        itemsTier: url.searchParams.get('itemsTier') ?? undefined,
+        itemsQuery: url.searchParams.get('itemsQuery') ?? undefined,
+        itemsTag: url.searchParams.get('itemsTag') ?? undefined,
+        findingsStatus: url.searchParams.get('findingsStatus') ?? undefined,
+      })
+    }
+    const body = await readOvmemBody(request)
+    const connectionId = typeof body.connectionId === 'string' ? body.connectionId : ''
+    switch (body.op) {
+      case 'save-connection': return { connection: engine.saveConnection(isRecord(body.connection) ? body.connection : body.input ?? body) }
+      case 'test-connection': return await engine.testConnectionInput(isRecord(body.connection) ? body.connection : body.input ?? body)
+      case 'probe-connection': return await engine.probeConnection(connectionId)
+      case 'delete-connection': return engine.deleteConnection(connectionId)
+      case 'save-settings': return { settings: engine.saveSettings(connectionId, isRecord(body.patch) ? body.patch : {}, body.expectedRev) }
+      case 'save-golden': return { query: engine.saveGolden(connectionId, body.input ?? body.query ?? body) }
+      case 'delete-golden': return engine.deleteGolden(connectionId, String(body.id ?? ''))
+      case 'start-audit': return { run: engine.startAudit(connectionId, isRecord(body.options) ? body.options : {}) }
+      case 'cancel-run': return { run: engine.cancelRun(String(body.runId ?? '')) }
+      case 'create-proposal': return { proposal: engine.createProposal(connectionId, String(body.findingId ?? ''), isRecord(body.patch) ? body.patch : {}) }
+      case 'create-delete-proposal': return { proposal: await engine.createDeleteProposal(connectionId, String(body.uri ?? ''), typeof body.reason === 'string' ? body.reason : '') }
+      case 'create-restore-snapshot-proposal': return { proposal: engine.createRestoreSnapshotProposal(connectionId, { sourceCommit: body.sourceCommit, projectDir: body.projectDir, reason: body.reason }) }
+      case 'generate-draft': return { proposal: await engine.generateCanonicalDraft(connectionId, String(body.proposalId ?? '')) }
+      case 'update-proposal': return { proposal: engine.updateProposal(String(body.proposalId ?? ''), isRecord(body.patch) ? body.patch : {}, connectionId || undefined) }
+      case 'approve-proposal': return await engine.approveProposal(connectionId, String(body.proposalId ?? ''), {
+        confirm: body.confirm === true, operator: typeof body.operator === 'string' ? body.operator : undefined,
+        content: typeof body.content === 'string' ? body.content : undefined, wait: body.wait === true,
+      })
+      case 'batch-approve-proposals': return await engine.batchApproveProposals(connectionId, Array.isArray(body.proposalIds) ? body.proposalIds : [], {
+        operator: typeof body.operator === 'string' ? body.operator : undefined,
+        wait: body.wait === true,
+      })
+      case 'undo-finding': return { finding: engine.undoFinding(connectionId, String(body.findingId ?? ''), typeof body.proposalId === 'string' ? body.proposalId : undefined) }
+      case 'undo-dismiss-type': return engine.undoDismissType(connectionId, String(body.type ?? ''))
+      case 'reject-proposal': return { proposal: engine.rejectProposal(String(body.proposalId ?? ''), connectionId || undefined) }
+      case 'reject-finding': return { finding: engine.rejectFinding(connectionId, String(body.findingId ?? ''), String(body.reason ?? '')) }
+      case 'dismiss-type': return engine.dismissType(connectionId, String(body.type ?? ''), String(body.reason ?? ''))
+      case 'restore-archive': return { proposal: engine.createRestoreProposal(connectionId, String(body.tombstoneId ?? '')) }
+      case 'rollback-change': return await engine.rollbackChange(connectionId, String(body.changeId ?? ''))
+      default: throw new OvmemError('bad-op', '不支持的 op', 400)
+    }
+  }))
+
+  // Kick recovery + scheduler once on Host startup; no separate process/port.
+  const kickOvmem = setTimeout(() => {
+    try {
+      const engine = ovmem()
+      if (engine !== null) {
+        engine.ready()
+        engine.startScheduler()
+      }
+    } catch (error) { hostLog(ctx, `ovmem startup kick failed: ${error?.message ?? error}`) }
+  }, 0)
+  kickOvmem.unref?.()
 
   // Manual backup: the panel saves the response as a JSON file.
   route('/export', ['GET'], async (_request, opened) => json({

@@ -119,21 +119,46 @@ test('an external user message disproves the provisional claim without corruptin
   assert.equal(settledMine.provisionalAgentTurn, undefined)
 })
 
-test('turn/end does not settle an unconfirmed local claim and belongs to the real external turn', () => {
+test('turn/end settles a provisional local claim when the turn ended before its prompt was written', () => {
+  const local = {
+    id: 'local', task: '本地派单', status: 'queued', createdAt: at, startedAt: at,
+    stopRequestedAt: at + 5,
+    requestId: 'rpc-local', origin: 'board',
+  }
+  const started = applySessionEvent({ turns: [local] }, turnStart(0, 6))
+  const ended = applySessionEvent(started.state, turnEnd(1, 6, 'aborted'))
+  assert.equal(ended.state.turns.length, 1, 'no second missing-history placeholder for the same agent turn')
+  const mine = ended.state.turns.find(turn => turn.id === 'local')
+  assert.equal(mine.status, 'stopped')
+  assert.equal(mine.agentTurn, 6)
+  assert.equal(mine.endReason, 'aborted')
+  assert.equal(mine.task, '本地派单')
+  assert.equal(mine.provisionalAgentTurn, undefined)
+  assert.equal(mine.provisionalRejected, undefined)
+  assert.equal(mine.stopRequestedAt, undefined)
+  assert.equal(mine.projectionComplete, undefined)
+  assert.equal(ended.settledTurnId, 'local')
+  const overlay = projectStatusOverlay(ended.state, { known: true, running: false })
+  assert.equal(overlay.status, 'stopped')
+  assert.equal(overlay.incomplete, false)
+})
+
+test('a disproved provisional claim stays queued when the external turn ends', () => {
   const local = {
     id: 'local', task: '本地派单', status: 'queued', createdAt: at,
     requestId: 'rpc-local', origin: 'board',
   }
   const started = applySessionEvent({ turns: [local] }, turnStart(0, 6))
-  const ended = applySessionEvent(started.state, turnEnd(1, 6))
+  const external = applySessionEvent(started.state, userMsg(1, 'user', 'rpc-other', '外部先发的消息'))
+  const ended = applySessionEvent(external.state, turnEnd(2, 6, 'completed'))
   const mine = ended.state.turns.find(turn => turn.id === 'local')
   assert.equal(mine.status, 'queued')
   assert.equal(mine.provisionalRejected, true)
-  assert.equal(ended.settledTurnId === 'local', false)
+  assert.notEqual(ended.settledTurnId, 'local')
   const other = ended.state.turns.find(turn => turn.id !== 'local')
   assert.equal(other.status, 'done')
   assert.equal(other.agentTurn, 6)
-  assert.equal(other.sourceKind, 'turn-end-without-start')
+  assert.equal(other.requestId, 'rpc-other')
 })
 
 test('injected context after turn/start leaves the provisional claim waiting for the user message', () => {

@@ -39,6 +39,8 @@ import type { DisplayStatus, ProjectionApplyResult, StatusOverlay, ThreadSync, T
 import { ArenaView } from './arena-view.tsx'
 import { CheckupView, CHECKUP_COPY_EN, CHECKUP_COPY_ZH } from './checkup-view.tsx'
 import { CHECKUP_CSS } from './checkup-styles.ts'
+import { OvmemView } from './ovmem-view.tsx'
+import { OVMEM_CSS } from './ovmem-styles.ts'
 import {
   WORKSPACE_TAG_MAX_WIDTH,
   WORKSPACE_TAG_MIN_WIDTH,
@@ -548,7 +550,7 @@ interface BoardUi {
 }
 
 /** The two top-level views of the board panel. */
-type BoardView = 'dispatch' | 'todo' | 'arena' | 'checkup'
+type BoardView = 'dispatch' | 'todo' | 'arena' | 'checkup' | 'ovmem'
 
 /** How the todo list last loaded from the Host. */
 type TodoStorageState = 'idle' | 'loading' | 'ready' | 'unavailable'
@@ -1757,6 +1759,7 @@ const ZH: Dict = {
   viewTodo: '待办',
   viewArena: 'AI狼人杀',
   viewCheckup: '降智测试',
+  viewOvmem: '记忆体检',
   arenaNew: '开一局',
   todoTitle: '待办',
   todoRefresh: '刷新',
@@ -2584,6 +2587,7 @@ const EN: Dict = {
   viewTodo: 'Todos',
   viewArena: 'AI Werewolf',
   viewCheckup: 'Model Check',
+  viewOvmem: 'Memory Check',
   arenaNew: 'New game',
   todoTitle: 'Todos',
   todoRefresh: 'Refresh',
@@ -4020,6 +4024,59 @@ function ledgerSafeTurn(turn: Turn): any {
 }
 
 /**
+ * Fold an aborted-before-prompt turn back into its local prompt row.
+ *
+ * Older builds rolled the provisional claim back on `turn/end` and persisted
+ * the same agent turn twice: the local prompt stayed queued with a stop mark,
+ * while a synthetic "history incomplete" placeholder held the ending.  The
+ * Session log had no gap — the turn simply ended before its `user/message`
+ * was written — so the local row adopts the ending and the placeholder goes.
+ * @param thread - ledger card loaded from disk.
+ * @returns whether any row changed.
+ */
+function repairAbortedClaimTurns(thread: Thread): boolean {
+  const placeholders = thread.turns.filter(turn => turn.origin === 'legacy'
+    && turn.sourceKind === 'turn-end-without-start'
+    && turn.projectionComplete === false
+    && typeof turn.agentTurn === 'number'
+    && turn.requestId === undefined
+    && turn.promptSeq === undefined
+    && (turn.status === 'done' || turn.status === 'failed' || turn.status === 'stopped'))
+  if (placeholders.length === 0) return false
+  const locals = thread.turns.filter(turn => turn.status === 'queued'
+    && turn.stopRequestedAt !== undefined
+    && turn.agentTurn === undefined
+    && turn.promptSeq === undefined
+    && typeof turn.requestId === 'string')
+  if (locals.length === 0) return false
+  const consumed = new Set<Turn>()
+  let changed = false
+  for (const local of locals) {
+    const match = placeholders.find(placeholder => !consumed.has(placeholder)
+      && placeholder.agentTurn !== undefined
+      && !thread.turns.some(turn => turn !== placeholder && turn !== local && turn.agentTurn === placeholder.agentTurn)
+      && placeholder.createdAt >= local.createdAt)
+    if (match === undefined) continue
+    consumed.add(match)
+    local.agentTurn = match.agentTurn
+    local.status = match.status
+    local.endReason = match.endReason
+    local.endedAt = match.endedAt ?? match.createdAt
+    delete local.stopRequestedAt
+    delete local.provisionalAgentTurn
+    delete local.provisionalRejected
+    delete local.projectionComplete
+    if (match.error !== undefined && local.error === undefined) local.error = match.error
+    changed = true
+  }
+  if (changed) {
+    thread.turns = thread.turns.filter(turn => !consumed.has(turn))
+    thread.updatedAt = Date.now()
+  }
+  return changed
+}
+
+/**
  * Signatures of every row, keyed by `<table>:<key>`.
  * @param rows - output of {@link ledgerRows}.
  * @returns row key to signature and address.
@@ -4374,6 +4431,8 @@ class Board {
   private suppressEmits = 0
   /** Queue probes of cards whose prompts still wait in the Host inbox. */
   private readonly queuePolls = new Map<string, any>()
+  /** Stops whose prompt may have been parked back into the Host inbox, checked once per mount. */
+  private readonly parkedPromptChecks = new Set<string>()
   private readonly inputPolls = new Map<string, any>()
   /** Turns that were already in flight when the panel mounted, keyed by `threadId:turnId`. */
   private readonly bootActiveTurns = new Set<string>()
@@ -4670,6 +4729,7 @@ class Board {
         if (turn !== undefined) {
           this.forgetLive(thread, turn)
           if (turn.status !== 'stopped' && !this.panelOpen) this.unread += 1
+          if (turn.status === 'stopped') this.noteStoppedPrompt(thread, turn)
         }
         thread.updatedAt = Date.now()
         if (this.pendingOf(sessionId) === undefined) thread.pendingKey = undefined
@@ -4859,6 +4919,9 @@ class Board {
     if (owner !== undefined) {
       if (info.projectionChanged) trimTurns(owner)
       this.refreshSyncView(owner)
+      if (info.stateChanged) {
+        for (const turn of owner.turns) this.noteStoppedPrompt(owner, turn)
+      }
       if (info.projectionChanged) this.reconcilePending()
       this.reconcileSessionContinues()
       if (info.projectionChanged && owner.filed && info.bootstrap !== true && info.backfill === true) {
@@ -5506,12 +5569,16 @@ class Board {
       grouped.set(threadId, list)
     }
     const threads: Thread[] = []
+    const repaired: string[] = []
     const rows = [...(state.threads ?? [])]
       .sort((left: any, right: any) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))
     for (const row of rows) {
       const turns = (grouped.get(row?.id) ?? []).sort((left, right) => left.order - right.order).map(item => item.turn)
       const thread = normalizeThread({ ...row, turns })
-      if (thread) threads.push(thread)
+      if (thread) {
+        if (repairAbortedClaimTurns(thread)) repaired.push(thread.id)
+        threads.push(thread)
+      }
     }
     this.adoptLedgerThreads(threads)
     this.settings = this.normalizeSettings(state.global?.settings)
@@ -5521,6 +5588,17 @@ class Board {
     this.storageNotice = null
     const snapshotRows = ledgerRows(this.threads)
     this.persisted = new Map([...signaturesOf(snapshotRows)].map(([rowKey, row]) => [rowKey, row.signature]))
+    if (repaired.length > 0) {
+      // The repaired rows differ from what the Host still holds; drop them
+      // from the acknowledged set so the next save rewrites the ledger.
+      const ids = new Set(repaired)
+      for (const key of [...this.persisted.keys()]) {
+        const id = key.startsWith('threads:') ? key.slice('threads:'.length)
+          : key.startsWith('turns:') ? key.slice('turns:'.length).split('_')[0] : undefined
+        if (id !== undefined && ids.has(id)) this.persisted.delete(key)
+      }
+      this.save()
+    }
     this.persistedGlobal = recordSignature({ settings: this.settings, ui: this.ui })
     this.emit()
     if (this.bootingWrites) {
@@ -5818,7 +5896,7 @@ class Board {
       feedLayout: patch?.feedLayout === 'grid' ? 'grid' : 'list',
       // A fresh install (or a ledger written before this view existed) lands on the checkup workbench.
       // An explicit saved choice of another tab is always preserved.
-      view: patch?.view === 'todo' ? 'todo' : patch?.view === 'arena' ? 'arena' : patch?.view === 'dispatch' ? 'dispatch' : 'checkup',
+      view: patch?.view === 'todo' ? 'todo' : patch?.view === 'arena' ? 'arena' : patch?.view === 'dispatch' ? 'dispatch' : patch?.view === 'ovmem' ? 'ovmem' : 'checkup',
       ...(typeof patch?.liveHeight === 'number'
         ? { liveHeight: clampNumber(patch.liveHeight, MIN_LIVE_HEIGHT, MAX_LIVE_HEIGHT, DEFAULT_LIVE_HEIGHT) }
         : {}),
@@ -9490,6 +9568,58 @@ class Board {
     }
     if (sessionId !== undefined) void this.mirror.ensure(sessionId)
     else if (!hasActiveTurn(thread)) this.releaseTracking(thread)
+  }
+
+  /**
+   * Withdraw a prompt a cancelled turn parked back into the Host inbox.
+   *
+   * A turn cancelled before its `user/message` was written leaves the prompt
+   * unclaimed, and DSH parks it back in `next-turn` (keepInbox). The card
+   * already treated the stop as this prompt's ending, so the parked row with
+   * the same request id must leave the Host queue too; otherwise the card
+   * keeps showing 排队中 / 运行中·正在同步轮次… over a terminal stopped turn.
+   */
+  private noteStoppedPrompt(thread: Thread, turn: Turn): void {
+    if (turn.status !== 'stopped' || turn.endReason !== 'aborted' || turn.promptSeq !== undefined
+      || typeof turn.requestId !== 'string' || thread.sessionId === undefined) return
+    const key = `${thread.id}:${turn.id}:${turn.requestId}`
+    if (this.parkedPromptChecks.has(key)) return
+    this.parkedPromptChecks.add(key)
+    void this.withdrawParkedPrompt(thread, turn, key)
+  }
+
+  private async withdrawParkedPrompt(thread: Thread, turn: Turn, key: string): Promise<void> {
+    const sessionId = thread.sessionId
+    const requestId = turn.requestId
+    if (sessionId === undefined || requestId === undefined) return
+    let state: any
+    try {
+      state = await this.call(() => this.ctx.remote.session.state({ sessionId }))
+    } catch {
+      this.parkedPromptChecks.delete(key)
+      return
+    }
+    if (this.disposed) return
+    const rows = Array.isArray(state?.queue) ? state.queue : []
+    const row = rows.find((item: any) => item?.rpcId === requestId)
+    if (row === undefined) return
+    try {
+      await this.call(() => this.ctx.remote.session.updateQueue({
+        sessionId,
+        itemId: row.id,
+        action: { kind: 'remove' },
+      }))
+    } catch {
+      // Refused (for example the prompt just started): let authority decide on
+      // the next state patch and retry there.
+      this.parkedPromptChecks.delete(key)
+      return
+    }
+    if (this.disposed) return
+    thread.updatedAt = Date.now()
+    this.emit()
+    this.save()
+    void this.mirror.ensure(sessionId)
   }
 
   /** Pending inbox rows of one Session, or null when it has no live Agent. */
@@ -16196,7 +16326,7 @@ body[data-ds-dark-theme] .db-live-preview {
  */
 /** Every rule this plugin installs: the board's own sheet plus the browser's. */
 function styleText(): string {
-  return `${CSS}\n${browserStyles}\n${CHECKUP_CSS}`
+  return `${CSS}\n${browserStyles}\n${CHECKUP_CSS}\n${OVMEM_CSS}`
 }
 
 function installStyles(): void {
@@ -27154,6 +27284,22 @@ function Panel(props: any) {
   // answers them here instead of sending the user into the Session.
   const statusSnapshot = (props.useSessionStatus ?? emptySessionStatus)(selectWhole) as Map<string, any>
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [ovmemPending, setOvmemPending] = useState(0)
+  useEffect(() => {
+    let alive = true
+    const load = async (): Promise<void> => {
+      try {
+        const response = await fetch(new URL('api/dispatch-board/ovmem?itemsLimit=1', document.baseURI).href, { headers: { accept: 'application/json' } })
+        const reply = await response.json()
+        if (alive && reply?.ok === true) {
+          setOvmemPending((Array.isArray(reply.connections) ? reply.connections : []).reduce((sum: number, item: any) => sum + (Number(item.pendingFindings) || 0), 0))
+        }
+      } catch { /* optional badge only */ }
+    }
+    void load()
+    const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void load() }, 15000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [])
   const [folderId, setFolderId] = useState<string | null>(null)
   const [folderClosing, setFolderClosing] = useState(false)
   const [prefill, setPrefill] = useState<ComposerPrefill | null>(null)
@@ -27890,6 +28036,17 @@ function Panel(props: any) {
               data-db="view-checkup"
               onClick={() => board.setView('checkup')}
             >{t('viewCheckup')}</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ui.view === 'ovmem'}
+              className={`db-viewtab${ui.view === 'ovmem' ? ' is-active' : ''}`}
+              data-db="view-ovmem"
+              onClick={() => board.setView('ovmem')}
+            >
+              {t('viewOvmem')}
+              {ovmemPending > 0 ? <span className="db-viewtab-count">{ovmemPending}</span> : null}
+            </button>
           </div>
 
           <div className="db-dispatch-pane" hidden={ui.view !== 'dispatch'}>
@@ -28083,6 +28240,14 @@ function Panel(props: any) {
 
           {ui.view === 'checkup' ? (
             <CheckupView
+              t={t}
+              models={snapshot.models ?? null}
+              modelDefault={snapshot.modelDefault ?? null}
+            />
+          ) : null}
+
+          {ui.view === 'ovmem' ? (
+            <OvmemView
               t={t}
               models={snapshot.models ?? null}
               modelDefault={snapshot.modelDefault ?? null}

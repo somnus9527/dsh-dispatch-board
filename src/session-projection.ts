@@ -812,12 +812,28 @@ export function applySessionEvent(
       const provisional = next.turns.find(candidate => candidate.provisionalAgentTurn === turnNumber
         && candidate.provisionalRejected !== true && candidate.agentTurn === undefined)
       if (provisional !== undefined) {
-        provisional.status = 'queued'
-        provisional.provisionalRejected = true
-        base.changed = true
+        const owner = next.turns.find(candidate => candidate !== provisional
+          && candidate.agentTurn === turnNumber)
+        if (owner === undefined) {
+          // The announced turn ended without ever writing its own user/message
+          // (for example a cancel during step preparation, before the prompt
+          // was committed to the transcript).  Nothing disproved the claim in
+          // between, so this ending is the provisional prompt's own outcome:
+          // settle it instead of leaving it queued forever and inventing a
+          // second "history incomplete" placeholder for the same agent turn.
+          provisional.agentTurn = turnNumber
+          delete provisional.provisionalAgentTurn
+          if (provisional.status === 'queued') provisional.status = 'running'
+          turn = provisional
+          matchedBy = 'provisional'
+        } else {
+          provisional.status = 'queued'
+          provisional.provisionalRejected = true
+          base.changed = true
+        }
       }
     }
-    if (typeof turnNumber === 'number') {
+    if (turn === undefined && typeof turnNumber === 'number') {
       turn = next.turns.find(candidate => candidate.agentTurn === turnNumber)
       if (turn !== undefined) matchedBy = 'agentTurn'
     }

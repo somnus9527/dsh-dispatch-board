@@ -1425,6 +1425,7 @@ const boardHostReply = (body, status = 200) => ({
   json: async () => body,
 })
 const checkupHost = { config: { rev: 0, defaultParallel: 3, attemptBudgetMs: 600000, selectedModels: [], selectedQuestionIds: ['builtin-pelican'], auditModel: null } }
+const ovmemHost = { connections: [], activeRun: null }
 const boardFetch = async (input, init = {}) => {
   const url = new URL(typeof input === 'string' ? input : input.url, window.document.baseURI)
   if (url.pathname === '/api/qq-interactions/state') {
@@ -1448,6 +1449,16 @@ const boardFetch = async (input, init = {}) => {
     if (method === 'GET') return boardHostReply({ ok: true, config: checkupHost.config, questions: [], runs: [], runCount: 0, activeRunId: null, runtime: { llm: false, attachments: false, sandbox: { available: false, docker: false, image: false, detail: 'smoke fixture' } }, versions: { snapshot: 1, rules: 'checkup-rules-v1', toolSchema: 'checkup-tools-v1', presets: 'presets-v1', sandboxImage: 'dsh-checkup-sandbox:1.0.2' }, limits: { defaultParallel: 3, maxParallel: 8, maxModels: 16, defaultBudgetMs: 600000, minBudgetMs: 60000, maxBudgetMs: 3600000, commandTimeoutMs: 30000, outputLimitBytes: 49152, maxRounds: 28 } })
     if (method === 'POST' && body?.op === 'save-config') { checkupHost.config = { ...checkupHost.config, ...body.patch, rev: checkupHost.config.rev + 1 }; return boardHostReply({ ok: true, config: checkupHost.config }) }
     return boardHostReply({ ok: false, error: 'unsupported' }, 400)
+  }
+  if (route === 'ovmem') {
+    if (method === 'GET') {
+      return boardHostReply({
+        ok: true, api: 1, connections: ovmemHost.connections, connection: null, settings: null,
+        runs: [], findings: [], proposals: [], snapshots: [], tombstones: [], changes: [], golden: [], evalRuns: [],
+        items: { total: 0, offset: 0, limit: 100, items: [] }, activeRun: ovmemHost.activeRun, latestRun: null, suppressions: {},
+      })
+    }
+    return boardHostReply({ ok: false, error: 'unsupported', detail: 'smoke only opens the empty ovmem view' }, 400)
   }
   if (route === 'health') return boardHostReply({ ok: true, api: 1 })
   if (route === 'roots' && method === 'GET') {
@@ -6474,7 +6485,7 @@ expect(/\.db-turn-rail-toggle svg\s*\{[^}]*width:\s*16px[^}]*height:\s*16px/.tes
 
 // ── 养蛊: the third top-level view, per-seat provider choice, god view ─────
 expect([...document.querySelectorAll('.db-viewtab')].map(node => node.getAttribute('data-db')).join('|')
-  === 'view-dispatch|view-todo|view-arena|view-checkup', 'the next test tab should sit after the arena/todo tabs')
+  === 'view-dispatch|view-todo|view-arena|view-checkup|view-ovmem', 'the memory-check tab should sit after checkup without changing the earlier order')
 // ── 降智测试: fourth top-level tab, own light workbench, lazy state fetch ──
 await click(document.querySelector('[data-db="view-checkup"]'))
 await waitFor(() => document.querySelector('.cu-title') !== null, 'the checkup view should mount on demand')
@@ -6507,6 +6518,16 @@ expect(document.querySelectorAll('.cu-add-model-btn').length === 1 && document.q
 expect(document.querySelector('.cu-question-add') !== null && /\.cu-question-add\s*\{[^}]*padding:\s*0 0 16px/.test(wfStyleText),
   'the new-question button should keep breathing room above the divider below it')
 expect(wfBoard.getUi().view === 'checkup', 'the selected top-level view should persist as checkup')
+// ── 记忆体检: fifth top-level tab, light workbench, connection wizard entry ──
+await click(document.querySelector('[data-db="view-ovmem"]'))
+await waitFor(() => document.querySelector('[data-db="ovmem-root"]') !== null, 'the ovmem view should mount on demand')
+expect(['记忆体检', 'Memory Check'].includes(document.querySelector('.ov-root .ov-title')?.textContent ?? '')
+  && ['新建连接', 'New connection'].some(word => document.querySelector('.ov-root .ov-empty')?.textContent.includes(word))
+  && document.querySelector('[data-db="ovmem-root"] .ov-btn.is-primary') !== null,
+  'an unconfigured memory-check view should explain the connection wizard entry')
+expect(/\.ov-root,\s*\.ov-root \*\s*\{[^}]*--dsw-alias-bg-layer-1:\s*var\(--dsw-static-neutral-bluish-00\)\s*!important/.test(wfStyleText),
+  'memory-check must re-assert the light workbench tokens like model-check')
+expect(wfBoard.getUi().view === 'ovmem', 'the selected top-level view should persist as ovmem')
 await click(document.querySelector('[data-db="view-arena"]'))
 await waitFor(() => document.querySelector('[data-db="arena-view"]') !== null, 'the arena view should mount')
 await waitFor(() => document.querySelector('[data-db="arena-view"] .db-arena-empty') !== null,

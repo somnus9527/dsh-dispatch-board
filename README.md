@@ -403,3 +403,45 @@
 - DSH 内测版的本地权限模式只约束写操作；读取宿主和访问网络无法被现有机制可靠禁止，是否违规靠完整轨迹和审计模型判断，不宣称形式化隔离。
 - 真实参测模型通过 headless 的模型 patch 与 DSH 已配置网关运行；自动化用假 headless 运行时验证协议与持久化，不把假运行时结果写成真实模型成绩。
 - 鹈鹕自动判分只检查「HTML 内含内联 SVG、可渲染非空、18 帧内有运动」，不评审画技/结构/动作是否符合题意（这些由人看）；HTML 内的模型 JS 只在该隔离浏览器与预览 iframe 里运行，不具备同源或联网能力。
+
+## 记忆体检（Memory Check / ovmem）
+
+第五个顶层 Tab（内部标识 `ovmem`，位于「降智测试」旁；默认视图不变）。面向单个 OpenViking 连接的账户级只读记忆审计，每个连接 = 一个 OV 部署 + 一个账号身份，按 `connection_id` 隔离，不跨账号汇总/投稿。
+
+### 能力与官方优先
+
+- 官方能力：`/health`、`/ready`、`/api/v1/observer/*`、`/api/v1/stats/memories`、`/api/v1/fs/{ls,tree}`、`/api/v1/content/read`、`/api/v1/search/find`（用 `target_uri` 限定到本连接作用域）、`/api/v1/content/write`、`DELETE /api/v1/fs`、`/api/v1/snapshot/*`、`/api/v1/tasks/*`，以及通过可选本地/SSH/docker_exec 通道调用官方 `ov compile memory` / `ov task status`；官方服务连接若 openapi 公开 compile HTTP 接口则走 HTTP。探测只跑 `health`/`--help`，不执行整理；官方统计不可用/无权时 UI 明确标注「该连接不支持官方统计」，不重写官方统计口径。
+- 插件补齐：结构检查（空/占位/读取失败/元数据异常）、精确与近似重复候选（只报告，合并执行只交给官方）、声称抽取与注入 LLM 的冲突/取代判定、价值分级（hot/warm/cold/archive 建议）、事件宽限期、归档/墓碑/防复活、golden 召回回归、提案审批状态机、执行前 hash 校验/本地备份/官方快照尝试、回读校验与回滚、Host 内置定时器（不新增进程/端口）。
+- P5 正确性补齐：无官方快照时 compile 本地回滚会删除新增文件；observer/官方统计异常生成 `official-health`；显式元数据（`status=stale/expired/...` 或过期 `valid_until`）生成独立 `stale` finding；结构检查识别 `.failed.json`、重复 URI 与更多占位摘要模式。
+- P6 生命周期与提案闭环：`ovmem_lifecycle` 保存每条记忆的首次出现/候选起始/档位迁移，低价值候选需满 `graceDays` 才产生冷档建议（被 golden 召回的候选重置观察窗）；冲突改写可手动点「模型生成草稿」后再编辑，写入时把允许的 canonical 元数据（`status/valid_from/last_verified/source/supersedes/superseded_by/confidence`）合并进 `MEMORY_FIELDS`；身份/核心规则类改写升级 L2；记忆库提供显式 L2「删除提案」入口；`autoL0MarkReviewed` 可显式授权自动标记低置信发现（仅本地，不写 OV）。
+- P7 官方能力与运维通道补齐：ops 通道新增 `docker_exec`（只执行 `docker exec <合法容器名> ov ...` argv，不经 shell）；`compile memory --args` 可在设置给默认值、单提案「改一改」覆盖（仅 JSON 对象 ≤16KB）；官方服务连接探测 openapi 中的公开 compile HTTP 接口，有则走 HTTP 调用与任务轮询，没有则继续明确不可用；HTTP `/api/v1/tasks/*` 不可用时轮询回退官方 `ov task status`；变更记录页提供独立「从官方快照恢复」提案入口（限制在连接 scopeRoots 内，执行前自动做 pre-restore 快照用于回滚）。
+- P8 调度、预算与快照历史：每日增量按 `uri+size+modTime` 复用未变条目只读变化文件（mtime 不可靠/无上轮时回退全量）；每周全量、每月可选深度（`monthlyEnabled/monthlyDay/monthlyTime`，触发 `mode:'deep'`）；`maxTokensPerRun` 按流式 usage 累计并中止后续 LLM 调用；连接级并发上限 `maxConcurrentRequests` 与只读 429/5xx 退避窗口（非幂等写不重试）；每轮快照归档为 artifact，按 `snapshotRetentionDays/snapshotRetentionCount` 清理，支持 `snapshot-compare` 跨轮对比；设置页显示 Host 时区并按 Host 本地时间调度。
+- P9 UI 体验：采纳/驳回/忽略类别的 Toast 可撤销（`undo-finding`/`undo-dismiss-type`，已批准/执行提案只能用回滚）；待处理按严重度分组、30 条分页、同型汇总卡（采纳本型、批量批准 L0/L1；含 L2 时明确需逐条确认并拒绝整批混合）；批量执行单连接串行并逐条报告失败；记忆库支持 `MEMORY_FIELDS.tags` 标签筛选；设置页召回回归显示与上次的 hit@k/MRR 变化及逐条 golden 明细；连接向导新增「测试连接（不保存）」dry-run 与掩码凭据引用展示。
+- P10 可选 embedding 聚类（已加，默认关闭）：仅支持用户自填的 OpenAI 兼容 `POST <baseUrl>/embeddings`（baseUrl/model/dimensions 可配，API key 只存 Host 侧或 `apiKeyEnv` 引用）；开启后按内容 hash 缓存向量到 `ovmem_embeddings`，余弦相似度 ≥ 阈值生成 `dup-near`（`subtype:'embedding'`）候选并送入 LLM 声称判定候选对；失败/超时明确降级为本地指纹，不影响其余审计；不代替官方 `compile memory`，不自动写入 OV。仅用于召回候选，不跨连接。
+- 线上 default（v0.5.5）实际只读探测：`/api/v1/stats/memories` 可用；`ov compile memory --to/--instruction` 与 `ov task status` 可用；`/api/v1/snapshot/*` 可用（USER/ADMIN 的 snapshot/log 必须显式带 `paths`，带作用域根后当前返回 `404 Git_ref not found: main`，即接口可用但尚无提交历史）；写接口元数据可见，真实写操作仍只在获批后执行。密钥只写 Host 侧 `ovmem-secrets.json`（0600）或 `env:变量名` 引用，不进仓库、SQLite、日志、前端状态或错误消息，日志/错误做脱敏。
+- 取消/失败清理：快照产物与 `snapshot`/`memory_items`/`claims`/`lifecycle`/`embeddings`/评估记录/findings 都推迟到全部阶段成功后的最终同步提交；中途停止、失败或 Host 中断只保留 run 记录与进度事件，不写任何 `ovmem-artifacts` 文件，也不覆盖上一次成功体检的数据（旧快照的保留清理同样只在提交时执行）。
+
+### 存储与产物
+
+| 表 / 目录 | 用途 |
+|---|---|
+| `ovmem_connections`、`ovmem_settings` | 连接与每连接设置/抑制项（`ovmem_*` 前缀，不改既有表） |
+| `ovmem_runs`、`ovmem_events` | 体检运行、阶段进度与诊断事件（重启后运行中标 interrupted） |
+| `ovmem_snapshots`、`ovmem_memory_items`、`ovmem_claims` | 只读快照、归一化条目与价值分、抽取声称 |
+| `ovmem_lifecycle` | 每条记忆的候选降档观察窗、档位迁移历史（`graceDays`） |
+| `ovmem_embeddings` | 可选的 OpenAI 兼容 embedding 向量缓存（按连接/URI/内容 hash/模型隔离） |
+| `ovmem_findings`、`ovmem_proposals`、`ovmem_changes`、`ovmem_tombstones` | 发现、提案审批、执行/回滚记录、归档墓碑 |
+| `ovmem_golden_queries`、`ovmem_eval_runs` | golden 查询集与召回回归结果 |
+| `ovmem_artifacts` + `ovmem-artifacts/<connection_id>/` | 备份/归档/本地快照产物（0600，原件与元数据分离） |
+| `ovmem-secrets.json` | 仅 Host 侧 0600 密钥文件（独立于 SQLite） |
+
+### 路由与界面
+
+- Host 路由：`/api/dispatch-board/ovmem` GET（state / run 事件 / items / item）与 POST（save/probe/delete connection、settings、golden、start-audit、cancel-run、create/update/approve/reject proposal、reject-finding、dismiss-type、restore-archive、rollback-change）。
+- 面板：连接栏（选择/新增/立即体检/停止/设置）+ 页签「待处理 / 总览 / 记忆库 / 已归档 / 变更记录 / 设置」；连接向导含线上自建/本地/官方三种预设与能力表；待处理支持筛选、展开证据、看快照原文、采纳生成提案、驳回原因、忽略此类、批量采纳、J/K/A/R/Enter 快捷键；提案批准后才执行（L0 本地动作可显式授权，L1 人工确认，L2 逐条确认），失败/偏差保留回滚入口；归档可生成恢复提案；变更记录展示 before/after、操作者、task_id、errors 与回滚；设置含 `ctx.llm` 模型目录/推理强度、预算、宽限期、定时、autoL0 与 golden 管理。
+
+### 验证记录与未验证项
+
+- 执行命令：`node --test test/ovmem-rules.test.mjs test/ovmem-engine.test.mjs`、`node scripts/build-host.mjs`、`node build.mjs`、`node smoke.mjs`、`git diff --check`（交付前结果见本会话汇报）。
+- fake fetch/exec/LLM 覆盖：探测与持久化、密钥隔离/脱敏、只读审计不写 OV、账户隔离、取消/锁/重启恢复、官方整理成功/部分失败(errors 非空仍失败)/任务失败/缺 task_id/越界、rewrite 回读与旧 hash 拒绝、归档墓碑恢复、L0 本地归档、L2 逐条确认、各类回滚、定时器与备份窗口。
+- 线上 default 未执行任何 OV 写操作；本地 Docker 旧 OV（v0.4.5）已在隔离测试文件上真实执行 create / rewrite / archive（delete）/ restore / rollback 与陈旧 hash 拒绝，均通过并已清理测试文件；`compile memory` 与官方快照仍在 fake 中验证，真实 compile 需另行确认。UI 响应式仅做样式约束与 smoke 挂载断言，未做真实浏览器 1440/390 截图复核。

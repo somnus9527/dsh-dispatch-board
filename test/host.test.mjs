@@ -151,6 +151,7 @@ test('apply registers every ledger route exactly once', async () => {
     '/api/dispatch-board/export',
     '/api/dispatch-board/health',
     '/api/dispatch-board/import',
+    '/api/dispatch-board/ovmem',
     '/api/dispatch-board/roots',
     '/api/dispatch-board/state',
     '/api/dispatch-board/todo-control',
