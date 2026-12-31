@@ -327,7 +327,7 @@
 
 ### 9.10 P9 UI 体验补齐（2026-12-29 后续阶段）
 - Toast 撤销：引擎新增 `undoFinding`（仅 `proposed` 提案可撤销；`approved/executing/applied` 拒绝并提示走回滚）与 `undoDismissType`（移除 suppression 并恢复对应 dismissed finding 为 open）；路由 op `undo-finding`/`undo-dismiss-type`；UI 采纳/驳回/忽略后 Toast 显示「撤销」。
-- 批量与分组：待处理新增同型汇总卡（按 type 聚合，可「采纳本型」生成提案、「批量批准本型」仅 L0/L1，含 L2 显示需逐条确认）；引擎 `batchApproveProposals` 校验全部为 `proposed` 且无 L2（否则整批拒绝），单连接串行执行，单条失败进入 results 逐条展示且不阻断后续；`batchRunning` 与审计/单提案执行互斥。
+- 批量与分组：待处理新增同类问题汇总卡（按 type 聚合，可「全部采纳」生成提案、「全部批准并执行」仅 L0/L1，含 L2 显示风险较高需逐条确认）；引擎 `batchApproveProposals` 校验全部为 `proposed` 且无 L2（否则整批拒绝），单连接串行执行，单条失败进入 results 逐条展示且不阻断后续；`batchRunning` 与审计/单提案执行互斥。
 - 列表体验：发现按严重度分组标题、每页 30 条分页（键盘 J/K 跨页跟随）；记忆库新增 `tag` 过滤（读取 `MEMORY_FIELDS.tags/tag`，大小写不敏感，路由/引擎透传 `itemsTag`）；召回回归设置页展示最新一次与上次的 hit@k/MRR 差值及逐条 golden 行（命中/名次/RR/返回 URI）。
 - 连接向导：新增 `test-connection` 路由/`testConnectionInput` dry-run（校验输入、复用已存密钥或新 key/env 引用，仅探测不写库，返回 capabilities/probe 且不回显 key）；UI 增加「测试连接（不保存）」按钮；连接设置/向导显示掩码凭据引用（`store:••••` 或 `env:NAME`）。
 - 验证：`node --test test/ovmem-rules.test.mjs test/ovmem-engine.test.mjs` 48/48 通过；新增 fake 测试覆盖撤销发现/提案/忽略类型、已执行提案不可撤销、批量 L0/L1 成功+单条失败+L2 整批拒绝、dry-run 不保存连接/不回显 key、标签过滤大小写不敏感。

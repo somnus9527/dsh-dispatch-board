@@ -90,6 +90,8 @@ const API = '/api/dispatch-board'
 const API_VERSION = 1
 /** Per-request operation cap; the panel splits larger batches. */
 const MAX_OPS = 400
+/** How long an archive waits for the Session's live background jobs to settle after a kill. */
+const JOBS_KILL_WAIT_MS = 8000
 /** Most additional directories one workspace may attach. */
 const MAX_ROOTS = 32
 /** Stages a durable Todo can be in; implementation progress is derived from runs. */
@@ -3937,6 +3939,97 @@ export function apply(ctx, config = {}) {
     turns: opened.readRows('turns'),
   }))
 
+  /**
+   * Background jobs of one Session that have not settled.
+   *
+   * This mirrors DSH's own archive admission (`workspace/session-activity`):
+   * an unowned job or another Session's job is not this card's work, while an
+   * attached foreground job is still a live job of its owner. Returns
+   * `undefined` when this Host has no job domain at all.
+   * @param sessionId - owning Session.
+   * @returns live jobs owned by the Session, or undefined without a job service.
+   */
+  const liveSessionJobs = (sessionId) => {
+    let jobs
+    try {
+      jobs = ctx.get?.('jobs')
+    } catch {
+      jobs = undefined
+    }
+    if (jobs === undefined || typeof jobs.list !== 'function') return undefined
+    return jobs.list(sessionId).filter(job => job?.owner === sessionId
+      && (job.status === 'running' || job.status === 'stopping'))
+  }
+
+  /** Client-facing subset of a job row; the full registry projection is not needed to file. */
+  const jobReply = (job) => ({
+    id: String(job.id),
+    label: typeof job.label === 'string' && job.label.length > 0 ? job.label : String(job.id),
+    status: job.status,
+  })
+
+  // Archive preflight and the kill-all action behind the filing confirmation:
+  // GET reports this Session's live jobs; POST kills every one and waits for
+  // settlement, returning whatever is still live so the panel can refuse to
+  // file instead of stranding a background process behind an archived card.
+  route('/jobs', ['GET', 'POST'], async (request) => {
+    if (request.method === 'GET') {
+      const sessionId = new URL(request.url).searchParams.get('sessionId')
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        return json({ ok: false, error: 'bad-session', api: API_VERSION }, 400)
+      }
+      const live = liveSessionJobs(sessionId)
+      if (live === undefined) return json({ ok: true, api: API_VERSION, available: false, live: [] })
+      return json({ ok: true, api: API_VERSION, available: true, live: live.map(jobReply) })
+    }
+    let body
+    try {
+      body = await readJson(request)
+    } catch {
+      return json({ ok: false, error: 'bad-json', api: API_VERSION }, 400)
+    }
+    if (!isRecord(body) || body.op !== 'kill-live') {
+      return json({ ok: false, error: 'bad-op', api: API_VERSION }, 400)
+    }
+    const sessionId = body.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      return json({ ok: false, error: 'bad-session', api: API_VERSION }, 400)
+    }
+    const live = liveSessionJobs(sessionId)
+    if (live === undefined) return json({ ok: true, api: API_VERSION, available: false, live: [] })
+    let jobs
+    try {
+      jobs = ctx.get?.('jobs')
+    } catch {
+      jobs = undefined
+    }
+    if (jobs === undefined || typeof jobs.kill !== 'function') {
+      return json({ ok: true, api: API_VERSION, available: false, live: [] })
+    }
+    for (const job of live) {
+      try {
+        jobs.kill(job.id, sessionId, 'dispatch board archive')
+      } catch (error) {
+        hostLog(ctx, `jobs: killing "${job.id}" for archive failed: ${error?.message ?? error}`)
+      }
+    }
+    // Kill is a request; only settlement means the process really stopped. Wait
+    // one shared deadline so a hung producer cannot hold the panel forever.
+    const deadline = Date.now() + JOBS_KILL_WAIT_MS
+    for (const job of live) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      if (typeof jobs.wait !== 'function') continue
+      try {
+        await jobs.wait(job.id, remaining, sessionId)
+      } catch {
+        // A job that vanished or refused the wait stays visible in the final list.
+      }
+    }
+    const remaining = liveSessionJobs(sessionId) ?? []
+    return json({ ok: true, api: API_VERSION, available: true, live: remaining.map(jobReply) })
+  })
+
   /** Whether this host can grant a Session extra writable directories. */
   const grantsSupported = () => typeof ctx.get?.('sandboxPolicy')?.registerWritableRoot === 'function'
 
@@ -5704,7 +5797,8 @@ export function apply(ctx, config = {}) {
       case 'delete-golden': return engine.deleteGolden(connectionId, String(body.id ?? ''))
       case 'start-audit': return { run: engine.startAudit(connectionId, isRecord(body.options) ? body.options : {}) }
       case 'cancel-run': return { run: engine.cancelRun(String(body.runId ?? '')) }
-      case 'create-proposal': return { proposal: engine.createProposal(connectionId, String(body.findingId ?? ''), isRecord(body.patch) ? body.patch : {}) }
+      case 'create-proposal': return { proposal: await engine.createFreshProposal(connectionId, String(body.findingId ?? ''), isRecord(body.patch) ? body.patch : {}) }
+      case 'refresh-freshness': return await engine.refreshFreshness(connectionId)
       case 'create-delete-proposal': return { proposal: await engine.createDeleteProposal(connectionId, String(body.uri ?? ''), typeof body.reason === 'string' ? body.reason : '') }
       case 'create-restore-snapshot-proposal': return { proposal: engine.createRestoreSnapshotProposal(connectionId, { sourceCommit: body.sourceCommit, projectDir: body.projectDir, reason: body.reason }) }
       case 'generate-draft': return { proposal: await engine.generateCanonicalDraft(connectionId, String(body.proposalId ?? '')) }

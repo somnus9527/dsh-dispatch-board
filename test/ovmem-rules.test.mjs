@@ -10,7 +10,7 @@ import {
   validateSettingsPatch, normalizeModelRef, summarizeOfficialStats, findingFingerprint,
   isCoreOrIdentityMemory, mergeMemoryMetadata, validateProposalMetadata, buildCanonicalDraftPrompt,
   parseCanonicalDraftOutput, canonicalMetadataForFinding, validateCompileArgs,
-  validateEmbeddingSettings,
+  validateEmbeddingSettings, proposalFindingIds, sameCompileIntent,
 } from '../host/ovmem.js'
 import { collectSnapshotFiles, staleFindings, valueStage } from '../host/ovmem-audit.js'
 import { createOvmemAdapter } from '../host/ovmem-adapter.js'
@@ -278,6 +278,21 @@ test('proposal risk mapping, state transitions and approval gates are determinis
   assert.equal(validateProposalPatch('rewrite-memory', { targetUri: 'viking://x', content: '' }).ok, false)
   assert.equal(scopeDirForUri('viking://user/default/memories/entities/a.md'), 'viking://user/default/memories/entities')
   assert.equal(scopeDirForUri('viking://user/default/memories/preferences/default/a.md'), 'viking://user/default/memories/preferences')
+})
+
+test('compile proposals with identical scope, instruction and args share one intent and keep every finding id', () => {
+  const base = (id) => proposalForFinding({ id, connectionId: 'c1', type: 'dup-near', title: '近似', evidence: { a: { uri: 'viking://user/default/memories/preferences/default/a.md', hash: `h-${id}` } } }, 100)
+  const a = base('f1')
+  const b = base('f2')
+  assert.deepEqual(a.findingIds, ['f1'])
+  assert.equal(sameCompileIntent(a, b), true)
+  assert.equal(sameCompileIntent(a, { ...b, instruction: '只合并明确同义项' }), false)
+  assert.equal(sameCompileIntent(a, { ...b, scope: 'viking://user/default/memories/entities' }), false)
+  assert.equal(sameCompileIntent(a, { ...b, args: { limit: 1 } }), false)
+  assert.equal(sameCompileIntent(a, { ...b, action: 'archive-memory' }), false)
+  assert.deepEqual(proposalFindingIds({ findingId: 'x', findingIds: ['x', 'y', 'y'] }), ['x', 'y'])
+  assert.deepEqual(proposalFindingIds({ findingIds: ['z'] }), ['z'])
+  assert.deepEqual(proposalFindingIds({}), [])
 })
 
 test('golden/settings/model validation and official stats summary', () => {

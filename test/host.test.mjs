@@ -48,6 +48,7 @@ function harness(options = {}) {
       if (name === 'workspaceRegistry') return registry
       if (name === 'connection') return baseCtx.connection
       if (name === 'connection.authentication') return baseCtx.connection?.authentication
+      if (name === 'jobs') return options.jobs
       return undefined
     },
     logger: { warn() {}, debug() {} },
@@ -151,6 +152,7 @@ test('apply registers every ledger route exactly once', async () => {
     '/api/dispatch-board/export',
     '/api/dispatch-board/health',
     '/api/dispatch-board/import',
+    '/api/dispatch-board/jobs',
     '/api/dispatch-board/ovmem',
     '/api/dispatch-board/roots',
     '/api/dispatch-board/state',
@@ -164,6 +166,106 @@ test('apply registers every ledger route exactly once', async () => {
     '/api/dispatch-board/write',
   ])
   assert.deepEqual(h.routes.get('/api/dispatch-board/roots')[0].methods.sort(), ['GET', 'POST'])
+})
+
+/** A minimal job registry that records the calls the archive route makes. */
+function jobsRegistry(rows, { settle = true } = {}) {
+  const calls = []
+  return {
+    calls,
+    rows,
+    list(caller) {
+      calls.push(['list', caller])
+      return rows.filter(job => job.owner === undefined || job.owner === caller).map(job => ({ ...job }))
+    },
+    kill(id, caller, reason) {
+      calls.push(['kill', id, caller, reason])
+      const job = rows.find(candidate => candidate.id === id)
+      if (job === undefined) throw new Error(`unknown job ${id}`)
+      if (['completed', 'killed', 'failed'].includes(job.status)) return 'already-finished'
+      job.status = settle ? 'killed' : 'stopping'
+      return 'requested'
+    },
+    async wait(id, timeoutMs, caller) {
+      calls.push(['wait', id, timeoutMs, caller])
+      return { ...rows.find(candidate => candidate.id === id) }
+    },
+  }
+}
+
+test('jobs GET reports only live jobs owned by the Session', async () => {
+  const jobs = jobsRegistry([
+    { id: 'own-running', owner: 's1', label: 'pnpm run build', status: 'running' },
+    { id: 'own-stopping', owner: 's1', label: 'pnpm run lint', status: 'stopping' },
+    { id: 'own-finished', owner: 's1', label: 'pnpm run test', status: 'completed' },
+    { id: 'other-running', owner: 's2', label: 'other session', status: 'running' },
+    { id: 'unowned-running', label: 'unowned job', status: 'running' },
+  ])
+  const h = harness({ jobs })
+  const reply = await h.call('/jobs?sessionId=s1')
+  assert.equal(reply.status, 200)
+  assert.equal(reply.body.ok, true)
+  assert.equal(reply.body.available, true)
+  assert.deepEqual(reply.body.live, [
+    { id: 'own-running', label: 'pnpm run build', status: 'running' },
+    { id: 'own-stopping', label: 'pnpm run lint', status: 'stopping' },
+  ])
+  // An idle Session with no live jobs is a normal, fileable answer.
+  const empty = await h.call('/jobs?sessionId=s3')
+  assert.deepEqual(empty.body.live, [])
+  // A Host with no job domain can still be asked; there is nothing to block on.
+  const noJobs = await harness().call('/jobs?sessionId=s1')
+  assert.equal(noJobs.status, 200)
+  assert.equal(noJobs.body.available, false)
+  assert.deepEqual(noJobs.body.live, [])
+})
+
+test('jobs POST kills every live owned job, waits for settlement and leaves other work alone', async () => {
+  const jobs = jobsRegistry([
+    { id: 'own-running', owner: 's1', label: 'pnpm run build', status: 'running' },
+    { id: 'own-stopping', owner: 's1', label: 'pnpm run lint', status: 'stopping' },
+    { id: 'own-finished', owner: 's1', label: 'pnpm run test', status: 'completed' },
+    { id: 'other-running', owner: 's2', label: 'other session', status: 'running' },
+  ])
+  const h = harness({ jobs })
+  const reply = await h.call('/jobs', {
+    method: 'POST',
+    body: { op: 'kill-live', sessionId: 's1' },
+  })
+  assert.equal(reply.status, 200)
+  assert.equal(reply.body.ok, true)
+  assert.deepEqual(reply.body.live, [])
+  assert.deepEqual(jobs.calls.filter(([op]) => op === 'kill'), [
+    ['kill', 'own-running', 's1', 'dispatch board archive'],
+    ['kill', 'own-stopping', 's1', 'dispatch board archive'],
+  ])
+  assert.deepEqual(jobs.calls.filter(([op]) => op === 'wait').map(([op, id, , caller]) => [op, id, caller]), [
+    ['wait', 'own-running', 's1'],
+    ['wait', 'own-stopping', 's1'],
+  ])
+  assert.equal(jobs.rows.find(job => job.id === 'own-finished').status, 'completed')
+  assert.equal(jobs.rows.find(job => job.id === 'other-running').status, 'running')
+})
+
+test('jobs POST reports jobs that have not settled so the panel refuses to file', async () => {
+  const jobs = jobsRegistry([
+    { id: 'stuck', owner: 's1', label: 'npm run watch', status: 'running' },
+  ], { settle: false })
+  const h = harness({ jobs })
+  const reply = await h.call('/jobs', {
+    method: 'POST',
+    body: { op: 'kill-live', sessionId: 's1' },
+  })
+  assert.equal(reply.status, 200)
+  assert.equal(reply.body.ok, true)
+  assert.deepEqual(reply.body.live, [{ id: 'stuck', label: 'npm run watch', status: 'stopping' }])
+})
+
+test('jobs routes reject missing sessions and unknown operations', async () => {
+  const h = harness({ jobs: jobsRegistry([]) })
+  assert.equal((await h.call('/jobs')).status, 400)
+  assert.equal((await h.call('/jobs', { method: 'POST', body: { op: 'other', sessionId: 's1' } })).status, 400)
+  assert.equal((await h.call('/jobs', { method: 'POST', body: { op: 'kill-live' } })).status, 400)
 })
 
 test('atomic turn append merges concurrent writers, dedupes identity and never lets a replay erase a terminal report', async () => {

@@ -13,7 +13,7 @@ import {
   proposalForFinding, proposalApprovalCheck, transitionProposal, validateProposalPatch,
   riskForAction, scopeDirForUri, clip, fileNameOf, parseMemoryContent, normalizeText, stableHash,
   isPlaceholderContent, OVMEM_DEFAULT_SETTINGS, isCoreOrIdentityMemory, mergeMemoryMetadata,
-  validateProposalMetadata,
+  validateProposalMetadata, proposalFindingIds, sameCompileIntent,
 } from './ovmem.js'
 import { OvmemError } from './ovmem-store.js'
 
@@ -94,6 +94,11 @@ export function createOvmemExecutor(deps) {
     } catch { return undefined }
   }
 
+  /** Status updates apply to every finding sharing the proposal. */
+  function setProposalFindings(proposal, status, extra = {}) {
+    for (const findingId of proposalFindingIds(proposal)) setFindingStatus(findingId, status, extra)
+  }
+
   function auditEvent(runId, payload) {
     if (!runId) return
     try { store.appendEvent(runId, payload, now()) } catch { /* run may be gone */ }
@@ -108,7 +113,7 @@ export function createOvmemExecutor(deps) {
       throw new OvmemError('no-action', '这类发现没有可执行的写操作，只能查看或忽略', 400)
     }
     // Reuse an open proposal for the same finding.
-    const existing = store.listProposals(connectionId).find(item => item.findingId === findingId && ['proposed', 'approved', 'executing', 'applied'].includes(item.status))
+    const existing = store.listProposals(connectionId).find(item => proposalFindingIds(item).includes(findingId) && ['proposed', 'approved', 'executing', 'applied'].includes(item.status))
     if (existing) return existing
     const base = proposalForFinding(finding, now())
     base.id = `p_${newId()}`
@@ -145,6 +150,27 @@ export function createOvmemExecutor(deps) {
     const check = validateProposalPatch(base.action, base, { allowEmptyContent: base.needsContent === true })
     if (!check.ok && !(base.action === 'rewrite-memory' && base.needsContent === true)) throw new OvmemError('bad-proposal', check.error, 400)
     if (base.expectedHashes && Object.keys(base.expectedHashes).length === 0 && finding.evidence?.a?.hash) base.expectedHashes = { [finding.evidence.a.uri]: finding.evidence.a.hash }
+    if (base.action === 'compile-memory') {
+      // One official compile is a whole-directory consolidation, so all
+      // findings asking for the same scope + instruction + args share one
+      // proposal (and one approval) instead of queueing duplicate compiles.
+      const shareable = store.listProposals(connectionId).find(item => item.status === 'proposed' && sameCompileIntent(item, base))
+      if (shareable) {
+        const findingIds = proposalFindingIds(shareable)
+        if (!findingIds.includes(findingId)) findingIds.push(findingId)
+        const expectedHashes = { ...(shareable.expectedHashes ?? {}) }
+        const hashUri = finding.evidence?.a?.uri
+        const hash = finding.evidence?.a?.hash
+        if (typeof hashUri === 'string' && hashUri.length > 0 && typeof hash === 'string' && hash.length > 0) expectedHashes[hashUri] = hash
+        const secondUri = finding.evidence?.b?.uri
+        const secondHash = finding.evidence?.b?.hash
+        if (['dup-exact', 'dup-near'].includes(finding.type) && typeof secondUri === 'string' && secondUri.length > 0 && typeof secondHash === 'string' && secondHash.length > 0) expectedHashes[secondUri] = secondHash
+        const next = { ...shareable, findingIds, expectedHashes, updatedAt: now() }
+        store.saveProposal(next)
+        setFindingStatus(findingId, 'accepted', { proposalId: next.id })
+        return next
+      }
+    }
     store.saveProposal(base)
     setFindingStatus(findingId, 'accepted', { proposalId: base.id })
     return base
@@ -207,7 +233,7 @@ export function createOvmemExecutor(deps) {
     if (proposal.status !== 'proposed') throw new OvmemError('bad-state', '只有待审批的提案可以驳回', 409)
     proposal.status = transitionProposal(proposal.status, 'reject')
     setProposal(proposal, {});
-    if (proposal.findingId) setFindingStatus(proposal.findingId, 'rejected', { resolution: { reason: '提案已驳回', at: now() } })
+    setProposalFindings(proposal, 'rejected', { resolution: { reason: '提案已驳回', at: now() } })
     return proposal
   }
 
@@ -323,11 +349,11 @@ export function createOvmemExecutor(deps) {
     let read
     try { read = await adapter.readContent(target.uri) } catch (error) {
       const status = Number(error?.status ?? 0)
-      if (status === 404 || String(error?.code ?? '') === 'NOT_FOUND') return failBeforeMutation(proposal, '目标条目在审计后已被删除', 'stale-target')
+      if (status === 404 || String(error?.code ?? '') === 'NOT_FOUND') return failBeforeMutation(proposal, '这条记忆在体检之后已被删除，所以这次改动没有执行；请重新体检后再试', 'stale-target')
       throw error
     }
     const currentHash = sha256(read.content)
-    if (target.expected && currentHash !== target.expected) return failBeforeMutation(proposal, '目标内容与审计时不一致（hash 变化），未执行；请重新体检', 'stale-target')
+    if (target.expected && currentHash !== target.expected) return failBeforeMutation(proposal, '这条记忆在体检之后被改过，内容和当时不一样了，所以这次改动没有执行；请重新体检后再试', 'stale-target')
     const { artifact, items } = await backupTarget(connectionId, adapter, proposal, [target.uri])
     const parsed = parseMemoryContent(read.content)
     const snapshot = await tryOfficialSnapshot(adapter, connection, `ovmem archive ${proposal.id}`, [target.uri])
@@ -370,14 +396,18 @@ export function createOvmemExecutor(deps) {
   function failBeforeMutation(proposal, message, code = 'preflight-failed') {
     const change = appendFailedChange(proposal, { kind: proposal.action, result: 'failed', errors: [message], rollbackAvailable: false, before: null, after: null })
     setProposal(proposal, { status: 'failed', errors: [message], errorCode: code, changeId: change.id, rollbackAvailable: false })
-    if (proposal.findingId) setFindingStatus(proposal.findingId, 'accepted', { resolution: { reason: message, at: now() } })
+    // Nothing was touched: return the findings to open so the freshness check
+    // can tell the still-valid ones (adopt again) from the outdated ones, and
+    // detach the dead proposal so it no longer shows up on their cards.
+    setProposalFindings(proposal, 'open', { resolution: undefined, proposalId: undefined, changeId: undefined })
+    setProposal(proposal, { findingIds: [], findingId: undefined })
     return { proposal: requireProposal(proposal.id), change, result: 'failed', error: message }
   }
 
   function appendFailedChange(proposal, patch) {
     const change = {
       id: `ch_${newId()}`, connectionId: proposal.connectionId, at: now(), proposalId: proposal.id,
-      findingId: proposal.findingId ?? null, action: proposal.action, risk: proposal.risk,
+      findingId: proposal.findingId ?? null, findingIds: proposalFindingIds(proposal), action: proposal.action, risk: proposal.risk,
       operator: proposal.approvedBy === 'auto-L0' ? 'auto-L0' : 'user',
       taskId: null, errors: [], ...patch,
     }
@@ -396,7 +426,7 @@ export function createOvmemExecutor(deps) {
       taskId: patch.taskId ?? proposal.taskId ?? null,
       result: patch.after ?? null,
     })
-    if (proposal.findingId) setFindingStatus(proposal.findingId, applied ? 'applied' : (patch.findingStatusAfter ?? 'accepted'), { changeId: change.id })
+    setProposalFindings(proposal, applied ? 'applied' : (patch.findingStatusAfter ?? 'accepted'), { changeId: change.id })
     return { proposal: requireProposal(proposal.id), change, result: patch.result }
   }
 
@@ -454,8 +484,8 @@ export function createOvmemExecutor(deps) {
     }
     const beforeHash = existing === null ? '' : sha256(existing.content)
     const expected = proposal.expectedHashes?.[target] ?? ''
-    if (existing !== null && expected && beforeHash !== expected) return failBeforeMutation(proposal, '目标内容与审计时不一致（hash 变化），未执行；请重新体检', 'stale-target')
-    if (existing === null && expected) return failBeforeMutation(proposal, '目标条目在审计后已被删除，未执行', 'stale-target')
+    if (existing !== null && expected && beforeHash !== expected) return failBeforeMutation(proposal, '这条记忆在体检之后被改过，内容和当时不一样了，所以这次改写没有执行；请重新体检后再试', 'stale-target')
+    if (existing === null && expected) return failBeforeMutation(proposal, '这条记忆在体检之后已被删除，所以这次改写没有执行；请重新体检后再试', 'stale-target')
     const { artifact } = await backupTarget(connectionId, adapter, proposal, [target])
     const snapshot = await tryOfficialSnapshot(adapter, connection, `ovmem rewrite ${proposal.id}`, [target])
     const expectedHash = sha256(content)
@@ -503,9 +533,9 @@ export function createOvmemExecutor(deps) {
       if (!expected) continue
       try {
         const read = await adapter.readContent(uri)
-        if (sha256(read.content) !== expected) return failBeforeMutation(proposal, `受影响条目 ${uri} 在审计后已变化（hash 不一致），未执行官方整理`, 'stale-target')
+        if (sha256(read.content) !== expected) return failBeforeMutation(proposal, `这条记忆在体检之后被改过，内容和当时不一样了，所以这次整理没有执行：${uri}。请重新体检后再试。`, 'stale-target')
       } catch (error) {
-        return failBeforeMutation(proposal, `受影响条目 ${uri} 已无法读取，未执行官方整理：${errorMessage(error).slice(0, 200)}`, 'stale-target')
+        return failBeforeMutation(proposal, `这条记忆现在读不到（可能已被删除或移走），所以这次整理没有执行：${uri}。请重新体检后再试。（${errorMessage(error).slice(0, 200)}）`, 'stale-target')
       }
     }
     const { artifact, items } = await backupScope(connectionId, adapter, proposal, scope)
@@ -702,7 +732,7 @@ export function createOvmemExecutor(deps) {
       log(`execute ${proposalId} failed: ${message}`)
       const change = appendFailedChange(requireProposal(proposalId), { kind: proposal.action, result: 'failed', errors: [message], rollbackAvailable: Boolean(requireProposal(proposalId).rollbackAvailable) })
       const failed = setProposal(requireProposal(proposalId), { status: 'failed', errors: [message], changeId: change.id })
-      if (failed.findingId) setFindingStatus(failed.findingId, 'accepted', { resolution: { reason: message, at: now() } })
+      setProposalFindings(failed, 'accepted', { resolution: { reason: message, at: now() } })
       return { proposal: failed, change, result: 'failed', error: message }
     } finally {
       runningConnections.delete(connectionId)
@@ -812,6 +842,7 @@ export function createOvmemExecutor(deps) {
     const rollbackChange = {
       id: `ch_${newId()}`, connectionId: change.connectionId, at: now(), kind: 'rollback',
       rolledBackChangeId: changeId, proposalId: change.proposalId ?? null, findingId: change.findingId ?? null,
+      findingIds: Array.isArray(change.findingIds) ? change.findingIds : (change.findingId ? [change.findingId] : []),
       action: 'rollback', risk: change.risk ?? 'L1', operator: 'user',
       taskId: change.taskId ?? null, before: change.after ?? null, after: { restored, sourceChangeId: changeId },
       errors, backupArtifactId: change.backupArtifactId ?? null, snapshotCommit: change.snapshotCommit ?? null,
@@ -821,7 +852,8 @@ export function createOvmemExecutor(deps) {
     const proposal = change.proposalId ? store.getProposal(change.proposalId) : undefined
     if (result === 'applied') {
       if (proposal) setProposal(proposal, { status: 'rolled_back', rolledBackAt: now(), rollbackChangeId: rollbackChange.id })
-      if (change.findingId) setFindingStatus(change.findingId, 'open', { changeId: null, resolution: { reason: '已回滚，重新待处理', at: now() } })
+      const findingIds = Array.isArray(change.findingIds) ? change.findingIds : (change.findingId ? [change.findingId] : [])
+      for (const findingId of findingIds) setFindingStatus(findingId, 'open', { changeId: null, resolution: { reason: '已回滚，重新待处理', at: now() } })
     } else if (proposal) {
       setProposal(proposal, { errors: [`回滚失败：${errors.join('；').slice(0, 500)}`] })
     }

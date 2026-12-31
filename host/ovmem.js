@@ -1056,9 +1056,20 @@ export function proposalForFinding(finding, now = Date.now()) {
     });
     const risk = action === 'rewrite-memory' && coreCheck.core ? 'L2' : riskForAction(action);
     const needsContent = action === 'rewrite-memory';
+    const expectedHashes = {};
+    const evidenceA = finding.evidence?.a;
+    const evidenceB = finding.evidence?.b;
+    if (typeof evidenceA?.uri === 'string' && evidenceA.uri.length > 0 && typeof evidenceA?.hash === 'string' && evidenceA.hash.length > 0) expectedHashes[evidenceA.uri] = evidenceA.hash;
+    if ([
+        'dup-exact',
+        'dup-near'
+    ].includes(finding.type) && typeof evidenceB?.uri === 'string' && evidenceB.uri.length > 0 && typeof evidenceB?.hash === 'string' && evidenceB.hash.length > 0) expectedHashes[evidenceB.uri] = evidenceB.hash;
     return {
         id: undefined,
         findingId: finding.id,
+        findingIds: [
+            finding.id
+        ],
         connectionId: finding.connectionId,
         action,
         risk,
@@ -1068,9 +1079,7 @@ export function proposalForFinding(finding, now = Date.now()) {
         content: '',
         needsContent,
         instruction: action === 'compile-memory' ? '保守整理：只合并或拆分语义上明确重复/混杂的条目，保留全部独立事实、来源与用户偏好；不要新增无法从原文确认的事实。' : '',
-        expectedHashes: finding.evidence?.a?.hash ? {
-            [targetUri]: finding.evidence.a.hash
-        } : {},
+        expectedHashes,
         ...action === 'rewrite-memory' ? {
             metadata: canonicalMetadataForFinding(finding, now)
         } : {},
@@ -1080,6 +1089,21 @@ export function proposalForFinding(finding, now = Date.now()) {
         updatedAt: now,
         errors: []
     };
+}
+export function proposalFindingIds(proposal) {
+    const ids = [];
+    const add = (value)=>{
+        if (typeof value === 'string' && value.length > 0 && !ids.includes(value)) ids.push(value);
+    };
+    add(proposal?.findingId);
+    if (Array.isArray(proposal?.findingIds)) for (const id of proposal.findingIds)add(id);
+    return ids;
+}
+export function sameCompileIntent(a, b) {
+    if (!a || !b || a.action !== 'compile-memory' || b.action !== 'compile-memory') return false;
+    if (String(a.scope ?? '') !== String(b.scope ?? '')) return false;
+    if (String(a.instruction ?? '') !== String(b.instruction ?? '')) return false;
+    return JSON.stringify(a.args ?? null) === JSON.stringify(b.args ?? null);
 }
 export const OVMEM_CANONICAL_METADATA_KEYS = [
     'status',

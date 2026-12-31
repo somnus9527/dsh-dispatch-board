@@ -1123,6 +1123,15 @@ function interpolate(key, params) {
     promptUnconfirmed: '发送结果未确认：{message}；已核对会话队列与日志，确认未送达，请重试',
     sessionContinuesNote: '本轮报错，但这个会话仍在继续跑（这一轮不是这张卡派发的）；等它空闲后卡片再落定。',
     fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
+    fileJobsTitle: '后台线程还在运行',
+    fileJobsSubtitle: '「{title}」还有 {n} 个在跑',
+    fileJobsBody: '直接收纳后这些后台线程仍会继续跑，退出 DSH 时还会提示有任务在执行。先停掉它们，再把任务卡收进文件夹？',
+    fileJobsNote: '停止后台线程会结束它们对应的进程；任务已有的结果不受影响。',
+    fileJobsStopAndFile: '停止并收纳',
+    fileJobsStopping: '正在停止…',
+    fileJobsStillLive: '还有 {n} 个后台线程没有退出，请重试，或先打开会话手动停止。',
+    fileJobsCheckFailed: '检查后台线程失败：{message}。任务没有收纳，请重试。',
+    fileJobsStopFailed: '停止后台线程失败：{message}。任务没有收纳。',
     mentionHint: '↑↓ 选择', mentionEmpty: '没有匹配的会话或工作区', timeJustNow: '刚刚', ctxLabel: '上下文',
     expand: '展开', collapse: '收起', close: '关闭', refreshTitle: '刷新会话列表', settingsHint: '设置只保存在本机',
     qqRelay: 'QQ 小秘书接管', qqRelayOn: '已接管', qqRelayOff: '走本地', qqRelaySaving: '切换中…',
@@ -1307,6 +1316,10 @@ const boardHost = {
   todoSchedules: [],
   todoRefinements: [],
   todoProposals: [],
+  /** Live background jobs per Session, served by the Host `/jobs` route. */
+  jobs: {},
+  /** [sessionId, jobId] pairs the archive confirmation asked the Host to kill. */
+  jobKills: [],
   autoAvailable: true,
   arena: { games: [], events: new Map(), activeGameId: null, lastNew: null, lessons: [], ratings: [] },
   qqRelay: { available: false, enabled: true, failNext: false, posts: [] },
@@ -1398,6 +1411,8 @@ function resetBoardHost() {
   boardHost.todoSchedules.length = 0
   boardHost.todoRefinements.length = 0
   boardHost.todoProposals.length = 0
+  boardHost.jobs = {}
+  boardHost.jobKills.length = 0
   boardHost.autoAvailable = true
   boardHost.arena.games.length = 0
   boardHost.arena.events.clear()
@@ -1459,6 +1474,28 @@ const boardFetch = async (input, init = {}) => {
       })
     }
     return boardHostReply({ ok: false, error: 'unsupported', detail: 'smoke only opens the empty ovmem view' }, 400)
+  }
+  if (route === 'jobs') {
+    if (method === 'GET') {
+      const rows = boardHost.jobs[url.searchParams.get('sessionId')] ?? []
+      return boardHostReply({
+        ok: true, api: 1, available: true,
+        live: rows.filter(job => job.status === 'running' || job.status === 'stopping'),
+      })
+    }
+    if (method === 'POST' && body?.op === 'kill-live') {
+      const rows = boardHost.jobs[body.sessionId] ?? []
+      for (const job of rows) {
+        if (job.status !== 'running' && job.status !== 'stopping') continue
+        boardHost.jobKills.push([body.sessionId, job.id])
+        job.status = job.stuck === true ? 'stopping' : 'killed'
+      }
+      return boardHostReply({
+        ok: true, api: 1, available: true,
+        live: rows.filter(job => job.status === 'running' || job.status === 'stopping'),
+      })
+    }
+    return boardHostReply({ ok: false, error: 'bad-op' }, 400)
   }
   if (route === 'health') return boardHostReply({ ok: true, api: 1 })
   if (route === 'roots' && method === 'GET') {
@@ -4826,6 +4863,80 @@ expect(Boolean(stopAll), 'a live job should offer 全部停止')
 await click(stopAll)
 expect(jobKills.some(([, id]) => id === 'job-c'), `全部停止 should kill every live job: ${JSON.stringify(jobKills)}`)
 
+// 10b. Filing a finished card asks the Host whether its Session still owns
+//      live background jobs. Those jobs turn the click into a confirmation:
+//      Cancel keeps the card and kills nothing, while Stop-and-file kills every
+//      live job, waits for settlement, and only then archives the card.
+const guardedAt = Date.now() - 30_000
+const guarded = await reseed({
+  v: 4,
+  threads: [{
+    id: 'file-jobs-1', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '带后台任务的收纳卡',
+    mode: 'continue', createdAt: guardedAt, updatedAt: guardedAt, sessionId: 's2',
+    turns: [{
+      id: 'file-jobs-1:1', task: '带后台任务的收纳卡', status: 'done',
+      createdAt: guardedAt, startedAt: guardedAt, endedAt: guardedAt, report: '回复已经完成',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+boardHost.jobs.s2 = [
+  { id: 'bg-1', label: 'pnpm run dev', status: 'running' },
+  { id: 'bg-2', label: 'pnpm run lint', status: 'stopping' },
+  { id: 'bg-3', label: 'pnpm run test', status: 'completed' },
+]
+const guardedCard = () => guarded.host.querySelector('.db-card')
+const jobFileDialog = () => document.querySelector('[data-db="file-jobs-dialog"]')
+await click(guardedCard().querySelector('.db-file-btn'))
+await waitFor(() => jobFileDialog() !== null, 'the live-job filing confirmation to open')
+expect(jobFileDialog().textContent.includes('后台线程还在运行'), 'the dialog should explain why filing is held')
+expect(jobFileDialog().textContent.includes('pnpm run dev') && jobFileDialog().textContent.includes('pnpm run lint'),
+  'the dialog should list the live jobs')
+expect(!jobFileDialog().textContent.includes('pnpm run test'), 'completed jobs are not live and stay out of the dialog')
+expect(boardHost.jobKills.length === 0, 'opening the confirmation must not kill anything')
+expect(Boolean(guardedCard()), 'the card must stay in the feed while the confirmation is open')
+expect(hostThreads().find(thread => thread.id === 'file-jobs-1')?.filed !== true,
+  'checking the jobs must not file the card')
+await click([...jobFileDialog().querySelectorAll('button')].find(node => node.textContent === '取消'))
+await waitFor(() => jobFileDialog() === null, 'Cancel to close the filing confirmation')
+expect(Boolean(guardedCard()), 'Cancel must leave the card in the feed')
+expect(boardHost.jobKills.length === 0, 'Cancel must not kill any job')
+await click(guardedCard().querySelector('.db-file-btn'))
+await waitFor(() => jobFileDialog() !== null, 'the filing confirmation to reopen')
+await click([...jobFileDialog().querySelectorAll('button')].find(node => node.textContent === '停止并收纳'))
+await waitFor(() => !guardedCard(), 'the card to leave after every live job has stopped')
+expect(boardHost.jobKills.map(([, id]) => id).sort().join(',') === 'bg-1,bg-2',
+  `Stop-and-file should kill exactly the live jobs, saw ${JSON.stringify(boardHost.jobKills)}`)
+await waitFor(() => hostThreads().find(thread => thread.id === 'file-jobs-1')?.filed === true,
+  'the stopped card to persist as filed')
+expect(jobFileDialog() === null, 'the confirmation should close after filing')
+
+// A job that has only entered `stopping` is still live: the dialog stays open
+// with the remaining row and the card remains in the feed for another try.
+const stuck = await reseed({
+  v: 4,
+  threads: [{
+    id: 'file-jobs-2', workspaceId: 'w1', workspaceTitle: '前端骨架', title: '停不下来的收纳卡',
+    mode: 'continue', createdAt: guardedAt, updatedAt: guardedAt, sessionId: 's2',
+    turns: [{
+      id: 'file-jobs-2:1', task: '停不下来的收纳卡', status: 'done',
+      createdAt: guardedAt, startedAt: guardedAt, endedAt: guardedAt, report: '回复已经完成',
+    }],
+  }],
+  ...LEDGER_SHELL,
+})
+boardHost.jobs.s2 = [{ id: 'bg-stuck', label: 'npm run watch', status: 'running', stuck: true }]
+await click(stuck.host.querySelector('.db-file-btn'))
+await waitFor(() => jobFileDialog() !== null, 'the stuck-job confirmation to open')
+await click([...jobFileDialog().querySelectorAll('button')].find(node => node.textContent === '停止并收纳'))
+await waitFor(() => jobFileDialog()?.textContent.includes('还有 1 个后台线程没有退出'),
+  'the dialog to report the job that did not exit')
+expect(Boolean(stuck.host.querySelector('.db-card')), 'a job still live must keep the card in the feed')
+expect(hostThreads().find(thread => thread.id === 'file-jobs-2')?.filed !== true,
+  'a job still live must keep the card unfiled')
+await click([...jobFileDialog().querySelectorAll('button')].find(node => node.textContent === '取消'))
+await waitFor(() => jobFileDialog() === null, 'closing the stuck-job dialog before the next case')
+
 // 11. A path in a turn's answer opens the panel's own viewer, on the change the
 //     turn recorded, positioned at the first changed line; the content view is
 //     one tab away and pages as before.
@@ -6521,7 +6632,7 @@ expect(wfBoard.getUi().view === 'checkup', 'the selected top-level view should p
 // ── 记忆体检: fifth top-level tab, light workbench, connection wizard entry ──
 await click(document.querySelector('[data-db="view-ovmem"]'))
 await waitFor(() => document.querySelector('[data-db="ovmem-root"]') !== null, 'the ovmem view should mount on demand')
-expect(['记忆体检', 'Memory Check'].includes(document.querySelector('.ov-root .ov-title')?.textContent ?? '')
+expect(['OV体检', 'OV Check'].includes(document.querySelector('.ov-root .ov-title')?.textContent ?? '')
   && ['新建连接', 'New connection'].some(word => document.querySelector('.ov-root .ov-empty')?.textContent.includes(word))
   && document.querySelector('[data-db="ovmem-root"] .ov-btn.is-primary') !== null,
   'an unconfigured memory-check view should explain the connection wizard entry')

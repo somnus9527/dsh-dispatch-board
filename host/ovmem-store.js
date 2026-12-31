@@ -13,7 +13,7 @@ import {
   mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync, renameSync, statSync,
 } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import { OVMEM_DEFAULT_SETTINGS, OVMEM_SECRETS_FILE } from './ovmem.js'
+import { OVMEM_DEFAULT_SETTINGS, OVMEM_SECRETS_FILE, proposalFindingIds } from './ovmem.js'
 
 export class OvmemError extends Error {
   constructor(code, message, status = 400) {
@@ -233,6 +233,13 @@ export function createOvmemStore(db, artifactsDir, options = {}) {
     stmt.writeSetting.run(connectionId, 'suppressions', json(current))
     return current
   }
+  function getFreshnessCheckpoint(connectionId) {
+    return parse(stmt.readSetting.get(connectionId, 'freshness')?.value, null)
+  }
+  function saveFreshnessCheckpoint(connectionId, checkpoint) {
+    stmt.writeSetting.run(connectionId, 'freshness', json(checkpoint))
+    return checkpoint
+  }
 
   // -- runs / events ------------------------------------------------------
   function saveRun(run) { stmt.writeRun.run(run.id, run.connectionId, json(run)); return run }
@@ -306,17 +313,45 @@ export function createOvmemStore(db, artifactsDir, options = {}) {
   }
   function upsertFindings(connectionId, runId, findings, now = Date.now()) {
     const incomingIds = new Set(findings.map(finding => finding.id))
-    const result = { added: 0, updated: 0, removed: 0 }
+    const result = { added: 0, updated: 0, removed: 0, reopened: 0 }
     tx(() => {
       const previousOpen = listFindings(connectionId, 'open')
+      const previousStale = listFindings(connectionId, 'stale')
+      // Legacy data: a proposal that failed before touching OV (stale target,
+      // unavailable capability, …) used to leave its findings accepted. On
+      // the next audit those findings get fresh evidence: reopen the ones
+      // still reported and drop the obsolete ones, unless a newer active
+      // proposal already owns the finding.
+      const proposals = listProposals(connectionId)
+      const activeBindings = new Set()
+      const failedPreflight = new Map()
+      for (const proposal of proposals) {
+        if (['proposed', 'approved', 'executing', 'applied'].includes(proposal.status)) {
+          for (const findingId of proposalFindingIds(proposal)) activeBindings.add(findingId)
+          continue
+        }
+        if (proposal.status !== 'failed' || proposal.rollbackAvailable === true) continue
+        for (const findingId of proposalFindingIds(proposal)) failedPreflight.set(findingId, proposal)
+      }
+      const detach = (proposal, findingId) => {
+        const remaining = proposalFindingIds(proposal).filter(id => id !== findingId)
+        proposal.findingIds = remaining
+        proposal.findingId = remaining[0]
+        saveProposal({ ...proposal, findingIds: remaining, findingId: remaining[0], updatedAt: now })
+      }
       for (const finding of findings) {
         const existing = getFinding(finding.id)
         if (existing === undefined) result.added += 1
         else {
           result.updated += 1
           finding.createdAt = existing.createdAt ?? finding.createdAt
-          if (['accepted', 'rejected', 'applied', 'dismissed'].includes(existing.status)) finding.status = existing.status
-          if (existing.resolution) finding.resolution = existing.resolution
+          if (existing.status === 'accepted' && failedPreflight.has(finding.id) && !activeBindings.has(finding.id)) {
+            result.reopened += 1
+            detach(failedPreflight.get(finding.id), finding.id)
+          } else {
+            if (['accepted', 'rejected', 'applied', 'dismissed'].includes(existing.status)) finding.status = existing.status
+            if (existing.resolution) finding.resolution = existing.resolution
+          }
         }
         finding.connectionId = connectionId
         finding.runId = runId
@@ -325,7 +360,23 @@ export function createOvmemStore(db, artifactsDir, options = {}) {
         finding.status = finding.status ?? 'open'
         saveFinding(finding)
       }
+      for (const [findingId, proposal] of failedPreflight) {
+        if (incomingIds.has(findingId)) continue
+        if (activeBindings.has(findingId)) continue
+        const prior = getFinding(findingId)
+        if (!prior || prior.connectionId !== connectionId || prior.status !== 'accepted') continue
+        detach(proposal, findingId)
+        stmt.deleteFinding.run(findingId)
+        result.removed += 1
+      }
       for (const prior of previousOpen) {
+        if (incomingIds.has(prior.id)) continue
+        stmt.deleteFinding.run(prior.id)
+        result.removed += 1
+      }
+      // Stale findings describe the previous audit's evidence; a fresh audit
+      // replaces them (same id when the content is back, new id otherwise).
+      for (const prior of previousStale) {
         if (incomingIds.has(prior.id)) continue
         stmt.deleteFinding.run(prior.id)
         result.removed += 1
@@ -428,7 +479,7 @@ export function createOvmemStore(db, artifactsDir, options = {}) {
     setSecret, hasSecret, removeSecret, resolveSecret, secretsFileMode,
     setEmbeddingSecret, hasEmbeddingSecret, getEmbeddingSecret, removeEmbeddingSecret,
     listConnections, getConnection, saveConnection, deleteConnection,
-    getSettings, saveSettings, getSuppressions, setSuppression,
+    getSettings, saveSettings, getSuppressions, setSuppression, getFreshnessCheckpoint, saveFreshnessCheckpoint,
     saveRun, getRun, listRuns, listActiveRuns, appendEvent, listEvents,
     saveSnapshot, getSnapshot, listSnapshots, deleteSnapshot, replaceItems, listItems, getItem,
     replaceClaims, listClaims,

@@ -11,13 +11,13 @@ import {
   OVMEM_PRODUCT_ZH, buildClaimPairs, capabilityRows, connectionWarning, normalizeModelRef,
   validateConnectionInput, validateGoldenInput, validateSettingsPatch, isPlaceholderContent,
   OVMEM_DEFAULT_SETTINGS, buildCanonicalDraftPrompt, parseCanonicalDraftOutput, canonicalMetadataForFinding,
-  claimPairKey,
+  claimPairKey, proposalFindingIds,
 } from './ovmem.js'
 import { OvmemError } from './ovmem-store.js'
 import { createOvmemAdapter } from './ovmem-adapter.js'
 import {
   buildSnapshotMeta, collectIncrementalSnapshotItems, collectSnapshotItems, duplicateFindings, extractAllClaims, finalizeStageFindings,
-  judgeClaimPairs, recallStage, resurrectionStage, staleFindings, structuralStage, supersededFindings, summarizeFindings, valueStage,
+  judgeClaimPairs, recallStage, resurrectionStage, sha256Text, staleFindings, structuralStage, supersededFindings, summarizeFindings, valueStage,
 } from './ovmem-audit.js'
 import { createOvmemExecutor } from './ovmem-exec.js'
 import { createOpenAiEmbeddingClient, findSemanticPairs } from './ovmem-embedding.js'
@@ -25,6 +25,51 @@ import { createOpenAiEmbeddingClient, findSemanticPairs } from './ovmem-embeddin
 function errorMessage(error) { return String(error?.message ?? error ?? 'unknown error') }
 function isRecord(value) { return value !== null && typeof value === 'object' && !Array.isArray(value) }
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.code === 'aborted' || error?.name === 'OvmemAbort' }
+
+async function mapLimit(items, limit, worker) {
+  let next = 0
+  const runners = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const at = next++
+      await worker(items[at], at)
+    }
+  })
+  await Promise.all(runners)
+}
+
+/**
+ * Evidence entries a finding was built from. Only entries with both a URI and
+ * the audited hash can be verified; `resurrect-suspect` deliberately points
+ * b at an archived tombstone, so only its live side (`a`) counts.
+ */
+function findingEvidenceRefs(finding) {
+  const refs = []
+  const seen = new Set()
+  const add = (entry) => {
+    if (!isRecord(entry)) return
+    const uri = typeof entry.uri === 'string' ? entry.uri : ''
+    const hash = typeof entry.hash === 'string' ? entry.hash : ''
+    if (uri.length === 0 || hash.length === 0 || seen.has(uri)) return
+    seen.add(uri)
+    refs.push({ uri, hash })
+  }
+  const evidence = isRecord(finding?.evidence) ? finding.evidence : {}
+  add(evidence.a)
+  if (finding?.type !== 'resurrect-suspect') add(evidence.b)
+  return refs
+}
+
+function freshnessOf(refs, current) {
+  const changed = []
+  const missing = []
+  for (const ref of refs) {
+    const now = current.get(ref.uri)
+    if (now === undefined) continue
+    if (now.error) missing.push(ref.uri)
+    else if (now.hash !== ref.hash) changed.push(ref.uri)
+  }
+  return { stale: changed.length + missing.length > 0, changed, missing }
+}
 
 function publicConnection(connection, store) {
   if (!connection) return null
@@ -138,6 +183,29 @@ export function createOvmemEngine(deps) {
           } else if (proposal.status === 'approved') {
             store.saveProposal({ ...proposal, status: 'proposed', approvedAt: undefined, updatedAt: now() })
           }
+        }
+        // Older versions left findings accepted when a proposal failed before
+        // touching OV. Nothing happened, so put them back to open unless a
+        // newer active proposal already owns them; freshness decides the rest.
+        const proposals = store.listProposals(connection.id)
+        const activeFindings = new Set()
+        for (const proposal of proposals) {
+          if (!['proposed', 'approved', 'executing', 'applied'].includes(proposal.status)) continue
+          for (const findingId of proposalFindingIds(proposal)) activeFindings.add(findingId)
+        }
+        for (const proposal of proposals) {
+          if (proposal.status !== 'failed' || proposal.rollbackAvailable === true) continue
+          const findingIds = proposalFindingIds(proposal)
+          if (findingIds.length === 0) continue
+          for (const findingId of findingIds) {
+            if (activeFindings.has(findingId)) continue
+            const finding = store.getFinding(findingId)
+            if (!finding || finding.connectionId !== connection.id || finding.status !== 'accepted') continue
+            store.updateFinding(findingId, { status: 'open', resolution: undefined, proposalId: undefined, changeId: undefined }, now())
+          }
+          // A pre-mutation failure is history, not a live proposal: stop
+          // attaching it to findings and keep it out of the pending cards.
+          store.saveProposal({ ...proposal, findingIds: [], findingId: undefined, updatedAt: now() })
         }
       }
     } catch (error) {
@@ -275,6 +343,158 @@ export function createOvmemEngine(deps) {
     return executor.createProposal(connectionId, findingId, patch ?? {})
   }
 
+  /**
+   * Compare pending findings / proposed proposals with the live OpenViking
+   * content and act on the verdict: a finding whose own evidence changed or
+   * vanished moves to `stale`; a proposed proposal with any stale reference is
+   * invalidated (`stale`), while its fresh members reopen so they can be
+   * adopted again. `updated` counts status changes the UI should reload.
+   */
+  async function refreshFreshness(connectionId) {
+    ready()
+    const connection = store.getConnection(connectionId)
+    if (!connection) throw new OvmemError('connection-not-found', '连接不存在', 404)
+    const adapter = adapterFor(connection)
+    const findings = store.listFindings(connectionId).filter(finding => ['open', 'accepted', 'stale'].includes(finding.status))
+    const allProposals = store.listProposals(connectionId)
+    const proposals = allProposals.filter(proposal => proposal.status === 'proposed')
+    const ownedByActive = new Set()
+    for (const proposal of allProposals) {
+      if (!['proposed', 'approved', 'executing', 'applied'].includes(proposal.status)) continue
+      for (const findingId of proposalFindingIds(proposal)) ownedByActive.add(findingId)
+    }
+    const refsByFinding = new Map()
+    const current = new Map()
+    const uris = new Set()
+    for (const finding of findings) {
+      const refs = findingEvidenceRefs(finding)
+      refsByFinding.set(finding.id, refs)
+      for (const ref of refs) uris.add(ref.uri)
+    }
+    const proposalRefs = new Map()
+    for (const proposal of proposals) {
+      const refs = Object.entries(isRecord(proposal.expectedHashes) ? proposal.expectedHashes : {})
+        .filter(([, hash]) => typeof hash === 'string' && hash.length > 0)
+        .map(([uri, hash]) => ({ uri, hash }))
+      proposalRefs.set(proposal.id, refs)
+      for (const ref of refs) uris.add(ref.uri)
+    }
+    await mapLimit([...uris], 4, async (uri) => {
+      try {
+        const read = await adapter.readContent(uri)
+        current.set(uri, { hash: sha256Text(read.content) })
+      } catch (error) {
+        current.set(uri, { error: errorMessage(error).slice(0, 200) })
+      }
+    })
+    const checkedAt = now()
+    let updated = 0
+    const findingResults = {}
+    for (const finding of findings) findingResults[finding.id] = freshnessOf(refsByFinding.get(finding.id) ?? [], current)
+    const proposalResults = {}
+    for (const proposal of proposals) {
+      const findingIds = proposalFindingIds(proposal)
+      const verdict = freshnessOf(proposalRefs.get(proposal.id) ?? [], current)
+      for (const findingId of findingIds) {
+        const findingVerdict = findingResults[findingId]
+        if (findingVerdict?.stale !== true) continue
+        verdict.stale = true
+        for (const uri of findingVerdict.changed) if (!verdict.changed.includes(uri)) verdict.changed.push(uri)
+        for (const uri of findingVerdict.missing) if (!verdict.missing.includes(uri)) verdict.missing.push(uri)
+      }
+      proposalResults[proposal.id] = verdict
+    }
+    const processed = new Set()
+    const clearLink = { resolution: undefined, proposalId: undefined, changeId: undefined }
+    const markStale = (finding, verdict) => {
+      store.updateFinding(finding.id, {
+        status: 'stale',
+        invalid: { reason: 'stale-target', changed: verdict.changed, missing: verdict.missing, at: checkedAt },
+        ...clearLink,
+      }, checkedAt)
+      updated += 1
+    }
+    const reopen = (finding) => {
+      store.updateFinding(finding.id, { status: 'open', invalid: undefined, ...clearLink }, checkedAt)
+      updated += 1
+    }
+    for (const proposal of proposals) {
+      const verdict = proposalResults[proposal.id]
+      if (verdict.stale !== true) continue
+      const findingIds = proposalFindingIds(proposal)
+      const message = `系统判定已失效：这批整理涉及的内容在体检之后变了（${verdict.changed.length} 条被改过，${verdict.missing.length} 条被删掉或读不到），提案已自动作废；请重新体检后再生成。`
+      store.saveProposal({
+        ...proposal, status: 'stale', findingIds: [], findingId: undefined, updatedAt: checkedAt,
+        errors: [...(proposal.errors ?? []), message].slice(-10),
+        invalid: { reason: 'stale-target', changed: verdict.changed, missing: verdict.missing, at: checkedAt },
+      })
+      updated += 1
+      for (const findingId of findingIds) {
+        processed.add(findingId)
+        const finding = store.getFinding(findingId)
+        if (!finding || finding.status !== 'accepted') continue
+        const own = findingResults[findingId]
+        if (own?.stale === true) markStale(finding, own)
+        else reopen(finding)
+      }
+    }
+    for (const finding of findings) {
+      if (processed.has(finding.id)) continue
+      const verdict = findingResults[finding.id] ?? { stale: false, changed: [], missing: [] }
+      if (finding.status === 'stale') {
+        if (verdict.stale !== true) reopen(finding)
+        continue
+      }
+      if (finding.status === 'accepted') {
+        // A fresh proposed proposal or one already approved/executing/applied
+        // still owns the finding; leave it alone.
+        if (ownedByActive.has(finding.id)) continue
+        if (verdict.stale === true) markStale(finding, verdict)
+        else reopen(finding)
+        continue
+      }
+      if (verdict.stale === true) markStale(finding, verdict)
+    }
+    const runs = store.listRuns(connectionId, 20)
+    const latest = runs.find(run => run.status === 'done') ?? runs[0] ?? null
+    const checkpoint = { checkedAt, runId: latest?.id ?? null, finishedAt: latest?.finishedAt ?? null }
+    store.saveFreshnessCheckpoint(connectionId, checkpoint)
+    return { connectionId, checkedAt, updated, freshnessCheck: checkpoint, findings: findingResults, proposals: proposalResults }
+  }
+
+  /** Throw a plain-language stale error before a proposal is created. */
+  async function assertFindingFresh(connectionId, findingId) {
+    const finding = store.getFinding(findingId)
+    if (!finding || finding.connectionId !== connectionId) return
+    const refs = findingEvidenceRefs(finding)
+    if (refs.length === 0) return
+    const connection = store.getConnection(connectionId)
+    if (!connection) throw new OvmemError('connection-not-found', '连接不存在', 404)
+    const adapter = adapterFor(connection)
+    const current = new Map()
+    await mapLimit(refs, 2, async (ref) => {
+      try {
+        const read = await adapter.readContent(ref.uri)
+        current.set(ref.uri, { hash: sha256Text(read.content) })
+      } catch (error) {
+        current.set(ref.uri, { error: errorMessage(error).slice(0, 200) })
+      }
+    })
+    const verdict = freshnessOf(refs, current)
+    if (!verdict.stale) return
+    const reasons = []
+    if (verdict.changed.length > 0) reasons.push(`${verdict.changed.length} 条被改过`)
+    if (verdict.missing.length > 0) reasons.push(`${verdict.missing.length} 条被删掉或读不到`)
+    throw new OvmemError('stale-finding', `这条发现已经过时：体检之后相关记忆有${reasons.join('、')}，不能采纳。请重新体检后再试。`, 409)
+  }
+
+  async function createFreshProposal(connectionId, findingId, patch) {
+    ready()
+    if (!store.getConnection(connectionId)) throw new OvmemError('connection-not-found', '连接不存在', 404)
+    await assertFindingFresh(connectionId, findingId)
+    return executor.createProposal(connectionId, findingId, patch ?? {})
+  }
+
   function updateProposal(proposalId, patch, connectionId) {
     ready()
     const proposal = store.getProposal(proposalId)
@@ -288,7 +508,7 @@ export function createOvmemEngine(deps) {
     const proposal = store.getProposal(proposalId)
     if (!proposal) throw new OvmemError('proposal-not-found', '提案不存在', 404)
     if (proposal.connectionId !== connectionId) throw new OvmemError('proposal-not-found', '提案不存在', 404)
-    if (activeRuns.has(connectionId) || executor.isRunning(connectionId) || batchRunning.has(connectionId)) throw new OvmemError('busy', '该连接已有审计或执行任务', 409)
+    if (activeRuns.has(connectionId) || executor.isRunning(connectionId) || batchRunning.has(connectionId)) throw new OvmemError('busy', '当前有体检或整理正在执行，请等它完成后再试', 409)
     const approved = executor.approveProposal(proposalId, input)
     const promise = executor.runApproved(proposalId).catch((error) => {
       log(`ovmem execute ${proposalId} failed: ${errorMessage(error)}`)
@@ -443,7 +663,14 @@ export function createOvmemEngine(deps) {
       const proposal = store.getProposal(pid)
       if (proposal && proposal.connectionId === connectionId) {
         if (proposal.status === 'proposed') {
-          store.saveProposal({ ...proposal, status: 'rejected', updatedAt: now(), errors: [...(proposal.errors ?? []), 'undo'] })
+          const remaining = proposalFindingIds(proposal).filter(id => id !== findingId)
+          if (remaining.length === 0) {
+            store.saveProposal({ ...proposal, status: 'rejected', findingIds: [], updatedAt: now(), errors: [...(proposal.errors ?? []), 'undo'] })
+          } else {
+            const next = { ...proposal, findingIds: remaining, updatedAt: now() }
+            if (next.findingId === findingId) next.findingId = remaining[0]
+            store.saveProposal(next)
+          }
         } else if (['approved', 'executing', 'applied'].includes(proposal.status)) {
           throw new OvmemError('not-undoable', '已批准或执行的提案不能撤销，请使用回滚', 409)
         }
@@ -469,7 +696,7 @@ export function createOvmemEngine(deps) {
   function batchApproveProposals(connectionId, proposalIds, input = {}) {
     ready()
     if (!store.getConnection(connectionId)) throw new OvmemError('connection-not-found', '连接不存在', 404)
-    if (activeRuns.has(connectionId) || executor.isRunning(connectionId) || batchRunning.has(connectionId)) throw new OvmemError('busy', '该连接已有审计或执行任务', 409)
+    if (activeRuns.has(connectionId) || executor.isRunning(connectionId) || batchRunning.has(connectionId)) throw new OvmemError('busy', '当前有体检或整理正在执行，请等它完成后再试', 409)
     if (!Array.isArray(proposalIds) || proposalIds.length === 0) throw new OvmemError('bad-proposals', '至少选择一个提案', 400)
     const unique = [...new Set(proposalIds.map(String))]
     for (const id of unique) {
@@ -1273,7 +1500,7 @@ export function createOvmemEngine(deps) {
     const selectedId = typeof connectionId === 'string' && connectionId.length > 0 ? connectionId : (connections[0]?.id ?? null)
     const connection = selectedId !== null && connections.some(item => item.id === selectedId) ? getConnectionPublic(selectedId) : null
     if (connection === null) {
-      return { connections, connection: null, settings: null, runs: [], findings: [], proposals: [], snapshots: [], items: { total: 0, offset: 0, limit: 0, items: [] }, tombstones: [], changes: [], golden: [], evalRuns: [], activeRun: null, serverTimezone, serverUtcOffsetMinutes }
+      return { connections, connection: null, settings: null, runs: [], findings: [], proposals: [], snapshots: [], items: { total: 0, offset: 0, limit: 0, items: [] }, tombstones: [], changes: [], golden: [], evalRuns: [], activeRun: null, serverTimezone, serverUtcOffsetMinutes, freshnessCheck: null }
     }
     const runs = store.listRuns(selectedId, 20).map(summarizeRun)
     const active = activeRuns.get(selectedId)
@@ -1289,6 +1516,7 @@ export function createOvmemEngine(deps) {
       runs,
       activeRun,
       latestRun: runs.find(run => run.status === 'done') ?? runs[0] ?? null,
+      freshnessCheck: store.getFreshnessCheckpoint(selectedId),
       findings: statusFilter ? findings.filter(finding => finding.status === statusFilter) : findings,
       proposals: store.listProposals(selectedId),
       snapshots: store.listSnapshots(selectedId, 10),
@@ -1402,7 +1630,7 @@ export function createOvmemEngine(deps) {
     getSettings: (connectionId) => store.getSettings(connectionId),
     saveSettings, saveGolden, deleteGolden,
     startAudit, runAuditNow, waitForRun, cancelRun, getRunEvents,
-    createProposal, updateProposal, approveProposal, rejectProposal, rejectFinding, dismissType,
+    createProposal, createFreshProposal, refreshFreshness, updateProposal, approveProposal, rejectProposal, rejectFinding, dismissType,
     createRestoreProposal, createDeleteProposal, createRestoreSnapshotProposal, generateCanonicalDraft, rollbackChange,
     undoFinding, undoDismissType, batchApproveProposals, testConnectionInput,
     listItemsPage, getItemDetail, getSnapshotDetail, compareSnapshots, getState,

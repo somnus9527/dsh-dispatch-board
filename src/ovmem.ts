@@ -898,9 +898,17 @@ export function proposalForFinding(finding: OvmemFinding, now = Date.now()): any
   const coreCheck = isCoreOrIdentityMemory({ uri: targetUri, title: finding.title, excerpt: finding.evidence?.a?.excerpt ?? '' })
   const risk = action === 'rewrite-memory' && coreCheck.core ? 'L2' : riskForAction(action)
   const needsContent = action === 'rewrite-memory'
+  // Duplicate candidates compare two live entries; both sides must still be
+  // the ones that were audited before an official compile is allowed to run.
+  const expectedHashes: Record<string, string> = {}
+  const evidenceA = finding.evidence?.a
+  const evidenceB = finding.evidence?.b
+  if (typeof evidenceA?.uri === 'string' && evidenceA.uri.length > 0 && typeof evidenceA?.hash === 'string' && evidenceA.hash.length > 0) expectedHashes[evidenceA.uri] = evidenceA.hash
+  if (['dup-exact', 'dup-near'].includes(finding.type) && typeof evidenceB?.uri === 'string' && evidenceB.uri.length > 0 && typeof evidenceB?.hash === 'string' && evidenceB.hash.length > 0) expectedHashes[evidenceB.uri] = evidenceB.hash
   return {
     id: undefined,
     findingId: finding.id,
+    findingIds: [finding.id],
     connectionId: finding.connectionId,
     action,
     risk,
@@ -912,7 +920,7 @@ export function proposalForFinding(finding: OvmemFinding, now = Date.now()): any
     instruction: action === 'compile-memory'
       ? '保守整理：只合并或拆分语义上明确重复/混杂的条目，保留全部独立事实、来源与用户偏好；不要新增无法从原文确认的事实。'
       : '',
-    expectedHashes: finding.evidence?.a?.hash ? { [targetUri]: finding.evidence.a.hash } : {},
+    expectedHashes,
     ...(action === 'rewrite-memory' ? { metadata: canonicalMetadataForFinding(finding, now) } : {}),
     summary: finding.title,
     proposedBy: 'plugin',
@@ -920,6 +928,28 @@ export function proposalForFinding(finding: OvmemFinding, now = Date.now()): any
     updatedAt: now,
     errors: [],
   }
+}
+
+/**
+ * Findings attached to one proposal. `findingId` is the primary/legacy link;
+ * `findingIds` carries every finding that shares the same proposal.
+ */
+export function proposalFindingIds(proposal: any): string[] {
+  const ids: string[] = []
+  const add = (value: any) => {
+    if (typeof value === 'string' && value.length > 0 && !ids.includes(value)) ids.push(value)
+  }
+  add(proposal?.findingId)
+  if (Array.isArray(proposal?.findingIds)) for (const id of proposal.findingIds) add(id)
+  return ids
+}
+
+/** Two compile proposals request the same official work (scope + instruction + args). */
+export function sameCompileIntent(a: any, b: any): boolean {
+  if (!a || !b || a.action !== 'compile-memory' || b.action !== 'compile-memory') return false
+  if (String(a.scope ?? '') !== String(b.scope ?? '')) return false
+  if (String(a.instruction ?? '') !== String(b.instruction ?? '')) return false
+  return JSON.stringify(a.args ?? null) === JSON.stringify(b.args ?? null)
 }
 
 /** Allowed metadata keys written into the MEMORY_FIELDS comment on rewrite. */

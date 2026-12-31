@@ -249,6 +249,8 @@ const QQ_RELAY_TIMEOUT_MS = 4_000
 const LEDGER_TIMEOUT_MS = 4_000
 /** How long one write may take before it counts as failed and falls back to offline. */
 const LEDGER_WRITE_TIMEOUT_MS = 15_000
+/** Host may wait for killed background jobs to settle inside this request. */
+const JOBS_STOP_TIMEOUT_MS = 15_000
 /** Rows per write request; the Host refuses larger batches. */
 const LEDGER_MAX_OPS = 400
 /** Back-off before each Host ledger connection retry, in milliseconds. */
@@ -514,6 +516,25 @@ interface Thread {
   /** Derived display state for the latest Session authority sample (runtime only). */
   syncView?: StatusOverlay
 }
+
+/** One live background job on a card's Session; enough to explain a blocked filing. */
+interface FileJobSummary {
+  id: string
+  label: string
+  status: 'running' | 'stopping'
+}
+
+/** Preflight result for filing a card; a live job needs the user's kill confirmation. */
+type FileCheck =
+  | { kind: 'ready' }
+  | { kind: 'blocked' }
+  | { kind: 'jobs'; jobs: FileJobSummary[] }
+
+/** Outcome of one archive write; `blocked` and `jobs` leave the card in the feed. */
+type FileOutcome =
+  | { kind: 'filed' }
+  | { kind: 'blocked' }
+  | { kind: 'jobs'; jobs: FileJobSummary[] }
 
 /** Panel state that outlives a reload but is not a dispatch setting. */
 interface BoardUi {
@@ -1585,6 +1606,15 @@ const ZH: Dict = {
   fileAway: '收纳',
   fileAwayHint: '收进「{title}」的文件夹',
   fileBlocked: '任务还没结束：等它跑完，或先点「停止本轮」再收纳',
+  fileJobsTitle: '后台线程还在运行',
+  fileJobsSubtitle: '「{title}」还有 {n} 个在跑',
+  fileJobsBody: '直接收纳后这些后台线程仍会继续跑，退出 DSH 时还会提示有任务在执行。先停掉它们，再把任务卡收进文件夹？',
+  fileJobsNote: '停止后台线程会结束它们对应的进程；任务已有的结果不受影响。',
+  fileJobsStopAndFile: '停止并收纳',
+  fileJobsStopping: '正在停止…',
+  fileJobsStillLive: '还有 {n} 个后台线程没有退出，请重试，或先打开会话手动停止。',
+  fileJobsCheckFailed: '检查后台线程失败：{message}。任务没有收纳，请重试。',
+  fileJobsStopFailed: '停止后台线程失败：{message}。任务没有收纳。',
   stopTurn: '停止本轮',
   stopTurnHint: '中断当前回合；会话保留，之后可以继续',
   stopTurnFailed: '停止本轮失败：{message}。可以再点一次重试',
@@ -1759,7 +1789,7 @@ const ZH: Dict = {
   viewTodo: '待办',
   viewArena: 'AI狼人杀',
   viewCheckup: '降智测试',
-  viewOvmem: '记忆体检',
+  viewOvmem: 'OV体检',
   arenaNew: '开一局',
   todoTitle: '待办',
   todoRefresh: '刷新',
@@ -2413,6 +2443,15 @@ const EN: Dict = {
   fileAway: 'File away',
   fileAwayHint: 'File into the "{title}" folder',
   fileBlocked: 'The task has not finished: wait for it, or stop this turn before filing',
+  fileJobsTitle: 'Background threads still running',
+  fileJobsSubtitle: '"{title}" · {n} running',
+  fileJobsBody: 'Filing the task now leaves these background threads running, so DSH will still warn that tasks are executing when you quit. Stop them first, then file the card?',
+  fileJobsNote: 'Stopping the threads ends their processes; the task results are kept.',
+  fileJobsStopAndFile: 'Stop and file',
+  fileJobsStopping: 'Stopping…',
+  fileJobsStillLive: '{n} background thread(s) have not exited. Try again, or open the session and stop them manually.',
+  fileJobsCheckFailed: 'Could not check background threads: {message}. The task was not filed; please retry.',
+  fileJobsStopFailed: 'Could not stop the background threads: {message}. The task was not filed.',
   stopTurn: 'Stop turn',
   stopTurnHint: 'Interrupt the current turn; the session is kept and can continue',
   stopTurnFailed: 'Could not stop this turn: {message}. Click again to retry',
@@ -2587,7 +2626,7 @@ const EN: Dict = {
   viewTodo: 'Todos',
   viewArena: 'AI Werewolf',
   viewCheckup: 'Model Check',
-  viewOvmem: 'Memory Check',
+  viewOvmem: 'OV Check',
   arenaNew: 'New game',
   todoTitle: 'Todos',
   todoRefresh: 'Refresh',
@@ -8666,14 +8705,62 @@ class Board {
   }
 
   /**
-   * File a finished card away into its workspace folder.
+   * Read or stop the Host's live background jobs for one Session.
    *
-   * Filing is the user's own tidy-up action, so only a terminal card can be
-   * filed; the card leaves the feed and the folder appears above it.
-   * @param thread - terminal ledger entry to archive.
+   * The panel's own job roster is an asynchronous mirror, so it cannot answer a
+   * filing preflight: an empty snapshot is indistinguishable from a roster
+   * that has not arrived yet. The Host registry is the authority DSH itself
+   * consults when it asks whether a Session still has work.
+   * @param sessionId - Session whose owned jobs are checked.
+   * @param stop - true asks the Host to kill every live job and wait for settlement.
+   * @returns live jobs still owned by the Session after the call.
    */
-  async file(thread: Thread): Promise<boolean> {
-    if (thread.filed) return true
+  private async sessionBackgroundJobs(sessionId: string, stop: boolean): Promise<FileJobSummary[]> {
+    // The legacy browser-only ledger has no Host to ask. `pending` still tries
+    // the route: failing closed is safer than filing before the Host answers.
+    if (this.storageMode === 'offline') return []
+    const reply = stop
+      ? await this.ledgerRequest('jobs', { op: 'kill-live', sessionId }, JOBS_STOP_TIMEOUT_MS)
+      : await this.ledgerRequest(`jobs?sessionId=${encodeURIComponent(sessionId)}`)
+    if (reply === null) throw new Error('request-failed')
+    if (reply.ok !== true) {
+      throw new Error(typeof reply.error === 'string' ? reply.error : `HTTP ${reply.status}`)
+    }
+    if (reply.available === false) return []
+    if (!Array.isArray(reply.live)) throw new Error('bad-reply')
+    const rows: FileJobSummary[] = []
+    for (const row of reply.live) {
+      if (row?.status !== 'running' && row?.status !== 'stopping') continue
+      if (typeof row.id !== 'string' || row.id.length === 0) continue
+      rows.push({
+        id: row.id,
+        label: typeof row.label === 'string' && row.label.length > 0 ? row.label : row.id,
+        status: row.status,
+      })
+    }
+    return rows
+  }
+
+  /**
+   * Stop every live background job of one Session and wait for the Host's
+   * answer about what is still running.
+   * @param sessionId - Session whose jobs the user chose to kill.
+   * @returns live jobs that had not settled when the Host answered.
+   */
+  async stopSessionJobs(sessionId: string): Promise<FileJobSummary[]> {
+    return this.sessionBackgroundJobs(sessionId, true)
+  }
+
+  /**
+   * Reconcile a card and decide whether it may be filed right now.
+   *
+   * A terminal turn is necessary but not sufficient: an idle Session can still
+   * own running background jobs, and those are what keep DSH warning that work
+   * is executing after the card is gone.
+   * @param thread - ledger entry to test.
+   * @returns ready, still ending, or the live jobs that need confirmation.
+   */
+  async checkFile(thread: Thread): Promise<FileCheck> {
     if (thread.sessionId !== undefined) {
       // Filing is terminal in the UI, so confirm the Session's live state first
       // instead of archiving a card whose Session just started another turn.
@@ -8686,17 +8773,37 @@ class Board {
       this.reconcileSessionContinues()
       this.emit()
     }
-    if (!this.canFile(thread)) {
-      this.notify(this.t('fileBlocked'))
-      return false
+    if (!this.canFile(thread)) return { kind: 'blocked' }
+    if (thread.sessionId !== undefined) {
+      const jobs = await this.sessionBackgroundJobs(thread.sessionId, false)
+      if (jobs.length > 0) return { kind: 'jobs', jobs }
     }
+    return { kind: 'ready' }
+  }
+
+  /**
+   * File a finished card away into its workspace folder.
+   *
+   * Filing is the user's own tidy-up action, so only a terminal card can be
+   * filed; the card leaves the feed and the folder appears above it.
+   * @param thread - terminal ledger entry to archive.
+   * @returns filed, or why the card stays in the feed.
+   */
+  async file(thread: Thread): Promise<FileOutcome> {
+    if (thread.filed) return { kind: 'filed' }
+    const check = await this.checkFile(thread)
+    if (check.kind === 'blocked') {
+      this.notify(this.t('fileBlocked'))
+      return check
+    }
+    if (check.kind === 'jobs') return check
     thread.filed = true
     thread.filedAt = Date.now()
     thread.updatedAt = Date.now()
     this.clearDraft(`reply:${thread.id}`)
     this.emit()
     this.save()
-    return true
+    return { kind: 'filed' }
   }
 
   /**
@@ -11842,6 +11949,32 @@ const CSS = `
 }
 .db-jobs-stop-all:hover { background: var(--dsw-alias-state-error-tertiary); }
 .db-jobs-list { margin: 0; padding: 0; list-style: none; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+/* Filing confirmation for a finished card whose Session still owns live jobs. */
+.db-file-jobs-modal { width: min(460px, 100%); }
+.db-file-jobs-body {
+  padding: 12px 16px 10px;
+  overflow: auto;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.db-file-jobs-body p { margin: 0; }
+.db-file-jobs-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+}
+.db-file-jobs-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 10px; font-size: 12px; }
+.db-file-jobs-row + .db-file-jobs-row { border-top: 1px solid var(--dsw-alias-border-l1); }
+.db-file-jobs-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-primary); }
+.db-file-jobs-state { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.db-file-jobs-error { margin-top: 10px !important; color: var(--dsw-alias-state-error-primary); font-weight: 600; }
+.db-file-jobs-note { min-width: 0; font-size: 11px; line-height: 1.5; }
+.db-file-jobs-modal .db-modal-foot { flex-wrap: wrap; }
+.db-file-jobs-modal .db-file-jobs-note { flex: 1 1 180px; }
 .db-job { padding: 6px 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .db-job:first-child { border-top: 0; }
 .db-job-head { display: flex; align-items: center; gap: 6px; }
@@ -19589,6 +19722,99 @@ function JobRow(props: { row: any; observed: any; jobs: any; sessionId: string; 
   )
 }
 
+/**
+ * Confirmation shown when filing a finished card would leave live background
+ * jobs running behind it.
+ *
+ * The dialog is portaled to <body> because the task feed clips anything that
+ * extends past a card, and its kill action can take a moment while each job's
+ * process settles; the panel reports whatever has not exited instead of
+ * pretending the card was filed cleanly.
+ * @param props.t - locale lookup.
+ * @param props.title - card title, named so the user knows which task is being filed.
+ * @param props.jobs - live jobs owned by the card's Session.
+ * @param props.busy - a kill-and-wait request is in flight.
+ * @param props.error - why the last attempt left the card in the feed.
+ * @param props.onCancel - closes the dialog without killing anything.
+ * @param props.onConfirm - kills every live job and then files.
+ */
+function FileJobsDialog(props: {
+  t: Locale
+  title: string
+  jobs: readonly FileJobSummary[]
+  busy: boolean
+  error: string
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  const { t, title, jobs, busy, error, onCancel, onConfirm } = props
+  const cancelRef = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => { cancelRef.current?.focus() }, [])
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || busy) return
+      event.preventDefault()
+      onCancel()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => { document.removeEventListener('keydown', onKey) }
+  }, [busy, onCancel])
+  if (runtimeCreatePortal === null) return null
+  return runtimeCreatePortal(
+    <div className="db-modal-mask" role="presentation" onMouseDown={() => { if (!busy) onCancel() }}>
+      <div
+        className="db-modal db-file-jobs-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('fileJobsTitle')}
+        data-db="file-jobs-dialog"
+        onMouseDown={event => event.stopPropagation()}
+      >
+        <header className="db-modal-head">
+          <span className="db-modal-icon" aria-hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 4 2.8 19.5h18.4L12 4Z" />
+              <path d="M12 9v4.5M12 16.8h.01" />
+            </svg>
+          </span>
+          <span className="db-modal-titles">
+            <strong>{t('fileJobsTitle')}</strong>
+            <span>{t('fileJobsSubtitle', { title, n: jobs.length })}</span>
+          </span>
+          <span className="db-spacer" />
+          <button type="button" className="db-modal-close" aria-label={t('close')} disabled={busy} onClick={onCancel}>×</button>
+        </header>
+        <div className="db-file-jobs-body">
+          <p>{t('fileJobsBody')}</p>
+          <ul className="db-file-jobs-list">
+            {jobs.map(job => (
+              <li key={job.id} className="db-file-jobs-row" data-status={job.status}>
+                <span className="db-dot is-running" aria-hidden />
+                <span className="db-file-jobs-label" title={job.label}>{job.label}</span>
+                <span className="db-file-jobs-state">
+                  {job.status === 'stopping' ? t('jobsStopping') : t('jobsRunning')}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {error.length > 0 ? <p className="db-file-jobs-error" role="alert">{error}</p> : null}
+        </div>
+        <footer className="db-modal-foot">
+          <span className="db-file-jobs-note">{t('fileJobsNote')}</span>
+          <span className="db-spacer" />
+          <button type="button" className="db-btn is-quiet" ref={cancelRef} disabled={busy} onClick={onCancel}>
+            {t('confirmCancel')}
+          </button>
+          <button type="button" className="db-btn is-danger-solid" disabled={busy} aria-busy={busy} onClick={onConfirm}>
+            {busy ? t('fileJobsStopping') : t('fileJobsStopAndFile')}
+          </button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 /** Extensions the viewer shows as media instead of text. */
 const IMAGE_FILE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'ico', 'svg'])
 const VIDEO_FILE_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv', 'ogg'])
@@ -20687,6 +20913,12 @@ function ThreadCard(props: {
     board.setAllTurns(thread, allTurns)
   }, [board, thread, allTurns])
   const [filing, setFiling] = useState(false)
+  /** A Host preflight is checking the card's terminal state and live jobs. */
+  const [fileChecking, setFileChecking] = useState(false)
+  /** Live jobs that turned the filing click into a confirmation. */
+  const [fileJobs, setFileJobs] = useState<FileJobSummary[] | null>(null)
+  const [fileJobsBusy, setFileJobsBusy] = useState(false)
+  const [fileJobsError, setFileJobsError] = useState('')
   const [forkAsk, setForkAsk] = useState(false)
   const [refineBusy, setRefineBusy] = useState(false)
   const [proposalBusy, setProposalBusy] = useState(false)
@@ -20991,25 +21223,93 @@ function ThreadCard(props: {
   }
 
   const fileable = board.canFile(thread)
-  const fileAway = (): void => {
-    if (filing) return
-    if (!fileable) {
-      board.notify(t('fileBlocked'))
-      return
-    }
+  const notifyFileCheckError = (error: unknown): void => {
+    board.notify(t('fileJobsCheckFailed', { message: errorMessage(error) }))
+  }
+  /**
+   * Let the card play its hide animation, then let the Board perform its own
+   * final preflight. A job that appeared during the animation returns the card
+   * and raises the same confirmation instead of being archived silently.
+   */
+  const finishFile = (): void => {
     setFiling(true)
-    // Let the card play its hide animation before the feed drops it.
     window.setTimeout(() => {
       void board.file(thread).then(
-        filed => { if (!filed) setFiling(false) },
+        outcome => {
+          if (outcome.kind === 'filed') return
+          setFiling(false)
+          if (outcome.kind === 'jobs') {
+            setFileJobs(outcome.jobs)
+            setFileJobsError('')
+          }
+        },
         error => {
           // A rejected file left the card unfiled; bring it back instead of
           // leaving an invisible `.is-filing` box in the feed.
           setFiling(false)
-          board.notify(errorMessage(error))
+          notifyFileCheckError(error)
         },
       )
     }, 200)
+  }
+  const fileAway = (): void => {
+    if (filing || fileChecking || fileJobsBusy) return
+    if (!fileable) {
+      board.notify(t('fileBlocked'))
+      return
+    }
+    setFileChecking(true)
+    void board.checkFile(thread).then(
+      check => {
+        setFileChecking(false)
+        if (check.kind === 'blocked') {
+          board.notify(t('fileBlocked'))
+          return
+        }
+        if (check.kind === 'jobs') {
+          setFileJobs(check.jobs)
+          setFileJobsError('')
+          return
+        }
+        finishFile()
+      },
+      error => {
+        setFileChecking(false)
+        notifyFileCheckError(error)
+      },
+    )
+  }
+  /**
+   * Confirm the filing prompt: recheck the card is still terminal (it must not
+   * kill an active turn's jobs), kill every live job through the Host, and
+   * archive only after none are left. A job that refuses to exit keeps the
+   * dialog open with the remaining list.
+   */
+  const confirmFileJobs = async (): Promise<void> => {
+    if (fileJobsBusy || thread.sessionId === undefined) return
+    setFileJobsBusy(true)
+    setFileJobsError('')
+    try {
+      const check = await board.checkFile(thread)
+      if (check.kind === 'blocked') {
+        setFileJobsBusy(false)
+        setFileJobs(null)
+        board.notify(t('fileBlocked'))
+        return
+      }
+      const live = await board.stopSessionJobs(thread.sessionId)
+      setFileJobsBusy(false)
+      if (live.length > 0) {
+        setFileJobs(live)
+        setFileJobsError(t('fileJobsStillLive', { n: live.length }))
+        return
+      }
+      setFileJobs(null)
+      finishFile()
+    } catch (error) {
+      setFileJobsBusy(false)
+      setFileJobsError(t('fileJobsStopFailed', { message: errorMessage(error) }))
+    }
   }
 
   /**
@@ -21189,7 +21489,8 @@ function ThreadCard(props: {
             className={`db-file-btn${fileable ? '' : ' is-locked'}`}
             title={fileable ? t('fileAwayHint', { title: thread.workspaceTitle }) : t('fileBlocked')}
             aria-label={t('fileAway')}
-            disabled={filing}
+            disabled={filing || fileChecking}
+            aria-busy={fileChecking}
             onClick={fileAway}
           >
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -21529,6 +21830,22 @@ function ThreadCard(props: {
           </>
         ) : null}
       </div>
+
+      {fileJobs !== null ? (
+        <FileJobsDialog
+          t={t}
+          title={thread.sessionTitle ?? title}
+          jobs={fileJobs}
+          busy={fileJobsBusy}
+          error={fileJobsError}
+          onCancel={() => {
+            if (fileJobsBusy) return
+            setFileJobs(null)
+            setFileJobsError('')
+          }}
+          onConfirm={() => { void confirmFileJobs() }}
+        />
+      ) : null}
 
     </article>
   )

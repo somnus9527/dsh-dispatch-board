@@ -7,6 +7,7 @@
  * to OV until the user explicitly approves that proposal here.
  */
 import * as React from 'react'
+import { proposalFindingIds } from './ovmem.ts'
 
 const { useCallback, useEffect, useMemo, useRef, useState } = React
 
@@ -26,16 +27,16 @@ const TYPE_LABELS: any = {
 }
 const SEVERITY_LABELS: any = { high: ['高', 'High'], warn: ['警告', 'Warn'], info: ['提示', 'Info'] }
 const FINDING_STATUS_LABELS: any = {
-  open: ['待处理', 'Open'], accepted: ['已采纳 · 待批准/执行', 'Accepted'], rejected: ['已驳回', 'Rejected'], applied: ['已应用', 'Applied'],
-  dismissed: ['已忽略', 'Dismissed'], resolved: ['已解决', 'Resolved'], failed: ['失败', 'Failed'],
+  open: ['待处理', 'Open'], accepted: ['已采纳，等待批准', 'Accepted, awaiting approval'], rejected: ['已驳回', 'Rejected'], applied: ['已应用', 'Applied'],
+  dismissed: ['已忽略', 'Dismissed'], resolved: ['已解决', 'Resolved'], failed: ['失败', 'Failed'], stale: ['已失效', 'Outdated'],
 }
 const PROPOSAL_STATUS_LABELS: any = {
   proposed: ['待批准', 'Proposed'], approved: ['已批准', 'Approved'], executing: ['执行中', 'Executing'], applied: ['已应用', 'Applied'],
-  failed: ['失败', 'Failed'], rejected: ['已驳回', 'Rejected'], rolled_back: ['已回滚', 'Rolled back'],
+  failed: ['失败', 'Failed'], rejected: ['已驳回', 'Rejected'], rolled_back: ['已回滚', 'Rolled back'], stale: ['已失效', 'Outdated'],
 }
 const ACTION_LABELS: any = {
   'local-archive': ['本地归档副本（L0，不写 OV）', 'Local archive copy (L0, no OV write)'],
-  'compile-memory': ['官方整理 ov compile memory', 'Official compile memory'],
+  'compile-memory': ['官方整理记忆', 'Official memory consolidation'],
   'archive-memory': ['归档并从 OV 移出', 'Archive & remove from OV'],
   'delete-memory': ['删除（L2 逐条确认）', 'Delete (L2 per-item confirm)'],
   'rewrite-memory': ['改写/标记取代（官方写接口）', 'Rewrite / mark superseded'],
@@ -201,7 +202,7 @@ function Modal(props: { title: string; onClose: () => void; children: any; foote
 }
 
 export function OvmemView({ t, models }: OvmemViewProps) {
-  const zh = t('viewOvmem') === '记忆体检'
+  const zh = t('viewOvmem') === 'OV体检'
   const s = useCallback((zhText: string, enText: string) => (zh ? zhText : enText), [zh])
   const [connectionId, setConnectionId] = useState<string>(() => { try { return window.localStorage.getItem('dsh.dispatch-board.ovmem.connection.v1') ?? '' } catch { return '' } })
   const [state, setState] = useState<any>(null)
@@ -229,6 +230,11 @@ export function OvmemView({ t, models }: OvmemViewProps) {
   const [embeddingKeyInput, setEmbeddingKeyInput] = useState('')
   const [snapshotDraft, setSnapshotDraft] = useState({ sourceCommit: '', projectDir: '' })
   const [snapshotCompare, setSnapshotCompare] = useState<any>(null)
+  const [freshness, setFreshness] = useState<any>(null)
+  const [freshnessEpoch, setFreshnessEpoch] = useState(0)
+  const [freshnessChecking, setFreshnessChecking] = useState(false)
+  const [freshnessError, setFreshnessError] = useState('')
+  const [freshnessCheckedKey, setFreshnessCheckedKey] = useState('')
   const [goldenDraft, setGoldenDraft] = useState({ query: '', expected: '', k: 5 })
   const paramsRef = useRef<any>({ connectionId, library, tab })
   paramsRef.current = { connectionId, library, tab }
@@ -285,6 +291,7 @@ export function OvmemView({ t, models }: OvmemViewProps) {
       return result
     } catch (error) {
       setNotice(errorText(error))
+      setFreshnessEpoch(value => value + 1)
       return null
     } finally { setBusy('') }
   }, [refresh])
@@ -299,13 +306,74 @@ export function OvmemView({ t, models }: OvmemViewProps) {
   const latestReport = latestRun?.report ?? null
   const openFindings = findings.filter(finding => finding.status === 'open')
   const pendingFindings = findings.filter(finding => finding.status === 'open' || finding.status === 'accepted')
+  // Auto freshness: compare pending findings / proposed proposals with the
+  // live OpenViking content when 待处理 / 已失效 opens and whenever a new
+  // audit finishes. The first check for the current results must finish before
+  // anything can be adopted or approved; failures block instead of guessing.
+  const freshnessKey = connection ? `${connection.id}\u0000${latestRun?.id ?? ''}\u0000${latestRun?.finishedAt ?? ''}` : ''
+  const persistedFreshness = state?.freshnessCheck !== null && state?.freshnessCheck !== undefined &&
+    (state.freshnessCheck.runId ?? null) === (latestRun?.id ?? null) &&
+    (state.freshnessCheck.finishedAt ?? null) === (latestRun?.finishedAt ?? null)
+  useEffect(() => {
+    const id = connection?.id ?? ''
+    const active = tab === 'pending' || tab === 'stale'
+    if (!active || id === '' || freshnessKey === '') {
+      setFreshnessChecking(false); setFreshnessError('')
+      return
+    }
+    let cancelled = false
+    const check = async (blocking: boolean) => {
+      if (blocking) { setFreshnessChecking(true); setFreshnessError('') }
+      try {
+        const reply = await ovmemApi('', { op: 'refresh-freshness', connectionId: id })
+        if (cancelled || !mountedRef.current || reply?.connectionId !== id) return
+        setFreshness(reply)
+        setFreshnessCheckedKey(freshnessKey)
+        if (Number(reply?.updated ?? 0) > 0) await refresh(true)
+      } catch (error) {
+        if (!cancelled && blocking) setFreshnessError(errorText(error))
+      } finally {
+        if (blocking && !cancelled) setFreshnessChecking(false)
+      }
+    }
+    const alreadyChecked = freshnessCheckedKey === freshnessKey || persistedFreshness
+    if (!alreadyChecked || freshnessError !== '') void check(true)
+    else if (freshnessEpoch > 0) void check(false)
+    const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void check(false) }, 60_000)
+    return () => { cancelled = true; window.clearInterval(timer); setFreshnessChecking(false) }
+  }, [tab, connection?.id, freshnessKey, freshnessEpoch, refresh])
+  const fresh = freshness && connection && freshness.connectionId === connection.id ? freshness : null
+  const staleFindingIds = useMemo(() => new Set<string>(Object.keys(fresh?.findings ?? {}).filter(id => fresh.findings[id]?.stale === true)), [fresh])
+  const staleProposalIds = useMemo(() => new Set<string>(Object.keys(fresh?.proposals ?? {}).filter(id => fresh.proposals[id]?.stale === true)), [fresh])
+  const freshnessBlocked = (tab === 'pending' || tab === 'stale') && (freshnessChecking || freshnessError !== '' || (!persistedFreshness && freshnessCheckedKey !== freshnessKey))
+  const runningExecution = proposals.find((proposal: any) => ['approved', 'executing'].includes(proposal.status)) ?? null
+  const executionRunning = runningExecution !== null || (typeof busy === 'string' && (busy.startsWith('approve:') || busy === 'batch-approve'))
+  const elapsedLabel = (startedAt: any) => {
+    const start = Number(startedAt)
+    if (!Number.isFinite(start) || start <= 0) return ''
+    const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000))
+    if (seconds < 60) return s(`${seconds} 秒`, `${seconds}s`)
+    return s(`${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`, `${Math.floor(seconds / 60)}m ${seconds % 60}s`)
+  }
   const rolledBackIds = useMemo(() => new Set(changes.filter(change => change.kind === 'rollback' && change.result === 'applied').map(change => change.rolledBackChangeId)), [changes])
   const proposalByFinding = useMemo(() => {
     const map = new Map<string, any>()
-    for (const proposal of proposals) if (proposal.findingId) map.set(proposal.findingId, proposal)
+    // Proposals arrive newest first; an old failed proposal must not shadow a
+    // fresh one created after the finding was reopened.
+    for (const proposal of proposals) for (const findingId of proposalFindingIds(proposal)) if (!map.has(findingId)) map.set(findingId, proposal)
     return map
   }, [proposals])
-  const orphanProposals = proposals.filter(proposal => !proposal.findingId && ['proposed', 'approved', 'executing', 'failed'].includes(proposal.status))
+  const findingRejectable = (finding: any): boolean => {
+    if (!finding) return false
+    if (finding.status === 'open') return true
+    // Accepted findings are normally waiting for approval/execution, but a
+    // failed preflight leaves them stuck in the pending list with no exit.
+    return finding.status === 'accepted' && proposalByFinding.get(finding.id)?.status === 'failed'
+  }
+  // A proposal that failed before touching anything is history once its
+  // findings were reopened by a new audit; only failures that may have left a
+  // partial change still need a card here (for the rollback entry).
+  const orphanProposals = proposals.filter(proposal => proposalFindingIds(proposal).length === 0 && (['proposed', 'approved', 'executing'].includes(proposal.status) || (proposal.status === 'failed' && proposal.rollbackAvailable === true)))
   const filteredFindings = useMemo(() => {
     const rank: any = { high: 0, warn: 1, info: 2 }
     return pendingFindings.filter(finding => (!filterType || finding.type === filterType) && (!filterSeverity || finding.severity === filterSeverity))
@@ -330,23 +398,31 @@ export function OvmemView({ t, models }: OvmemViewProps) {
     if (!connection) return
     const result = await act(`accept:${finding.id}`, () => ovmemApi('', { op: 'create-proposal', connectionId: connection.id, findingId: finding.id, patch: {} }), s('已采纳，生成提案；批准后才会执行（L0 仅本地）。', 'Adopted as a proposal; nothing runs until you approve it (L0 is local only).'))
     if (result?.proposal) {
-      setNotice(s(`已生成提案 ${result.proposal.id.slice(0, 10)}…，请在卡片中批准执行。`, 'Proposal created — approve it in the card to execute.'))
+      const count = proposalFindingIds(result.proposal).length
+      setNotice(s(`已接入提案 ${result.proposal.id.slice(0, 10)}…（覆盖 ${count} 条发现），批准后才会执行。`, `Attached to proposal ${result.proposal.id.slice(0, 10)}… (${count} findings); approve it before anything runs.`))
       setUndoState({ kind: 'finding', findingId: finding.id, proposalId: result.proposal.id })
     }
   }
   async function batchAccept() {
     if (!connection) return
-    const ids = [...checked].filter(id => openFindings.some(finding => finding.id === id && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health'))
+    const ids = [...checked].filter(id => !staleFindingIds.has(id) && openFindings.some(finding => finding.id === id && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health'))
     if (ids.length === 0) return
     setBusy('batch')
     try {
       let created = 0
+      let failed = 0
+      const proposalIds = new Set<string>()
       for (const id of ids) {
-        try { await ovmemApi('', { op: 'create-proposal', connectionId: connection.id, findingId: id, patch: {} }); created += 1 } catch (error) { setNotice(errorText(error)) }
+        try {
+          const result = await ovmemApi('', { op: 'create-proposal', connectionId: connection.id, findingId: id, patch: {} })
+          created += 1
+          if (result?.proposal?.id) proposalIds.add(String(result.proposal.id))
+        } catch (error) { failed += 1; setNotice(errorText(error)) }
       }
       setChecked(new Set())
       await refresh(true)
-      setNotice(s(`已为 ${created} 条发现生成提案；执行仍需逐个批准。`, `Created ${created} proposals; each still needs explicit approval.`))
+      if (failed > 0) setFreshnessEpoch(value => value + 1)
+      setNotice(s(`已为 ${created} 条发现接入 ${proposalIds.size} 个提案；同一目录同一指令共用一个编译提案，执行仍需逐个批准。${failed > 0 ? `另有 ${failed} 条已过时或未能采纳，请重新体检后再试。` : ''}`, `Attached ${created} findings to ${proposalIds.size} proposals; identical compile targets share one proposal and each still needs approval.${failed > 0 ? ` ${failed} more were outdated or could not be adopted — run a new check first.` : ''}`))
     } finally { setBusy('') }
   }
   async function rejectFinding(finding: any, reason: string) {
@@ -372,20 +448,38 @@ export function OvmemView({ t, models }: OvmemViewProps) {
   }
   async function batchAcceptType(type: string) {
     if (!connection) return
-    const ids = openFindings.filter(finding => finding.type === type && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health').map(finding => finding.id)
+    const ids = openFindings.filter(finding => !staleFindingIds.has(finding.id) && finding.type === type && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health').map(finding => finding.id)
     if (ids.length === 0) return
     setBusy(`batch-type:${type}`)
     try {
       let created = 0
+      let failed = 0
+      const proposalIds = new Set<string>()
       for (const id of ids) {
-        try { await ovmemApi('', { op: 'create-proposal', connectionId: connection.id, findingId: id, patch: {} }); created += 1 } catch (error) { setNotice(errorText(error)) }
+        try {
+          const result = await ovmemApi('', { op: 'create-proposal', connectionId: connection.id, findingId: id, patch: {} })
+          created += 1
+          if (result?.proposal?.id) proposalIds.add(String(result.proposal.id))
+        } catch (error) { failed += 1; setNotice(errorText(error)) }
       }
       await refresh(true)
-      setNotice(s(`已为「${typeLabel(type, zh)}」生成 ${created} 个提案；L1 可在汇总卡批量批准，L2 需逐条确认。`, `Created ${created} proposals for ${typeLabel(type, zh)}; L1 can be batch-approved, L2 needs per-item confirmation.`))
+      if (failed > 0) setFreshnessEpoch(value => value + 1)
+      setNotice(s(`已为「${typeLabel(type, zh)}」的 ${created} 条问题生成 ${proposalIds.size} 个提案，批准后才会执行。同一目录的相同整理会合并成一次官方整理；普通改动可在「同类问题汇总」里全部批准，高风险改动需逐条确认。${failed > 0 ? `另有 ${failed} 条已过时或未能采纳，请重新体检后再试。` : ''}`, `Created ${proposalIds.size} proposal(s) for ${created} ${typeLabel(type, zh)} finding(s); nothing runs until approved. Identical directory+instruction targets share one official compile; regular changes can be approved together in “Similar problems”, high-risk ones need per-item confirmation.${failed > 0 ? ` ${failed} more were outdated or could not be adopted — run a new check first.` : ''}`))
     } finally { setBusy('') }
   }
   async function batchApproveProposals(proposals: any[]) {
     if (!connection || proposals.length === 0) return
+    if (executionRunning) { setNotice(s('有处理正在执行，等它完成后再批准剩下的提案。', 'Something is still running — wait for it to finish before approving the rest.')); return }
+    const compiles = proposals.filter((proposal: any) => proposal.action === 'compile-memory')
+    const scopes = [...new Set(compiles.map((proposal: any) => String(proposal.scope ?? '')).filter(Boolean))]
+    const otherCount = proposals.length - compiles.length
+    const preview = compiles.length > 0
+      ? s(
+        `将批准并执行 ${proposals.length} 个提案${otherCount > 0 ? `（其中其它动作 ${otherCount} 个）` : ''}。\n\n官方 compile memory 将执行 ${compiles.length} 次，涉及 ${scopes.length} 个目录：\n${scopes.map(scope => `• ${scope}`).join('\n')}\n\n每次都是对 --to 目录的整目录官方整理，不是只处理一条发现；同目录同指令已合并为同一个提案。确定继续？`,
+        `Approve and run ${proposals.length} proposal(s)${otherCount > 0 ? ` (${otherCount} other actions)` : ''}.\n\nOfficial compile memory will run ${compiles.length} time(s) over ${scopes.length} scope(s):\n${scopes.map(scope => `• ${scope}`).join('\n')}\n\nEach run consolidates the whole --to directory, not just one finding; identical directory+instruction pairs already share one proposal. Continue?`,
+      )
+      : s(`将批准并执行 ${proposals.length} 个提案（L0 仅本地，L1 会写入 OV），确定继续？`, `Approve and run ${proposals.length} proposal(s)? L0 stays local; L1 writes to OV.`)
+    if (!window.confirm(preview)) return
     const result = await act('batch-approve', () => ovmemApi('', { op: 'batch-approve-proposals', connectionId: connection.id, proposalIds: proposals.map(proposal => proposal.id) }), s(`已开始批量执行 ${proposals.length} 个 L0/L1 提案，结果会逐条更新。`, `Started batch execution for ${proposals.length} L0/L1 proposals.`))
     if (result?.results) {
       const failed = result.results.filter((entry: any) => entry.result !== 'applied')
@@ -394,6 +488,7 @@ export function OvmemView({ t, models }: OvmemViewProps) {
   }
   async function approveProposal(proposal: any, extra: any = {}) {
     if (!connection) return
+    if (executionRunning) { setNotice(s('有处理正在执行，等它完成后再批准这个提案。', 'Something is still running — wait for it to finish before approving this proposal.')); return }
     if (proposal.risk === 'L2' && extra.confirm !== true) { setConfirmL2(proposal); return }
     const result = await act(`approve:${proposal.id}`, () => ovmemApi('', { op: 'approve-proposal', connectionId: connection.id, proposalId: proposal.id, confirm: extra.confirm === true, content: extra.content, operator: 'local-user' }), s('已批准，开始执行；执行结果与回滚入口会出现在提案与变更记录中。', 'Approved — execution started; results and rollback appear in the proposal and change log.'))
     if (result?.proposal && ['applied', 'failed'].includes(result.proposal.status)) setNotice(result.proposal.status === 'applied' ? s('执行成功', 'Execution succeeded') : s('执行失败，请查看错误与回滚入口', 'Execution failed — inspect errors and rollback options'))
@@ -581,6 +676,7 @@ export function OvmemView({ t, models }: OvmemViewProps) {
     if (tab !== 'pending') return
     const onKey = (event: KeyboardEvent) => {
       if (wizard || original || proposalEdit || confirmL2) return
+      if (freshnessBlocked) return
       const target = event.target as HTMLElement | null
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
       if (event.metaKey || event.ctrlKey || event.altKey) return
@@ -589,13 +685,13 @@ export function OvmemView({ t, models }: OvmemViewProps) {
       const current = list[Math.min(selected, list.length - 1)]
       if (event.key === 'j' || event.key === 'J') { event.preventDefault(); const next = Math.min(list.length - 1, selected + 1); setSelected(next); setFindingPage(Math.floor(next / 30)) }
       else if (event.key === 'k' || event.key === 'K') { event.preventDefault(); const prev = Math.max(0, selected - 1); setSelected(prev); setFindingPage(Math.floor(prev / 30)) }
-      else if ((event.key === 'a' || event.key === 'A') && current?.status === 'open') { event.preventDefault(); void acceptFinding(current) }
-      else if ((event.key === 'r' || event.key === 'R') && current) { event.preventDefault(); setReasonFor(current.id) }
+      else if ((event.key === 'a' || event.key === 'A') && current?.status === 'open' && !staleFindingIds.has(current.id)) { event.preventDefault(); void acceptFinding(current) }
+      else if ((event.key === 'r' || event.key === 'R') && current && findingRejectable(current)) { event.preventDefault(); setReasonFor(current.id) }
       else if (event.key === 'Enter' && current) { event.preventDefault(); setExpanded(prev => { const next = new Set(prev); if (next.has(current.id)) next.delete(current.id); else next.add(current.id); return next }) }
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [tab, filteredFindings, selected, wizard, original, proposalEdit, confirmL2, connection])
+  }, [tab, filteredFindings, selected, wizard, original, proposalEdit, confirmL2, connection, proposalByFinding, staleFindingIds, freshnessBlocked])
 
   // ── model options for settings ─────────────────────────────────────────
   const modelChoices = useMemo(() => {
@@ -644,6 +740,7 @@ export function OvmemView({ t, models }: OvmemViewProps) {
     if (!proposal) return null
     const result = proposal.result ?? null
     const status = proposal.status
+    const stale = status === 'proposed' && staleProposalIds.has(proposal.id)
     const canEdit = status === 'proposed' && ['rewrite-memory', 'compile-memory', 'local-archive', 'archive-memory', 'mark-reviewed'].includes(proposal.action)
     const change = proposal.changeId ? changes.find(change => change.id === proposal.changeId) : null
     const rolledBack = proposal.changeId ? rolledBackIds.has(proposal.changeId) : false
@@ -654,10 +751,12 @@ export function OvmemView({ t, models }: OvmemViewProps) {
           <span className="ov-row">
             <Badge tone={riskClass(proposal.risk)}>{proposal.risk}</Badge>
             <Badge tone={status === 'applied' ? 'ok' : status === 'failed' ? 'high' : status === 'proposed' ? 'info' : status === 'rolled_back' ? 'warn' : ''}>{proposalStatusLabel(status, zh)}</Badge>
+            {stale ? <Badge tone="high">{s('已过时', 'Outdated')}</Badge> : null}
           </span>
         </div>
         <div className="ov-proposal-body">
           {proposal.summary ? <div>{proposal.summary}</div> : null}
+          {proposalFindingIds(proposal).length > 1 ? <div className="ov-muted" style={{ fontSize: 11 }}>{s(`这 ${proposalFindingIds(proposal).length} 条一起整理一次`, `${proposalFindingIds(proposal).length} findings are handled together in one run`)}</div> : null}
           {proposal.targetUri ? <div className="ov-mono">{proposal.targetUri}</div> : null}
           {proposal.action === 'compile-memory' ? (
             <div>
@@ -671,6 +770,7 @@ export function OvmemView({ t, models }: OvmemViewProps) {
             <div className="ov-muted" style={{ fontSize: 11, marginTop: 4 }}>{s('将写入 MEMORY_FIELDS 的元数据：', 'Metadata merged into MEMORY_FIELDS:')}<pre className="ov-pre" style={{ maxHeight: 110 }}>{JSON.stringify(proposal.metadata, null, 2)}</pre></div>
           ) : null}
           {proposal.needsContent === true && status === 'proposed' ? <div className="ov-warn-line">{s('这是改写提案：需要先「改一改」填写要写入的内容，才能批准执行。', 'Rewrite proposal: fill in the new content via “Edit” before approving.')}</div> : null}
+          {stale ? <div className="ov-warn-line">{s('相关记忆在体检之后变了，这个提案不能批准；请重新体检后再生成。', 'Related memories changed after the check — this proposal cannot be approved; run a new check first.')}</div> : null}
           {proposal.taskId ? <div className="ov-mono">{s('官方 task_id', 'Official task_id')}: {proposal.taskId}</div> : null}
           {result && result.counts ? <div className="ov-muted">adds {result.counts.adds} · updates {result.counts.updates} · deletes {result.counts.deletes}</div> : null}
           {result && Array.isArray(result.errors) && result.errors.length > 0 ? <div className="ov-error-line">{s('官方 errors：', 'Official errors: ')}{result.errors.join('；').slice(0, 500)}</div> : null}
@@ -679,20 +779,20 @@ export function OvmemView({ t, models }: OvmemViewProps) {
         </div>
         {!compact && status === 'proposed' ? (
           <div className="ov-proposal-actions">
-            <button type="button" className="ov-btn is-primary is-sm" disabled={busy === `approve:${proposal.id}` || proposal.needsContent === true} onClick={() => void approveProposal(proposal)}>
+            <button type="button" className="ov-btn is-primary is-sm" disabled={freshnessBlocked || executionRunning || stale || busy === `approve:${proposal.id}` || proposal.needsContent === true} onClick={() => void approveProposal(proposal)}>
               {proposal.risk === 'L2' ? s('逐条确认并执行（L2）', 'Confirm & execute (L2)') : s('批准执行', 'Approve & execute')}
             </button>
-            {canEdit ? <button type="button" className="ov-btn is-sm" onClick={() => setProposalEdit({ ...proposal })}>{s('改一改', 'Edit')}</button> : null}
-            {proposal.action === 'rewrite-memory' && state?.settings?.model ? <button type="button" className="ov-btn is-sm" disabled={busy === `draft:${proposal.id}`} onClick={() => void generateCanonicalDraft(proposal)}>{s('模型生成草稿', 'Generate draft')}</button> : null}
-            <button type="button" className="ov-btn is-sm is-danger" onClick={() => void rejectProposal(proposal)}>{s('驳回提案', 'Reject proposal')}</button>
+            {canEdit ? <button type="button" className="ov-btn is-sm" disabled={freshnessBlocked || stale} onClick={() => setProposalEdit({ ...proposal })}>{s('改一改', 'Edit')}</button> : null}
+            {proposal.action === 'rewrite-memory' && state?.settings?.model ? <button type="button" className="ov-btn is-sm" disabled={freshnessBlocked || busy === `draft:${proposal.id}`} onClick={() => void generateCanonicalDraft(proposal)}>{s('模型生成草稿', 'Generate draft')}</button> : null}
+            <button type="button" className="ov-btn is-sm is-danger" disabled={freshnessBlocked} onClick={() => void rejectProposal(proposal)}>{s('驳回提案', 'Reject proposal')}</button>
           </div>
         ) : null}
         {!compact && ['approved', 'executing'].includes(status) ? (
-          <div className="ov-proposal-actions"><span className="ov-spinner" /><span className="ov-hint">{s('已批准，Host 正在执行并轮询官方任务…', 'Approved; the Host is executing and polling the official task…')}</span></div>
+          <div className="ov-proposal-actions"><span className="ov-spinner" /><span className="ov-hint">{s(`正在执行${proposal.action === 'compile-memory' ? '官方整理' : actionLabel(proposal.action, zh)}${elapsedLabel(proposal.startedAt ?? proposal.approvedAt) ? `（已用时 ${elapsedLabel(proposal.startedAt ?? proposal.approvedAt)}）` : ''}… 完成后自动更新结果。`, `Running ${proposal.action === 'compile-memory' ? 'official consolidation' : actionLabel(proposal.action, zh)}${elapsedLabel(proposal.startedAt ?? proposal.approvedAt) ? ` (${elapsedLabel(proposal.startedAt ?? proposal.approvedAt)} elapsed)` : ''}… this updates automatically when it finishes.`)}</span></div>
         ) : null}
         {!compact && ['applied', 'failed'].includes(status) && proposal.rollbackAvailable === true && proposal.changeId && !rolledBack ? (
           <div className="ov-proposal-actions">
-            <button type="button" className="ov-btn is-sm is-danger" disabled={busy === `rollback:${proposal.changeId}`} onClick={() => void rollbackChange(proposal.changeId)}>{s('回滚这次变更', 'Roll back this change')}</button>
+            <button type="button" className="ov-btn is-sm is-danger" disabled={freshnessBlocked || busy === `rollback:${proposal.changeId}`} onClick={() => void rollbackChange(proposal.changeId)}>{s('回滚这次变更', 'Roll back this change')}</button>
             {change?.snapshotCommit ? <span className="ov-hint">快照 {String(change.snapshotCommit).slice(0, 12)}…</span> : null}
           </div>
         ) : null}
@@ -700,8 +800,14 @@ export function OvmemView({ t, models }: OvmemViewProps) {
     )
   }
 
-  function renderFindingCard(finding: any, index: number) {
+  function renderFindingCard(finding: any, index: number, showProposal = true) {
     const proposal = proposalByFinding.get(finding.id)
+    const staleInfo = finding.invalid ?? fresh?.findings?.[finding.id] ?? null
+    const stale = finding.status === 'stale' || staleInfo?.stale === true
+    const runningForProposal = finding.status === 'accepted' && proposal !== undefined && ['approved', 'executing'].includes(proposal.status)
+    // A failed proposal leaves its findings accepted. Keep an exit for those
+    // stale items: the target usually changed or was merged by an earlier run.
+    const canReject = findingRejectable(finding)
     const isExpanded = expanded.has(finding.id)
     const isSelected = index === selected
     const evidence = finding.evidence ?? {}
@@ -710,15 +816,16 @@ export function OvmemView({ t, models }: OvmemViewProps) {
     return (
       <div key={finding.id} className={`ov-finding${isSelected ? ' is-selected' : ''}`} data-ovmem-finding={finding.id} onMouseDown={() => setSelected(index)}>
         <div className="ov-finding-head">
-          {finding.status === 'open' ? (
-            <input type="checkbox" aria-label="选择" checked={checked.has(finding.id)} onChange={() => { setChecked(prev => { const next = new Set(prev); if (next.has(finding.id)) next.delete(finding.id); else next.add(finding.id); return next }) }} />
+          {finding.status === 'open' && !stale ? (
+            <input type="checkbox" aria-label="选择" disabled={freshnessBlocked} checked={checked.has(finding.id)} onChange={() => { setChecked(prev => { const next = new Set(prev); if (next.has(finding.id)) next.delete(finding.id); else next.add(finding.id); return next }) }} />
           ) : null}
           <div className="ov-finding-main">
             <div className="ov-finding-meta">
               <Badge tone={severityClass(finding.severity)}>{severityLabel(finding.severity, zh)}</Badge>
               <Badge>{typeLabel(finding.type, zh)}{finding.subtype ? ` · ${finding.subtype}` : ''}</Badge>
               <Badge>{s('置信度', 'confidence')} {Math.round((finding.confidence ?? 0) * 100)}%</Badge>
-              <Badge tone={finding.status === 'open' ? 'info' : ''}>{findingStatusLabel(finding.status, zh)}</Badge>
+              <Badge tone={finding.status === 'open' ? 'info' : runningForProposal ? 'warn' : ''}>{runningForProposal ? s('执行中', 'Running') : findingStatusLabel(finding.status, zh)}</Badge>
+              {proposal && ['proposed', 'approved', 'executing'].includes(proposal.status) && proposalFindingIds(proposal).length > 1 ? <Badge>{s(`同批 ${proposalFindingIds(proposal).length} 条`, `Group of ${proposalFindingIds(proposal).length}`)}</Badge> : null}
               <span className="ov-muted" style={{ fontSize: 11 }}>{s('来源', 'source')}: {finding.source === 'official' ? s('官方', 'official') : s('插件', 'plugin')}</span>
             </div>
             <p className="ov-finding-title">{finding.title}</p>
@@ -732,6 +839,8 @@ export function OvmemView({ t, models }: OvmemViewProps) {
                 <div className="ov-evidence-label">{s('A · 原条目', 'A · item')}</div>
                 <button type="button" className="ov-btn is-ghost is-sm ov-mono ov-evidence-uri" style={{ padding: 0, minHeight: 0, textAlign: 'left' }} onClick={() => void openOriginal(a.uri)}>{a.uri || '—'}</button>
                 {a.hash ? <div className="ov-muted ov-mono">hash {String(a.hash).slice(0, 16)}…</div> : null}
+                {(staleInfo?.changed ?? []).includes(a.uri) ? <div className="ov-warn-line">{s('体检后已改过', 'Changed since the check')}</div> : null}
+                {(staleInfo?.missing ?? []).includes(a.uri) ? <div className="ov-warn-line">{s('已删掉或读不到', 'Deleted or unreadable')}</div> : null}
                 {a.excerpt ? <pre className="ov-evidence-excerpt">{a.excerpt}</pre> : null}
               </div>
             ) : null}
@@ -740,6 +849,8 @@ export function OvmemView({ t, models }: OvmemViewProps) {
                 <div className="ov-evidence-label">{s('B · 对照条目', 'B · compared item')}</div>
                 <button type="button" className="ov-btn is-ghost is-sm ov-mono ov-evidence-uri" style={{ padding: 0, minHeight: 0, textAlign: 'left' }} onClick={() => void openOriginal(b.uri)}>{b.uri || '—'}</button>
                 {b.hash ? <div className="ov-muted ov-mono">hash {String(b.hash).slice(0, 16)}…</div> : null}
+                {(staleInfo?.changed ?? []).includes(b.uri) ? <div className="ov-warn-line">{s('体检后已改过', 'Changed since the check')}</div> : null}
+                {(staleInfo?.missing ?? []).includes(b.uri) ? <div className="ov-warn-line">{s('已删掉或读不到', 'Deleted or unreadable')}</div> : null}
                 {b.excerpt ? <pre className="ov-evidence-excerpt">{b.excerpt}</pre> : null}
               </div>
             ) : null}
@@ -751,26 +862,30 @@ export function OvmemView({ t, models }: OvmemViewProps) {
             <pre className="ov-pre">{JSON.stringify({ id: finding.id, type: finding.type, severity: finding.severity, confidence: finding.confidence, proposedAction: finding.proposedAction, evidence }, null, 2)}</pre>
           </div>
         ) : null}
-        {proposal ? renderProposal(proposal) : null}
+        {proposal && !showProposal && proposal.status === 'proposed' ? (
+          <div className="ov-proposal-actions">
+            <span className="ov-hint">{s(`这 ${proposalFindingIds(proposal).length} 条会一起整理一次`, `${proposalFindingIds(proposal).length} findings are handled together in one run`)}</span>
+            <button type="button" className="ov-btn is-primary is-sm" disabled={freshnessBlocked || executionRunning || staleProposalIds.has(proposal.id)} onClick={() => void approveProposal(proposal)}>{s(`批准并执行（${proposalFindingIds(proposal).length} 条）`, `Approve & run (${proposalFindingIds(proposal).length} findings)`)}</button>
+          </div>
+        ) : null}
+        {proposal && showProposal ? renderProposal(proposal) : null}
         <div className="ov-finding-actions">
           {finding.status === 'open' && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health' ? (
-            <button type="button" className="ov-btn is-primary is-sm" disabled={busy === `accept:${finding.id}`} onClick={() => void acceptFinding(finding)}>{s('采纳', 'Adopt')}</button>
+            stale
+              ? <span className="ov-warn-line">{s('已过时，不能采纳；请重新体检', 'Outdated — run a new check before adopting')}</span>
+              : <button type="button" className="ov-btn is-primary is-sm" disabled={freshnessBlocked || busy === `accept:${finding.id}`} onClick={() => void acceptFinding(finding)}>{s('采纳', 'Adopt')}</button>
           ) : null}
-          {finding.status === 'open' ? (
-            <>
-              <button type="button" className="ov-btn is-sm" onClick={() => setReasonFor(reasonFor === finding.id ? null : finding.id)}>{s('驳回', 'Reject')}</button>
-              <button type="button" className="ov-btn is-sm" onClick={() => void dismissType(finding.type)}>{s('忽略此类', 'Ignore this type')}</button>
-            </>
-          ) : null}
+          {canReject ? <button type="button" className="ov-btn is-sm" disabled={freshnessBlocked} onClick={() => setReasonFor(reasonFor === finding.id ? null : finding.id)}>{s('驳回', 'Reject')}</button> : null}
+          {finding.status === 'open' ? <button type="button" className="ov-btn is-sm" disabled={freshnessBlocked} onClick={() => void dismissType(finding.type)}>{s('忽略此类', 'Ignore this type')}</button> : null}
           {a?.uri ? <button type="button" className="ov-btn is-sm" onClick={() => void openOriginal(a.uri)}>{s('看原文', 'View original')}</button> : null}
           <button type="button" className="ov-btn is-ghost is-sm" onClick={() => setExpanded(prev => { const next = new Set(prev); if (next.has(finding.id)) next.delete(finding.id); else next.add(finding.id); return next })}>{isExpanded ? s('收起', 'Collapse') : s('展开证据', 'More evidence')}</button>
-          <span className="ov-muted" style={{ fontSize: 11, marginLeft: 'auto' }}>J/K 选择 · A 采纳 · R 驳回 · Enter 展开</span>
+          {['open', 'accepted'].includes(finding.status) ? <span className="ov-muted" style={{ fontSize: 11, marginLeft: 'auto' }}>J/K 选择 · A 采纳 · R 驳回 · Enter 展开</span> : null}
         </div>
-        {reasonFor === finding.id ? (
+        {reasonFor === finding.id && canReject ? (
           <div className="ov-finding-actions" style={{ paddingTop: 0 }}>
             <span className="ov-hint">{s('驳回原因：', 'Reason:')}</span>
-            {[[s('不准确', 'Inaccurate'), '不准确'], [s('需保留', 'Keep it'), '需保留'], [s('以后再说', 'Later'), '以后再说']].map(([label, value]) => (
-              <button type="button" key={value} className="ov-btn is-sm" onClick={() => void rejectFinding(finding, value)}>{label}</button>
+            {[[s('不准确', 'Inaccurate'), '不准确'], [s('需保留', 'Keep it'), '需保留'], [s('以后再说', 'Later'), '以后再说'], [s('目标已失效', 'Stale target'), '目标已失效']].map(([label, value]) => (
+              <button type="button" key={value} className="ov-btn is-sm" disabled={freshnessBlocked} onClick={() => void rejectFinding(finding, value)}>{label}</button>
             ))}
           </div>
         ) : null}
@@ -796,13 +911,48 @@ export function OvmemView({ t, models }: OvmemViewProps) {
   }
 
   // ── tabs ────────────────────────────────────────────────────────────────
+  function renderFreshnessStatus() {
+    if (freshnessChecking || (freshnessBlocked && !freshnessError)) {
+      return (
+        <div className="ov-panel ov-panel-pad" style={{ marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span className="ov-spinner" />
+          <span className="ov-hint">{s('正在核对这批体检结果是否仍然有效…核对完成前不能操作。', 'Checking whether these results are still current… actions are locked until this finishes.')}</span>
+        </div>
+      )
+    }
+    if (freshnessError) {
+      return (
+        <div className="ov-panel ov-panel-pad" style={{ marginBottom: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span className="ov-error-line">{s(`过期状态核对失败：${freshnessError}。为避免误操作，已暂停操作。`, `Freshness check failed: ${freshnessError}. Actions are paused to avoid mistakes.`)}</span>
+          <button type="button" className="ov-btn is-sm" onClick={() => setFreshnessEpoch(value => value + 1)}>{s('重试', 'Retry')}</button>
+        </div>
+      )
+    }
+    return null
+  }
+
+  function renderExecutionStatus() {
+    if (runningExecution === null) return null
+    const label = runningExecution.action === 'compile-memory' ? s('官方整理', 'official consolidation') : actionLabel(runningExecution.action, zh)
+    const elapsed = elapsedLabel(runningExecution.startedAt ?? runningExecution.approvedAt)
+    return (
+      <div className="ov-panel ov-panel-pad" style={{ marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span className="ov-spinner" />
+        <span className="ov-hint">{s(`正在执行${label}${elapsed ? `（已用时 ${elapsed}）` : ''}… 完成前不能批准其它提案。`, `Running ${label}${elapsed ? ` (${elapsed} elapsed)` : ''}… other proposals cannot be approved until it finishes.`)}</span>
+      </div>
+    )
+  }
+
   function renderPending() {
     const pageSize = 30
     const pageCount = Math.max(1, Math.ceil(filteredFindings.length / pageSize))
     const pageIndex = Math.min(findingPage, pageCount - 1)
     const visibleFindings = filteredFindings.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize)
+    const selectableFindings = filteredFindings.filter((finding: any) => !staleFindingIds.has(finding.id) && finding.status === 'open' && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health')
+    const allSelected = selectableFindings.length > 0 && selectableFindings.every((finding: any) => checked.has(finding.id))
     const groups = useMemoGroups(filteredFindings)
     const nodes: any[] = []
+    const shownProposalIds = new Set<string>()
     let lastSeverity = ''
     visibleFindings.forEach((finding, visibleIndex) => {
       if (finding.severity !== lastSeverity) {
@@ -810,22 +960,30 @@ export function OvmemView({ t, models }: OvmemViewProps) {
         const groupCount = filteredFindings.filter(item => item.severity === finding.severity).length
         nodes.push(<div key={`group-${finding.severity}`} style={{ marginTop: 12, marginBottom: 4, fontSize: 12, fontWeight: 650, color: 'var(--dsw-alias-label-secondary)' }}>{severityLabel(finding.severity, zh)} · {groupCount}</div>)
       }
-      nodes.push(renderFindingCard(finding, pageIndex * pageSize + visibleIndex))
+      const proposal = proposalByFinding.get(finding.id)
+      const showProposal = !proposal || !shownProposalIds.has(proposal.id)
+      if (proposal) shownProposalIds.add(proposal.id)
+      nodes.push(renderFindingCard(finding, pageIndex * pageSize + visibleIndex, showProposal))
     })
     return (
       <div className="ov-section">
+        {renderFreshnessStatus()}
+        {renderExecutionStatus()}
+        <div className="ov-hint" style={{ marginBottom: 8 }}>{s('默认只读：点「采纳」只是把建议列进待批准，点「批准」才会真正改动。只改本地的维护不写回 OpenViking；写入 OpenViking 的改动需要你确认；删除、改写核心记忆等高风险改动逐条确认。', 'Read-only by default: Adopt only lines a suggestion up for approval; Approve is what actually changes anything. Local-only actions never write to OpenViking; anything written there needs your confirmation; high-risk changes (deletes, core-memory rewrites) need per-item confirmation.')}</div>
         <div className="ov-row" style={{ marginBottom: 10 }}>
-          <span className="ov-hint">{s('默认只读。采纳只生成提案；批准后才执行。L0 仅本地维护，L1 人工确认，L2 逐条确认。', 'Read-only by default. Adopting creates a proposal; nothing executes until approved. L0 is local only, L1 needs confirmation, L2 needs per-item confirmation.')}</span>
           <span className="ov-bar-spacer" />
           <Dropdown options={typeOptions} value={filterType} onChange={setFilterType} width={150} />
           {['', 'high', 'warn', 'info'].map(level => (
             <button type="button" key={level || 'all'} className={`ov-btn is-sm${filterSeverity === level ? ' is-active' : ''}`} onClick={() => setFilterSeverity(level)}>{level ? severityLabel(level, zh) : s('全部', 'All')}</button>
           ))}
+          <button type="button" className="ov-btn is-sm" disabled={freshnessBlocked || selectableFindings.length === 0 || busy === 'batch'} title={s('选择当前筛选下的全部可采纳发现（跨页）', 'Select every adoptable finding matching the current filters (all pages)')} onClick={() => setChecked(allSelected ? new Set() : new Set(selectableFindings.map((finding: any) => finding.id)))}>
+            {allSelected ? s('取消全选', 'Clear all') : s(`全选 (${selectableFindings.length})`, `Select all (${selectableFindings.length})`)}
+          </button>
         </div>
         {checked.size > 0 ? (
           <div className="ov-panel ov-panel-pad" style={{ marginBottom: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
             <span>{s(`已选 ${checked.size} 条`, `${checked.size} selected`)}</span>
-            <button type="button" className="ov-btn is-primary is-sm" disabled={busy === 'batch'} onClick={() => void batchAccept()}>{s('采纳所选（生成提案）', 'Adopt selected (create proposals)')}</button>
+            <button type="button" className="ov-btn is-primary is-sm" disabled={freshnessBlocked || busy === 'batch'} onClick={() => void batchAccept()}>{s('采纳所选（生成提案）', 'Adopt selected (create proposals)')}</button>
             <button type="button" className="ov-btn is-sm" onClick={() => setChecked(new Set())}>{s('清除选择', 'Clear')}</button>
           </div>
         ) : null}
@@ -837,20 +995,28 @@ export function OvmemView({ t, models }: OvmemViewProps) {
         ) : null}
         {groups.length > 0 ? (
           <div className="ov-panel ov-panel-pad" style={{ marginBottom: 10 }}>
-            <h3 className="ov-panel-title">{s('同型汇总', 'Grouped by type')}</h3>
+            <h3 className="ov-panel-title">{s('同类问题汇总', 'Similar problems')}</h3>
             <div className="ov-stack" style={{ marginTop: 8 }}>
               {groups.map((group: any) => {
-                const openActionable = group.items.filter((finding: any) => finding.status === 'open' && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health')
-                const proposed = group.items.map((finding: any) => proposalByFinding.get(finding.id)).filter((proposal: any) => proposal && proposal.status === 'proposed')
+                const openActionable = group.items.filter((finding: any) => !staleFindingIds.has(finding.id) && finding.status === 'open' && finding.proposedAction && finding.proposedAction !== 'none' && finding.type !== 'official-health')
+                const proposedById = new Map<string, any>()
+                for (const finding of group.items) {
+                  const proposal = proposalByFinding.get(finding.id)
+                  if (proposal && proposal.status === 'proposed') proposedById.set(proposal.id, proposal)
+                }
+                const proposed = [...proposedById.values()].filter((proposal: any) => !staleProposalIds.has(proposal.id))
                 const batchable = proposed.filter((proposal: any) => proposal.risk !== 'L2')
                 const l2 = proposed.filter((proposal: any) => proposal.risk === 'L2')
+                const covered = new Set<string>()
+                for (const proposal of batchable) for (const findingId of proposalFindingIds(proposal)) covered.add(findingId)
                 return (
                   <div className="ov-row" key={group.type}>
                     <Badge>{typeLabel(group.type, zh)}</Badge>
                     <span className="ov-hint">{s(`${group.items.length} 条`, `${group.items.length} items`)}</span>
-                    {openActionable.length > 0 ? <button type="button" className="ov-btn is-sm" disabled={busy === `batch-type:${group.type}`} onClick={() => void batchAcceptType(group.type)}>{s(`采纳本型 (${openActionable.length})`, `Adopt type (${openActionable.length})`)}</button> : null}
-                    {batchable.length > 0 ? <button type="button" className="ov-btn is-sm is-primary" disabled={busy === 'batch-approve'} onClick={() => void batchApproveProposals(batchable)}>{s(`批量批准本型 (${batchable.length})`, `Batch approve (${batchable.length})`)}</button> : null}
-                    {l2.length > 0 ? <span className="ov-warn-line">{s(`L2 需逐条确认 (${l2.length})`, `L2 needs per-item confirm (${l2.length})`)}</span> : null}
+                    {openActionable.length > 0 ? <button type="button" className="ov-btn is-sm" title={s(`为这 ${openActionable.length} 条同类问题分别生成提案，批准后才会执行`, `Create a proposal for each of these ${openActionable.length} similar findings; nothing runs until approved`)} disabled={freshnessBlocked || busy === `batch-type:${group.type}`} onClick={() => void batchAcceptType(group.type)}>{s(`全部采纳（${openActionable.length} 条）`, `Adopt all (${openActionable.length})`)}</button> : null}
+                    {batchable.length > 0 ? <button type="button" className="ov-btn is-sm is-primary" title={executionRunning ? s('有处理正在执行，完成后再批准', 'Something is still running — approve after it finishes') : s(`批准并执行这 ${batchable.length} 个提案，覆盖 ${covered.size} 条（不含高风险项）`, `Approve and run these ${batchable.length} proposals (${covered.size} findings, high-risk ones excluded)`)} disabled={freshnessBlocked || executionRunning || busy === 'batch-approve'} onClick={() => void batchApproveProposals(batchable)}>{s(`全部批准并执行（${batchable.length} 个提案，${covered.size} 条）`, `Approve & run all (${batchable.length} proposals, ${covered.size} findings)`)}</button> : null}
+                    {executionRunning && batchable.length > 0 ? <span className="ov-hint">{s('完成后再批准', 'approve after it finishes')}</span> : null}
+                    {l2.length > 0 ? <span className="ov-warn-line">{s(`其中 ${l2.length} 条风险较高，需逐条确认`, `${l2.length} high-risk item(s) need individual confirmation`)}</span> : null}
                   </div>
                 )
               })}
@@ -875,6 +1041,30 @@ export function OvmemView({ t, models }: OvmemViewProps) {
               </div>
             ) : null}
           </>
+        )}
+      </div>
+    )
+  }
+
+  function renderStale() {
+    const rank: any = { high: 0, warn: 1, info: 2 }
+    const staleItems = findings
+      .filter((finding: any) => finding.status === 'stale')
+      .sort((a: any, b: any) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9) || (b.confidence ?? 0) - (a.confidence ?? 0))
+    return (
+      <div className="ov-section">
+        {renderFreshnessStatus()}
+        <div className="ov-panel ov-panel-pad" style={{ marginBottom: 10 }}>
+          <h3 className="ov-panel-title">{s('已失效的体检结果', 'Outdated results')}</h3>
+          <p className="ov-hint" style={{ marginTop: 4 }}>{s('系统自动判定：体检之后这些条目自身引用的记忆被改过、删掉或读不到，它们已经移出待处理，不需要也不能手动驳回。重新体检后会按最新内容重新判断。', 'Detected automatically: memories referenced by these findings changed, disappeared or became unreadable after the check, so they were moved out of Pending. No manual rejection is needed. A new check re-evaluates them against the latest content.')}</p>
+        </div>
+        {staleItems.length === 0 ? (
+          <div className="ov-panel ov-empty">
+            <strong>{s('没有已失效的体检结果', 'No outdated results')}</strong>
+            {s('进入本页时会自动核对；如果核对失败会在这里提示。', 'Opening this tab re-checks automatically; failures are shown above.')}
+          </div>
+        ) : (
+          <div className="ov-list">{staleItems.map((finding: any, index: number) => renderFindingCard(finding, index, false))}</div>
         )}
       </div>
     )
@@ -1298,16 +1488,16 @@ export function OvmemView({ t, models }: OvmemViewProps) {
   }
 
   // ── main render ─────────────────────────────────────────────────────────
-  if (loading && state === null) return <div className="ov-root" data-db="ovmem-root"><div className="ov-shell"><div className="ov-empty"><span className="ov-spinner" /> {s('正在读取记忆体检数据…', 'Loading memory check…')}</div></div></div>
+  if (loading && state === null) return <div className="ov-root" data-db="ovmem-root"><div className="ov-shell"><div className="ov-empty"><span className="ov-spinner" /> {s('正在读取 OV 体检数据…', 'Loading OV check…')}</div></div></div>
 
   return (
     <div className="ov-root" data-db="ovmem-root">
       <div className="ov-shell">
         <header className="ov-hero">
           <div>
-            <div className="ov-kicker">MEMORY CHECK · 记忆治理工作台</div>
-            <h2 className="ov-title">{s('记忆体检', 'Memory Check')}</h2>
-            <p className="ov-lede">{s('账户级 OpenViking 记忆审计：官方统计/观测/整理优先，插件补齐冲突、价值分级、归档墓碑、提案审批、回滚与召回回归。默认只读，写入必须批准。', 'Account-scoped OpenViking memory audit: official stats/observers/consolidation first; the plugin adds conflicts, value tiers, archive/tombstones, approvals, rollback and recall regression. Read-only by default; writes need approval.')}</p>
+            <div className="ov-kicker">OPENVIKING CHECK · OV 记忆治理工作台</div>
+            <h2 className="ov-title">{s('OV体检', 'OV Check')}</h2>
+            <p className="ov-lede">{s('检查 OpenViking 里的记忆：官方统计、重复与冲突、过期与低价值条目，有问题会给出可批准的处理方案。默认只看不改，点「批准」才会写入。', 'Inspect memories in OpenViking: official stats, duplicates, conflicts, stale or low-value entries. Nothing changes until you approve a proposal.')}</p>
           </div>
           <div className="ov-hero-side">
             {connection ? (
@@ -1350,9 +1540,10 @@ export function OvmemView({ t, models }: OvmemViewProps) {
           </div>
         ) : (
           <>
-            <div className="ov-tabs" role="tablist" aria-label={s('记忆体检页签', 'Memory check tabs')}>
+            <div className="ov-tabs" role="tablist" aria-label={s('OV体检页签', 'OV check tabs')}>
               {[
                 ['pending', s('待处理', 'Pending')],
+                ['stale', s('已失效', 'Outdated')],
                 ['overview', s('总览', 'Overview')],
                 ['library', s('记忆库', 'Library')],
                 ['archived', s('已归档', 'Archived')],
@@ -1362,12 +1553,14 @@ export function OvmemView({ t, models }: OvmemViewProps) {
                 <button type="button" key={key} role="tab" aria-selected={tab === key} className={`ov-tab${tab === key ? ' is-active' : ''}`} data-db={`ovmem-tab-${key}`} onClick={() => setTab(key)}>
                   {label}
                   {key === 'pending' && openFindings.length > 0 ? <span className="ov-tab-count">{openFindings.length}</span> : null}
+                  {key === 'stale' && findings.filter((finding: any) => finding.status === 'stale').length > 0 ? <span className="ov-tab-count">{findings.filter((finding: any) => finding.status === 'stale').length}</span> : null}
                   {key === 'archived' && tombstones.filter((t: any) => !t.restoredAt).length > 0 ? <span className="ov-tab-count">{tombstones.filter((t: any) => !t.restoredAt).length}</span> : null}
                   {key === 'changes' && changes.length > 0 ? <span className="ov-tab-count">{changes.length}</span> : null}
                 </button>
               ))}
             </div>
             {tab === 'pending' ? renderPending() : null}
+            {tab === 'stale' ? renderStale() : null}
             {tab === 'overview' ? renderOverview() : null}
             {tab === 'library' ? renderLibrary() : null}
             {tab === 'archived' ? renderArchived() : null}
